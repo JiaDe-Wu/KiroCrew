@@ -13,6 +13,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -22,6 +23,7 @@ from kiro_crew.apps.builtins.dev_fleet import live as live_mod
 from kiro_crew.apps.builtins.dev_fleet import repository as repository_mod
 from kiro_crew.apps.builtins.dev_fleet import runtime as runtime_mod
 from kiro_crew.apps.builtins.dev_fleet import worktree_ops as worktree_ops_mod
+from kiro_crew.gateway_cutover import target as cutover_target_mod
 
 # These Dev Fleet make-live / cancel / sync / build tests assert POSIX-only
 # behaviour that has no Windows equivalent: os.geteuid, the ``.venv/bin`` layout
@@ -31,8 +33,27 @@ from kiro_crew.apps.builtins.dev_fleet import worktree_ops as worktree_ops_mod
 # reduced-scope backend CI that runs on Windows.
 _POSIX_ONLY = pytest.mark.skipif(
     sys.platform == "win32",
-    reason="POSIX-only Dev Fleet make-live/cancel/sync semantics (issue #2041)",
+    reason="POSIX-only Dev Fleet make-live/cancel/sync semantics",
 )
+
+
+def simulate_live_platform(monkeypatch, platform: str) -> None:
+    """Pin the platform the make-live code and ``live_target`` both see.
+
+    ``live_mod.sys`` is replaced by a mock, but ``live_target`` keeps its own
+    ``sys`` binding, and ``live_target.target_bin`` picks ``.venv/Scripts/kirocrew.exe``
+    or ``.venv/bin/kirocrew`` from it. Patching only ``live_mod`` leaves a simulated
+    Linux or macOS checkout validated against the host layout, which a Windows host
+    rejects. The namespace copies the real ``sys`` attributes (``argv``, ``stderr``)
+    and overrides only ``platform``; the real ``sys`` module is never mutated.
+    """
+    monkeypatch.setattr(live_mod, "sys", MagicMock(platform=platform))
+    real = live_mod.live_target.sys
+    namespace = SimpleNamespace(
+        **{k: getattr(real, k) for k in dir(real) if not k.startswith("__")}
+    )
+    namespace.platform = platform
+    monkeypatch.setattr(live_mod.live_target, "sys", namespace)
 
 
 @pytest.fixture(autouse=True)
@@ -275,6 +296,28 @@ def _reset_make_live_committed_latch():
 
 
 @pytest.fixture(autouse=True)
+def _cutover_targets_the_fleet(_floor_monkeypatch):
+    """Answer the cutover's target check from the fleet's worktree lookup.
+
+    Core's cutover asks the gateway's own check (``target.verify_cutover_target``),
+    which runs the trusted git against the checkout the gateway runs from. These
+    tests shape their targets through Dev Fleet's discovery stubs
+    (``repository._discover_worktrees`` and ``_find_worktree_by_path``), so here the
+    check resolves a path the way the fleet does: a worktree it discovered, by path,
+    and ``unknown_path`` otherwise. The check itself is pinned by
+    ``test_gateway_cutover_target.py``.
+    """
+
+    async def _fleet_target(path: str) -> tuple[Path | None, str, str]:
+        found, err = await repository_mod._find_worktree_by_path(path)
+        if found is None:
+            return None, "unknown_path", err or f"path is not a known worktree: {path!r}"
+        return Path(found["path"]), "", ""
+
+    _floor_monkeypatch.setattr(cutover_target_mod, "verify_cutover_target", _fleet_target)
+
+
+@pytest.fixture(autouse=True)
 def _reset_shutdown_admission_state():
     """``_SHUTDOWN_IN_PROGRESS`` is set by ``dev_fleet_cleanup`` and never cleared
     in production (the process exits).  In-process pytest leaks the latched True
@@ -374,7 +417,7 @@ def _stub_make_live(
     systemd expectation deterministic everywhere, and the launchd twins pin
     ``"darwin"`` explicitly.
     """
-    monkeypatch.setattr(live_mod, "sys", MagicMock(platform=platform))
+    simulate_live_platform(monkeypatch, platform)
     tool = "/usr/bin/systemctl" if platform == "linux" else "/bin/launchctl"
     monkeypatch.setattr(live_mod, "shutil", MagicMock(which=MagicMock(return_value=tool)))
     monkeypatch.setattr(
@@ -386,7 +429,7 @@ def _stub_make_live(
     monkeypatch.setattr(live_mod, "_in_pod", lambda: in_pod)
     monkeypatch.setattr(live_mod, "_live_user_unit_status", AsyncMock(return_value=unit_status))
     sandbox_root = Path(wt).parent
-    sandbox_dropin = sandbox_root / "_systemd" / f"{mod._LIVE_GATEWAY_UNIT}.d" / "make-live.conf"
+    sandbox_dropin = sandbox_root / "_systemd" / f"{mod._live_gateway_unit()}.d" / "make-live.conf"
     _assert_sandboxed(sandbox_dropin, "_dropin_path", sandbox_root)
     monkeypatch.setattr(live_mod, "_dropin_path", lambda: sandbox_dropin)
     monkeypatch.setattr(runtime_mod, "_run_cmd", AsyncMock(return_value=(0, "", "")))
@@ -425,3 +468,14 @@ async def _sync_step_argvs(monkeypatch) -> list:
         res = await mod._sync()
     assert res["ok"] is True
     return captured
+
+
+def _checkout(root: Path) -> Path:
+    """A directory ``live_target.validate`` accepts: an executable venv entry point
+    and ``src/kiro_crew``."""
+    kcbin = root / ".venv" / "bin" / "kirocrew"
+    kcbin.parent.mkdir(parents=True)
+    kcbin.write_text("#!/bin/sh\n")
+    kcbin.chmod(0o755)
+    (root / "src" / "kiro_crew").mkdir(parents=True)
+    return root

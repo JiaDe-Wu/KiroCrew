@@ -15,8 +15,11 @@ from aiohttp import web
 
 if TYPE_CHECKING:
     from kiro_crew.dashboard.handlers.messaging import (
+        _PERSISTED_TRUNCATION_REPORTED,
         _SPAWN_STATUS_MAX_GREP_LEN,
         _SPAWN_STATUS_MAX_LINES,
+        INVALID_WAIT_CODE,
+        MAX_HOLD_SECS,
         PERSISTED_SUBAGENT_REPLAY_KEEP,
         PERSISTED_SUBAGENT_REPLAY_MAX_AGE_SECS,
         DashboardState,
@@ -24,6 +27,7 @@ if TYPE_CHECKING:
         QueuedReadUnavailable,
         QueuedRunListing,
         _agent_dir,
+        _app_token_caller,
         _audit_allow,
         _audit_deny,
         _queue_unreadable,
@@ -31,6 +35,8 @@ if TYPE_CHECKING:
         _queued_run_payload,
         _queued_runs,
         _run_belongs_to_caller,
+        _wait_secs,
+        agent_dir_for_display,
         classify_persisted_ending,
         internal_memory_scope,
         is_sensitive_path,
@@ -44,6 +50,7 @@ if TYPE_CHECKING:
         redact_exfiltration_urls,
         slot_owner_snapshot,
         subagent_event_slot,
+        wait_done,
     )
 
 
@@ -56,6 +63,16 @@ def _failover_fields(info: object) -> dict[str, object]:
     if not isinstance(moved_from, str) or not isinstance(ran_on, str):
         return {}
     return {"failover_from": moved_from, "backend": backend_to_stored(ran_on)}
+
+
+def _worktree_field(path: object, base: object) -> dict[str, object]:
+    """``{"worktree": {"path", "base"}}`` for an isolated run (``spawn_run`` ``isolate``), else ``{}``.
+
+    Redacted like the task text: with the sandbox off, the run can write the record.
+    """
+    if not isinstance(path, str) or not path or not isinstance(base, str):
+        return {}
+    return {"worktree": {"path": _redact(path[:4096]), "base": _redact(base[:64])}}
 
 
 def _redact(text: str) -> str:
@@ -118,7 +135,12 @@ async def _apply_result_view(request: web.Request, text: str) -> tuple[str, dict
 
 
 async def api_spawn_status(request: web.Request) -> web.Response:
-    """GET /api/spawn/{id} — poll subagent status."""
+    """GET /api/spawn/{id} — a run's status.
+
+    ``wait_secs`` (0..8) holds the answer for a live run until it ends or the
+    bound passes, whichever is first. A run with no live record (queued, or read
+    from disk) is answered at once.
+    """
     state: DashboardState = request.app["state"]
     if not state.subagents:
         return web.json_response({"error": "subagents not available"}, status=503)
@@ -143,11 +165,16 @@ async def api_spawn_status(request: web.Request) -> web.Response:
         try:
             disk_state = read_state(agent_id)
             if disk_state:
+                from kiro_crew.subagent import SubagentInfo
+                from kiro_crew.subagent_persistence import read_run_worktree_record
+
+                record = await asyncio.to_thread(read_run_worktree_record, agent_id)
                 disk_data: dict[str, object] = {
                     "id": agent_id,
                     "task": _redact(disk_state.get("task", "")),
                     "done": True,
                     "started": disk_state.get("started"),
+                    **_worktree_field(*(record or ("", ""))),
                 }
                 tombstone = await asyncio.to_thread(read_tombstone, agent_id) or {}
                 # Legacy persisted records do not carry terminal usage. Keep
@@ -201,11 +228,30 @@ async def api_spawn_status(request: web.Request) -> web.Response:
                     return web.json_response(disk_data)
                 disk_data["outcome"] = outcome
                 disk_data["stopped"] = stopped
+                stale_note = SubagentInfo.stale_turn_end_note_from_state(disk_state)
+                if stale_note:
+                    disk_data["stale_turn_end"] = stale_note
                 disk_data["error"] = _redact(error) if error else ""
+                shown_dir = await asyncio.to_thread(agent_dir_for_display, agent_id)
+                disk_data["result_path"] = str(shown_dir / "result.txt")
                 return web.json_response(disk_data)
         except Exception:
             logger.debug("Persistence fallback failed for %s", agent_id, exc_info=True)
         return web.json_response({"error": "not found"}, status=404)
+    if not info.done and "wait_secs" in request.query:
+        # A caller waiting for this run to end (``spawn_sub_agents``, a blocking
+        # ``kirocrew spawn run``) is answered when it does, or at the bound. Before
+        # the ``done`` read below, which must share a step with the turn-holding read.
+        wait = _wait_secs(request)
+        if wait is None:
+            return web.json_response(
+                {
+                    "error": f"wait_secs must be a finite number in 0..{MAX_HOLD_SECS:g}",
+                    "code": INVALID_WAIT_CODE,
+                },
+                status=400,
+            )
+        await wait_done(info, wait)
     data = {"id": info.id, "task": _redact(info.task), "done": info.done}  # type: dict[str, object]
     # Read in the same step as ``done``, before this handler awaits anything.
     seen_under = _parent_turn_holding(request, state, info) if info.done else None
@@ -213,6 +259,8 @@ async def api_spawn_status(request: web.Request) -> web.Response:
     # Present only when ``agent.acp_failover`` moved the run, so the default
     # payload is unchanged: the backend asked for, and the one that ran.
     data.update(_failover_fields(info))
+    worktree = getattr(info, "worktree", None)
+    data.update(_worktree_field(getattr(worktree, "path", None), getattr(worktree, "base", None)))
     if info.done:
         data["outcome"] = info.outcome
         data["stopped"] = info.user_stopped
@@ -230,6 +278,17 @@ async def api_spawn_status(request: web.Request) -> web.Response:
             leaked = getattr(info, "leaked_tool_call", None)
             if isinstance(leaked, bool):
                 data["leaked_tool_call"] = leaked
+            unverified = getattr(info, "served_model_unverified", None)
+            if isinstance(unverified, bool):
+                data["served_model_unverified"] = unverified
+        stale = getattr(info, "stale_turn_end_note", "")
+        if isinstance(stale, str) and stale:
+            data["stale_turn_end"] = stale
+        # A run whose session had none of Crew's tools, on any outcome: the note the
+        # completion event carries (``SubagentInfo.crew_tools_withheld_note``).
+        withheld = getattr(info, "crew_tools_withheld_note", "")
+        if isinstance(withheld, str) and withheld:
+            data["crew_tools_withheld"] = withheld
         # Read full result from disk (info.result is truncated to 3000 chars)
         result = info.result
         if info.result_path and not is_sensitive_path(info.result_path):
@@ -246,6 +305,9 @@ async def api_spawn_status(request: web.Request) -> web.Response:
         if view_meta:
             data["result_meta"] = view_meta
         data["error"] = _redact(info.error) if info.error else ""
+        # The pointer ``spawn_sub_agents`` gives for a long result, in the
+        # configured home spelling its own MCP process cannot know.
+        data["result_path"] = info.result_path
     else:
         data["turns"] = info.turns
         data["last_tool"] = _redact(info.last_tool)
@@ -255,6 +317,11 @@ async def api_spawn_status(request: web.Request) -> web.Response:
         data["result"] = view
         if view_meta:
             data["result_meta"] = view_meta
+        # Present only once the run has thought, so a run that never does
+        # answers as before; outside the result view, so a paged read has it.
+        thinking = _redact(getattr(info, "streaming_thinking", ""))
+        if thinking:
+            data["thinking"] = thinking
         # Same predicate, same present-only-while-true convention as
         # api_spawn_list. This endpoint is the one a blocking `kirocrew spawn
         # run` polls every 2s (cli_commands_gateway_api.py), so leaving it out would keep the
@@ -352,6 +419,11 @@ def _awaiting_spawn_approval(info: object) -> bool:
 
 async def api_spawn_list(request: web.Request) -> web.Response:
     """GET /api/spawn — list all subagents."""
+    from kiro_crew.dashboard.handlers._shared import require_owner_for_dashboard_caller
+
+    owner_denied = await require_owner_for_dashboard_caller(request, "spawn.list")
+    if owner_denied is not None:
+        return owner_denied
     state: DashboardState = request.app["state"]
     if not state.subagents:
         return web.json_response({"agents": []})
@@ -384,8 +456,13 @@ async def api_spawn_list(request: web.Request) -> web.Response:
         queued_listing = await _queued_runs(
             state, caller if internal else None, app=str(request.get("app") or "") or None
         )
+    # An app token is not the owner: the live half lists only the runs recorded
+    # under its app, the bound the queued and persisted halves apply below.
+    app_token = _app_token_caller(request)
     for info in state.subagents.all_agents:
         if internal and not _run_belongs_to_caller(caller, info.id, info.parent_session_key):
+            continue
+        if app_token and str(getattr(info, "app", "") or "") != app_token:
             continue
         entry: dict[str, object] = {
             "id": info.id,
@@ -589,16 +666,26 @@ async def api_spawn_list(request: web.Request) -> web.Response:
         # bridge logs the transition once.
         payload["queued_truncated"] = True
     if persisted.overflow or persisted.overflow_is_lower_bound:
-        # Said out loud once per listing, to the operator rather than the client:
+        # Said out loud once per change to the operator rather than the client:
         # a listing of 50 of 51 eligible runs otherwise reads exactly like a
         # listing of all 50 there were. The WARNING carries the count, and it is
         # the whole report: a truncation refuses nobody, so it is not a permission
         # decision and does not belong in the SEL deny stream beside the ownership
         # refusals an operator has to be able to see there. No client reads a
-        # count it cannot act on, so it stays out of the payload too.
+        # count it cannot act on, so it stays out of the payload too. A repeat of
+        # a reported state drops to DEBUG. Only a non-internal listing is
+        # remembered, because an internal caller's listing is scoped to its own
+        # session, so a shared memory would let two sessions end each other's
+        # report; an internal caller warns on every truncated listing.
         # A saturated scan window reports even at a count of zero, because that
         # is the case where the count itself cannot see what was left out.
-        logger.warning(
+        newly = True
+        if not internal:
+            previous = _PERSISTED_TRUNCATION_REPORTED.get(auditee)
+            newly = previous is None or (persisted.overflow_is_lower_bound and not previous)
+            _PERSISTED_TRUNCATION_REPORTED[auditee] = persisted.overflow_is_lower_bound
+        report = logger.warning if newly else logger.debug
+        report(
             "persisted spawn listing truncated: %s%d eligible run(s) past the %d cap%s",
             "at least " if persisted.overflow_is_lower_bound else "",
             persisted.overflow,
@@ -609,4 +696,6 @@ async def api_spawn_list(request: web.Request) -> web.Response:
                 else ""
             ),
         )
+    elif not internal and _PERSISTED_TRUNCATION_REPORTED.pop(auditee, None) is not None:
+        logger.info("persisted spawn listing complete again")
     return web.json_response(payload)

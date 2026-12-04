@@ -18,10 +18,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from kiro_crew.dashboard.chat_compaction_notice import deliver_channel_compaction_notice
+from kiro_crew.dashboard.state_parts.injected_turns import (
+    SESSION_RESTARTED_NOTICE_PREFIX,
+    session_restarted_notice,
+)
 from kiro_crew.dashboard.state_parts.transcript_rows import _compaction_keep_record
+from kiro_crew.history_schema import transcript_sort_key
 from kiro_crew.messaging.link import (
     UNBIND_REASON_DASHBOARD_UNLINK,
     UNBIND_REASON_ENTRY_DELETED,
@@ -46,6 +52,7 @@ from kiro_crew.session_compaction import (
 if TYPE_CHECKING:
     from kiro_crew.dashboard.state_parts.dashboard_state import DashboardState
     from kiro_crew.messaging.transport import MessagingTransport
+    from kiro_crew.session_rss_rebound import RssHold
 
 logger = logging.getLogger("kiro_crew.dashboard.state")
 
@@ -246,6 +253,28 @@ def stuck_turn_notice(parked_secs: float) -> str:
     so "0 min" would only ever read as a bug to the person seeing it.
     """
     return _STUCK_TURN_NOTICE.format(minutes=max(1, int(parked_secs // 60)))
+
+
+#: Shown once when the RSS recycle stops recycling a chat whose fresh processes
+#: keep climbing straight back over the ceiling. Names the setting and its value,
+#: because raising it (or starting a smaller chat) is the only thing that ends
+#: the loop, and the gateway log that says so is not something a user reads.
+#: Led by ⚠️ because that is a lead glyph the dashboard card strips (NoticeCard's
+#: LEAD_EMOJI_RE) and draws as its warn icon: the user has a setting to change.
+_RSS_HOLD_NOTICE = (
+    "⚠️ The watchdog stopped recycling this session: it was recycled {recycles} "
+    "times in a row and each fresh process went straight back to about {rss} MB, "
+    "above session.watchdog_rss_max_mb ({ceiling} MB). It keeps running for up to "
+    "a day unless it passes {limit} MB. Raise Watchdog RSS Limit in Settings above "
+    "that, or start a new chat."
+)
+
+
+def rss_hold_notice(hold: RssHold) -> str:
+    """Render the RSS hold notice from the figures the cleanup sweep held at."""
+    return _RSS_HOLD_NOTICE.format(
+        recycles=hold.recycles, rss=hold.rss_mb, ceiling=hold.ceiling_mb, limit=hold.limit_mb
+    )
 
 
 def register_channel_transport(self: DashboardState, transport: "MessagingTransport") -> None:
@@ -463,7 +492,7 @@ def wire_session_bind_listener(self: DashboardState) -> None:
 
 
 def wire_session_release_listener(self: DashboardState) -> None:
-    """Land a waiting model pick when a turn lease on its session ends.
+    """Land a waiting model pick, and push a linked tab's row, when a turn lease ends.
 
     The picker defers a pick that arrives mid-turn, and ``session_set_model``
     queues one for the target's next turn; both were landed only at a DASHBOARD
@@ -477,6 +506,10 @@ def wire_session_release_listener(self: DashboardState) -> None:
     ``release``, possibly off the loop thread, so the landing hops to the loop
     captured here at wire time, the same way the unbind notice does. Slots with
     nothing waiting cost one attribute read each; most releases match none.
+
+    A tab linked to the released session reads its lease as running with no
+    task of its own (``_ChatSlot.linked_turn_running``), so nothing else pushes
+    its row back when a cron run, an injected completion or a pick landing ends.
     """
     # circular import: session_control imports dashboard modules at module level.
     from kiro_crew.dashboard.session_control import (
@@ -502,6 +535,12 @@ def wire_session_release_listener(self: DashboardState) -> None:
                 schedule_channel_pick_landing(self, slot)
 
     def _on_release(key: str) -> None:
+        fold = self.sessions._fold_key
+        if not loop.is_closed() and any(
+            s.linked_session_key and fold(s.linked_session_key) == key
+            for s in list(self._slots.values())
+        ):
+            loop.call_soon_threadsafe(self.push_slots_update)
         if landing_holds_lease(key):
             # The landing's own lease ending: that is not a turn boundary.
             return
@@ -648,11 +687,23 @@ def _unbind_notice_title(self: DashboardState, key: str) -> str:
     return slot.display_title or key
 
 
+#: How long after its message a turn may still lack its session before the idle
+#: sweep's reset counts it as stalled. A healthy turn takes its session within
+#: seconds.
+_STALLED_TURN_SECS = 60
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def wire_session_recycle_callback(self: DashboardState) -> None:
     """Register the dashboard's recycle-notification callback.
 
     Fired when the watchdog recycles a session (e.g. RSS threshold). Posts a
-    notice into the slot so the user understands why their session reset.
+    notice into the slot so the user understands why their session reset, and
+    queues a note for the agent's next prompt that its background work ended. Also
+    subscribes the stuck-turn hook, the RSS hold and the idle expiry, which post their own rows.
     """
 
     async def _on_recycled(key: str, *, reason: str) -> None:
@@ -692,6 +743,16 @@ def wire_session_recycle_callback(self: DashboardState) -> None:
                     "msg msg-a",
                     meta={"kind": "compaction", "notice": "session_recycled"},
                 )
+                # The row reaches the person only. A natively resumed session
+                # replays the harness's own transcript, where a background
+                # command or sub-agent still reads as started, so the agent kept
+                # reporting it as running. The next prompt drains this queue.
+                # One note is enough until then, and the queue is only appended
+                # to: a channel turn's settle matches the notices it copied by
+                # position (``queue_drain.read_tab_notices``).
+                pending = slot._pending_subagent_failures
+                if not any(n.startswith(SESSION_RESTARTED_NOTICE_PREFIX) for n in pending):
+                    pending.append(session_restarted_notice(reason))
         except Exception:
             logging.getLogger("kiro_crew.dashboard.state").exception(
                 "Failed to append recycle notice to slot %s", slot_key
@@ -750,3 +811,124 @@ def wire_session_recycle_callback(self: DashboardState) -> None:
             )
 
     self.sessions.on_stuck_turn = _on_stuck_turn
+
+    def _on_idle_expired(key: str) -> None:
+        """Mark the chat's newest message failed when its turn stalled before it took *key*.
+
+        The sweep reads a free turn semaphore and a stale clock as idle, so a turn
+        that persisted its message but stalled before it took the session is reset
+        like any idle one, and the tab would show the message with nothing after
+        it. Only the turn the runner is admitting onto *key* itself is judged: the
+        runner publishes ``_active_turn_session_key`` once a turn is past fair
+        admission and the background-turn permit, and clears it when the turn
+        ends, so a queued turn, a turn on another session or no turn carries a
+        different value. That turn is marked once its opener is older than
+        ``_STALLED_TURN_SECS``, so a message sent just before the sweep is not.
+        Sync like ``_on_stuck_turn``; the row is the one a turn that raised before
+        its main ``try`` gets, so the chat says the same thing for both, minus
+        ``meta.turn_failed``: this turn may still recover, and an OpenAI-compatible
+        reader must then report its reply.
+        """
+        from kiro_crew.dashboard.chat_runner import (
+            note_message_failed_before_start,
+            unanswered_turn_opener,
+        )
+        from kiro_crew.dashboard.chat_utils import dashboard_slot_key
+
+        slot_key = dashboard_slot_key(key)
+        slot = self.get_slot(slot_key) if slot_key else None
+        if slot is None or getattr(slot, "_active_turn_session_key", "") != key:
+            return
+        opener = unanswered_turn_opener(slot)
+        if opener is None:
+            return
+        # The order every transcript reader uses: a naive stamp is local time.
+        unparsed, written = transcript_sort_key(str(opener.get("ts")))
+        age = _utc_now().timestamp() - written
+        if unparsed or age <= _STALLED_TURN_SECS:
+            return
+        logger.error(
+            "Idle sweep expired %s while its newest message had no reply for %.0fs",
+            key,
+            age,
+        )
+        try:
+            note_message_failed_before_start(slot, turn_failed=False)
+        except Exception:
+            logger.exception("Failed to append the unanswered-message row to slot %s", slot_key)
+
+    self.sessions.on_idle_expired = _on_idle_expired
+
+    def _on_leftover_memory(key: str, message: str) -> None:
+        """Tell whoever watches *key* that leftover processes hold its memory mid-turn.
+
+        Same delivery as the stuck-turn notice: the session's own transcript, once
+        per turn (the RSS tick decides that). ``notice`` marks the borrowed
+        ``compaction`` tag, so the row reads as a status, not a turn's result.
+        """
+        from kiro_crew.dashboard.chat_utils import dashboard_slot_key
+
+        slot_key = dashboard_slot_key(key)
+        slot = self.get_slot(slot_key) if slot_key else None
+        if slot is None:
+            return
+        try:
+            # The turn is streaming, so finalize its text so far as a segment
+            # first, as a crewmate send does: otherwise the chunks above this
+            # row are stranded when the segment flushes below it. The reply goes
+            # on, so it is not marked cut off.
+            cut = getattr(slot, "_steer_segment_cut", None)
+            if callable(cut):
+                cut(interrupted=False)
+                # The cut persists quietly; tell the browser the streaming row is
+                # finished, so the notice lands as a row of its own.
+                self.broadcast_ws("chat_segment", {"slot": slot.key})
+            slot.append(
+                "assistant",
+                message,
+                "msg msg-a",
+                meta={"kind": "compaction", "notice": "leftover_memory"},
+            )
+        except Exception:
+            logging.getLogger("kiro_crew.dashboard.state").exception(
+                "Failed to append leftover-memory notice to slot %s", slot_key
+            )
+
+    self.sessions.on_leftover_memory = _on_leftover_memory
+
+    def _on_rss_hold(key: str, hold: RssHold) -> None:
+        """Tell the chat the watchdog stopped recycling it, and which setting to raise.
+
+        Sync like ``_on_stuck_turn``, and posted only into a tab with a
+        conversation, like the recycle notice it follows.
+        """
+        from kiro_crew.dashboard.chat_handlers import _has_conversation
+        from kiro_crew.dashboard.chat_utils import dashboard_slot_key
+
+        slot_key = dashboard_slot_key(key)
+        if not slot_key:
+            return
+        slot = self.get_slot(slot_key)
+        if slot is None:
+            return
+        try:
+            # kind="compaction" with its own `notice` token, as the recycle
+            # notice does, so the [OPTIONS:] scan and `is_turn_interrupted`
+            # both look through it.
+            if _has_conversation(slot):
+                slot.append(
+                    "assistant",
+                    rss_hold_notice(hold),
+                    "msg msg-a",
+                    meta={"kind": "compaction", "notice": "rss_hold"},
+                )
+        except Exception:
+            logging.getLogger("kiro_crew.dashboard.state").exception(
+                "Failed to append RSS hold notice to slot %s", slot_key
+            )
+
+    self.sessions.on_rss_hold = _on_rss_hold
+
+    from kiro_crew.dashboard.memory_guard_events import wire_memory_guard
+
+    wire_memory_guard(self)

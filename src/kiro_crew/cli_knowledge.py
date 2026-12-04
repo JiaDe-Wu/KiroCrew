@@ -16,10 +16,12 @@ import asyncio
 import json
 import logging
 import sys
+import time
 
 from kiro_crew.config import KiroCrewConfig, config_dir
 from kiro_crew.config.loader import build_provider_factory
 from kiro_crew.history import ConversationLog, HistoryConsolidator
+from kiro_crew.history_consolidation import _lease_holder_is_live
 from kiro_crew.knowledge import store as knowledge_store
 from kiro_crew.knowledge.dedup import dedup_sweep
 from kiro_crew.knowledge.store import KnowledgeStore
@@ -31,6 +33,10 @@ from kiro_crew.skills import SkillsLoader
 
 # The facade's logger, by name: records from here carry ``kiro_crew.cli``.
 logger = logging.getLogger("kiro_crew.cli")
+
+# How often ``kirocrew consolidate`` re-reads a peer's consolidation lease while it
+# waits for that process to finish the session.
+_PEER_LEASE_POLL_SECS = 1.0
 
 
 def _knowledge_stats(args) -> int:
@@ -223,21 +229,32 @@ def _consolidate_cmd(args) -> None:
     # for a Kiro CLI pick) and reload, so the factory reads the pick as KAS. Only
     # on the consolidation path, so the list-only branch above spends no spawn.
     from kiro_crew.agent_sdk.backends import ensure_kiro_cli_kas_verdict
+    from kiro_crew.embeddings import make_sync_embed_fn, model_file_present
 
     # Local, like the import above: the one helper consolidate_now's own
     # sensitive-session skip uses, kept off the cli facade's served names.
     from kiro_crew.history import _session_touched_sensitive
+    from kiro_crew.vector_memory import VectorMemoryStore
 
     ensure_kiro_cli_kas_verdict()
     cfg = KiroCrewConfig.load()
     sessions = SessionManager(cfg, provider_factory=build_provider_factory(cfg))
 
-    # vector_store omitted: skill dedup uses SkillsLoader.find_similar() (Jaccard),
-    # not vector_store. vector_store is for episodic memory embeddings only.
+    # Without a vector store a pass drops the lessons and structured facts it
+    # extracts, so hand it the default one, and the migrated flag, as the gateway
+    # does. Embeddings are wired like a named store's: no download is started, and
+    # the store itself embeds nothing into a vector space another model built.
+    vector_memory = VectorMemoryStore(embedding_dim=cfg.memory.embedding_dim, config=cfg)
+    vector_memory.init()
+    vector_memory.embed_fn_factory = make_sync_embed_fn
+    if model_file_present():
+        vector_memory.embed_fn = make_sync_embed_fn()
     consolidator = HistoryConsolidator(
         log=conv_log,
         memory=mem,
         sessions=sessions,
+        vector_store=vector_memory,
+        migrated=cfg.memory.migrated,
         skills_loader=skills,
         auto_skills_enabled=cfg.skills.auto_create_from_sessions,
         auto_refine_enabled=cfg.skills.auto_refine_on_deviation,
@@ -250,6 +267,28 @@ def _consolidate_cmd(args) -> None:
         generate_scripts=cfg.skills.generate_scripts,
         judge_model=cfg.skills.judge_model,
     )
+
+    async def _await_peer_consolidation(key: str) -> bool:
+        """Wait while another process holds *key*'s consolidation lease.
+
+        True when one did. The lease's own liveness test bounds the wait: a holder
+        that dies or stops renewing reads as free.
+        """
+
+        def _held() -> bool:
+            meta = conv_log.get_metadata(key)
+            return isinstance(meta, dict) and _lease_holder_is_live(meta, now=time.monotonic())
+
+        if not await asyncio.to_thread(_held):
+            return False
+        print(
+            f"  {key}: another Kiro Crew process is consolidating this session, "
+            "waiting for it to finish...",
+            flush=True,
+        )
+        while await asyncio.to_thread(_held):
+            await asyncio.sleep(_PEER_LEASE_POLL_SECS)
+        return True
 
     async def _run(keys: list[str]) -> int:
         # Keys that did not finish. Each one gets a single stderr line naming
@@ -265,13 +304,34 @@ def _consolidate_cmd(args) -> None:
                     source="cli",
                     resources=key,
                 )
-                count = conv_log.unconsolidated_count(key)
+                # Transcript reads go to a worker thread, as in consolidate_now: on
+                # the loop their retry over a transient OSError cannot pause.
+                count = await asyncio.to_thread(conv_log.unconsolidated_count, key)
                 if count < 1:
                     print(f"  {key}: no unconsolidated messages, skipping")
                     continue
                 # Flushed so a stderr outcome line lands after it in a combined log.
                 print(f"  {key}: consolidating {count} messages...", flush=True)
-                if not await consolidator.consolidate_now(key):
+                refused = not await consolidator.consolidate_now(key)
+                drained_by_peer = False
+                while refused:
+                    # A refused pass is often a peer (the dashboard, another
+                    # consolidate run) holding the session's lease. Wait it out
+                    # and read the transcript again: when the peer drained it,
+                    # there is nothing left to retry. Each retry follows a peer
+                    # that held the lease, so it can lose to the next one too.
+                    peer = await _await_peer_consolidation(key)
+                    left = await asyncio.to_thread(conv_log.unconsolidated_count, key)
+                    if left < 1:
+                        drained_by_peer = True
+                        break
+                    if not peer:
+                        break
+                    refused = not await consolidator.consolidate_now(key)
+                if drained_by_peer:
+                    print(f"  {key}: consolidated by another Kiro Crew process, nothing left to do")
+                    continue
+                if refused:
                     print(f"  {key}: no completed pass recorded", file=sys.stderr)
                     unfinished += 1
                     continue
@@ -282,8 +342,10 @@ def _consolidate_cmd(args) -> None:
                 # process exits here, with no idle sweep behind it to finish a
                 # remainder, so a bare "done" would be the last word on messages
                 # nothing has read.
-                left = conv_log.unconsolidated_count(key)
-                if left and _session_touched_sensitive(conv_log._read_messages(key)):
+                left = await asyncio.to_thread(conv_log.unconsolidated_count, key)
+                if left and _session_touched_sensitive(
+                    await asyncio.to_thread(conv_log._read_messages, key)
+                ):
                     # consolidate_now skips a sensitive session on purpose (before
                     # the first pass, or once it turns sensitive mid-drain) and
                     # returns True. That is a skip, not a stalled drain: rerunning
@@ -303,20 +365,24 @@ def _consolidate_cmd(args) -> None:
                 unfinished += 1
         return unfinished
 
-    if consolidate_all:
-        keys = [
-            f.stem
-            for f in conv_log._dir.glob("*.jsonl")
-            if conv_log.unconsolidated_count(f.stem) > 0
-        ]
-        if not keys:
-            print("No sessions with unconsolidated messages.")
-            return
-        print(f"Consolidating {len(keys)} session(s)...")
-        unfinished = asyncio.run(_run(keys))
-    else:
-        print(f"Consolidating session: {session_key}")
-        unfinished = asyncio.run(_run([session_key]))
+    # Closing empties the store's -wal, which its connection leaves behind otherwise.
+    try:
+        if consolidate_all:
+            keys = [
+                f.stem
+                for f in conv_log._dir.glob("*.jsonl")
+                if conv_log.unconsolidated_count(f.stem) > 0
+            ]
+            if not keys:
+                print("No sessions with unconsolidated messages.")
+                return
+            print(f"Consolidating {len(keys)} session(s)...")
+            unfinished = asyncio.run(_run(keys))
+        else:
+            print(f"Consolidating session: {session_key}")
+            unfinished = asyncio.run(_run([session_key]))
+    finally:
+        vector_memory.close()
 
     if unfinished:
         print(f"\n{unfinished} session(s) did not finish consolidating.", file=sys.stderr)

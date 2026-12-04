@@ -1,8 +1,9 @@
 """Switching an installed app on and off, and opening it.
 
 ``handle_enable_app`` and ``handle_disable_app`` with the built-in service sync they
-drive and the client-install platform check (``_client_install_manifest``), and
-``handle_open_app`` with the desktop environment its ``openCommand`` launcher keeps.
+drive, and ``handle_open_app`` with the desktop environment its ``openCommand``
+launcher keeps. The ``setup.onEnable`` runner and its client-install platform check
+are in ``routes_lifecycle``, shared with the update routes.
 
 Part of the ``kiro_crew.apps.routes`` family: callers and tests reach every name here
 as ``kiro_crew.apps.routes.<name>``, and a patch there reaches this module too
@@ -16,7 +17,8 @@ import importlib
 import json
 import logging
 import os
-import sys
+import threading
+import time
 from typing import Any
 
 from aiohttp import web
@@ -28,9 +30,6 @@ from kiro_crew.apps.dependencies import resolve_dependencies as _resolve_deps
 from kiro_crew.apps.event_bus import build_broadcast_fn
 from kiro_crew.apps.execution import app_execution_denied
 from kiro_crew.apps.hooks_integration import on_app_enable
-
-# Aliased to keep `routes._run_lifecycle_script` patchable, which several tests rely on.
-from kiro_crew.apps.lifecycle_scripts import run_lifecycle_script as _run_lifecycle_script
 from kiro_crew.apps.manager import (
     app_enabled_state,
     app_lifecycle_lock,
@@ -38,16 +37,19 @@ from kiro_crew.apps.manager import (
     disable_app,
     enable_app,
     get_app,
+    revoke_agent_tools,
 )
-from kiro_crew.apps.manifest import Dependencies, PlatformConfig
+from kiro_crew.apps.manifest import Dependencies
 from kiro_crew.apps.point_grants import point_grant_families
 from kiro_crew.apps.registry import _manifest_shell_platform_refusal, minimal_env
+from kiro_crew.apps.routes_kiro import kiro_consent_refusal
 from kiro_crew.apps.routes_lifecycle import (
     _backend_platform_refusal,
     _deregister_app_off_loop,
     _redact_warning,
     _refuse_while_startup_hook_runs,
     _register_app_off_loop,
+    _run_on_enable_script,
     _unregister_notification_channels,
 )
 from kiro_crew.apps.spawn_sdk import build_spawn_impl
@@ -55,6 +57,7 @@ from kiro_crew.apps.teardown import teardown_app_runtime
 from kiro_crew.config.loader import ConfigReadError, config_path, update_config_locked
 from kiro_crew.executors import subprocess_executor
 from kiro_crew.sandbox import (
+    app_backend_secret_mask_targets,
     cgroup_scope_argv,
     create_subprocess_limited,
     scrub_env,
@@ -198,32 +201,40 @@ async def _notify_builtin_service(request: web.Request, name: str) -> str | None
         return f"restart failed: {exc}"
 
 
-def _client_install_manifest(manifest: dict[str, Any]) -> PlatformConfig | None:
-    """The app's :class:`PlatformConfig` when it is a CLIENT-install app, else ``None``.
+#: The most ``agentToolsRevoke`` entries one request reads; a switch sends one.
+MAX_AGENT_TOOLS_REVOKE = 16
 
-    A ``client`` app's real payload is a desktop application the user installs on
-    their OWN machine; what the gateway holds is metadata plus a dashboard page.
-    So its lifecycle scripts address something that legitimately may not be on
-    this host, which is what makes them advisory rather than a health check —
-    see :func:`handle_enable_app`.
 
-    Never raises. ``PlatformConfig.from_dict`` iterates ``os`` and ``arch``
-    directly, so a hand-edited ``app.json`` carrying ``"os": null`` raises
-    ``TypeError`` there; this is the first place the enable path parses
-    ``platform`` at all, so an unguarded call would turn a malformed manifest into
-    a 500 on enable. A manifest this app cannot read is treated as "not a client
-    app", which keeps the strict rollback behavior rather than silently widening
-    the advisory path.
+async def _revoke_agent_tools(request: web.Request, name: str, raw: Any) -> web.Response:
+    """``agentToolsRevoke``: a dashboard user turns approved agent tools off (``revoke_agent_tools``).
+
+    The caller already passed ``handle_enable_app``'s gates: an app token is refused,
+    and ``require_owner_dashboard_request`` admits only a signed-in dashboard user
+    (the owner or a Shared Crew teammate). The app is not enabled or touched otherwise.
     """
-    platform_raw = manifest.get("platform")
-    if not isinstance(platform_raw, dict):
-        return None
-    try:
-        platform_cfg = PlatformConfig.from_dict(platform_raw)
-    except (TypeError, ValueError) as exc:
-        logger.warning("Ignoring an unreadable platform block on app enable: %s", exc)
-        return None
-    return platform_cfg if platform_cfg.installMode == "client" else None
+    if (
+        not isinstance(raw, list)
+        or len(raw) > MAX_AGENT_TOOLS_REVOKE
+        or not all(isinstance(e, str) for e in raw)
+    ):
+        return web.json_response(
+            {
+                "error": f"agentToolsRevoke must list at most {MAX_AGENT_TOOLS_REVOKE} entries",
+                "code": "invalid_agent_tools_revoke",
+            },
+            status=400,
+        )
+    async with app_lifecycle_lock(name):
+        result = await asyncio.to_thread(revoke_agent_tools, name, raw)
+    if result.error_code == "agent_tools_not_saved":
+        return web.json_response(
+            {"error": result.error, "code": "agent_tools_not_saved"}, status=500
+        )
+    if not result.ok:
+        return web.json_response(
+            {"error": result.error, "code": "agent_tools_revoke_failed"}, status=400
+        )
+    return web.json_response(result.to_dict())
 
 
 async def handle_enable_app(request: web.Request) -> web.Response:
@@ -238,7 +249,7 @@ async def handle_enable_app(request: web.Request) -> web.Response:
     server-install app the script is part of bringing the app up, so a failure
     means the app would be enabled but broken and rolling back is right. A client
     app's script instead launches a desktop application distributed SEPARATELY
-    (``crew-companion``'s ``open "$HOME/Applications/Crew Companion.app"``), so on
+    (an ``open "$HOME/Applications/<App>.app"``), so on
     a host where the user has not installed that application yet the script can
     only fail — and rolling back made the dashboard half of the app impossible to
     enable at all, reporting "onEnable script failed — app remains disabled" with
@@ -286,6 +297,7 @@ async def handle_enable_app(request: web.Request) -> web.Response:
     info = await asyncio.to_thread(get_app, name)
     if not info:
         return web.json_response({"error": f"app {name!r} not installed"}, status=404)
+    from kiro_crew import bot_chat_app_tools
 
     body: dict[str, Any] = {}
     if request.can_read_body:
@@ -298,7 +310,14 @@ async def handle_enable_app(request: web.Request) -> web.Response:
             # before parsing: a bad charset or invalid bytes must land on the
             # same "no body" path as malformed JSON, not a 500.
             pass
+    if "agentToolsRevoke" in body:
+        # The app page's switch: it only narrows, and does nothing else on this route.
+        return await _revoke_agent_tools(request, name, body["agentToolsRevoke"])
     session_approval_consent = body.get("sessionApprovalConsent") is True
+    # Whether the disclosure the owner confirmed named member threads. Consent
+    # covers only what was shown, so it travels with the request rather than
+    # being inferred from the manifest at write time (``enable_app``).
+    member_threads_consent = session_approval_consent and body.get("memberThreadsConsent") is True
     # The entries the owner was shown, as {"api": [...], "events": [...], ...}.
     # Anything else approves nothing: a bare flag cannot say what was seen.
     raw_grants = body.get("grantsConsent")
@@ -318,21 +337,13 @@ async def handle_enable_app(request: web.Request) -> web.Response:
         denied = await require_owner_dashboard_request(request, "app_enable_session_consent")
         if denied is not None:
             return denied
+        # Kiro operations run with the host owner's own Kiro sign-in: the host owner only.
+        denied = kiro_consent_refusal(request, grants_consent)
+        if denied is not None:
+            return denied
 
     resources = info.get("resources", "gateway")
     manifest = info.get("manifest", {})
-    on_enable = (manifest.get("setup") or {}).get("onEnable", "")
-    # The record carries the timeout as `int()` read it, the form the signature
-    # covers; the 1..300 bound is applied (and a clamp logged) here, where the script
-    # runs under the app lifecycle lock. A local import keeps this helper out of the
-    # names the routes facade serves from this module.
-    from kiro_crew.apps.manifest import lifecycle_timeout_seconds
-
-    enable_timeout = lifecycle_timeout_seconds(
-        (manifest.get("setup") or {}).get("onEnableTimeout"),
-        app_name=name,
-        field_name="onEnableTimeout",
-    )
 
     # Per-app lifecycle lock: enable mutates metadata, registers resources,
     # and starts the backend — must not interleave with a concurrent
@@ -346,6 +357,7 @@ async def handle_enable_app(request: web.Request) -> web.Response:
             enable_app,
             name,
             session_approval_consent=session_approval_consent,
+            member_threads_consent=member_threads_consent,
             grants_consent=grants_consent,
         )
         if not result.ok:
@@ -359,6 +371,16 @@ async def handle_enable_app(request: web.Request) -> web.Response:
             return web.json_response(result.to_dict(), status=400)
 
         resp: dict[str, Any] = result.to_dict()
+        if grants_consent and grants_consent.get("browserRecipeWatch"):
+            # A watch with nothing to run has ended; the new yes starts it again.
+            from kiro_crew.dashboard.handlers.browser_media_watch import (  # noqa: PLC0415
+                watch_app_tabs,
+            )
+
+            try:
+                watch_app_tabs(request.app.get("state"), name)
+            except Exception:  # noqa: BLE001 - the approval is stored; a watch starts later
+                logger.warning("could not restart the media watch of an app", exc_info=True)
 
         # Register resources if gateway-managed
         if resources == "gateway":
@@ -410,59 +432,43 @@ async def handle_enable_app(request: web.Request) -> web.Response:
         # Run onEnable script. A client-install app's script is advisory: it
         # addresses a separately-distributed desktop application, so it neither
         # gates nor rolls back the enable (see this handler's docstring).
-        client_platform = _client_install_manifest(manifest)
-        if (
-            on_enable
-            and client_platform is not None
-            and not client_platform.supports_platform(sys.platform)
-        ):
-            resp["onEnable"] = {
-                "output": "",
-                "failed": False,
-                "skipped": "unsupported_platform",
-            }
-        elif on_enable:
-            script_output = await _run_lifecycle_script(
-                name, on_enable, timeout=enable_timeout, action="on_enable"
-            )
-            if script_output.get("failed") and client_platform is None:
+        on_enable, roll_back = await _run_on_enable_script(name, manifest)
+        if on_enable is not None:
+            if roll_back:
                 # Rollback: disable the app again
                 if resources == "gateway":
                     await asyncio.get_running_loop().run_in_executor(
                         subprocess_executor(), stop_app_backend, name
                     )
                     await _deregister_app_off_loop(name)
-                await asyncio.to_thread(disable_app, name)
+                disabled = await asyncio.to_thread(disable_app, name)
+                # `disable_app` fails closed (an unrecorded disable, an unrevoked
+                # host-exec grant), so only its result may say the app is off.
+                if disabled.ok:
+                    error = "onEnable script failed — app remains disabled"
+                else:
+                    error = _redact_warning(
+                        "onEnable script failed and the app could not be disabled: "
+                        + (disabled.error or "unknown error")
+                    )
                 sel().log_api_access(
                     caller="dashboard",
                     operation="app_enable",
                     outcome="failed",
                     resources=name,
-                    error="onEnable script failed",
+                    error="onEnable script failed" if disabled.ok else error,
                 )
-                from kiro_crew.security import redact_credentials
-
-                cleaned, _ = redact_credentials(script_output.get("output", ""))
                 return web.json_response(
                     {
                         "ok": False,
                         "name": name,
-                        "error": "onEnable script failed — app remains disabled",
-                        "script_output": cleaned,
+                        "error": error,
+                        "script_output": on_enable["output"],
                         "code": "on_enable_failed",
                     },
                     status=400,
                 )
-            resp["onEnable"] = {
-                "output": "",
-                "failed": False,
-            }
-            if script_output.get("output"):
-                from kiro_crew.security import redact_credentials
-
-                cleaned, _ = redact_credentials(script_output.get("output", ""))
-                resp["onEnable"]["output"] = cleaned
-            resp["onEnable"]["failed"] = script_output.get("failed", False)
+            resp["onEnable"] = on_enable
 
         # Invoke Python lifecycle hooks (routes + on_startup) — runs AFTER shell scripts
         try:
@@ -517,7 +523,7 @@ async def handle_enable_app(request: web.Request) -> web.Response:
                 # stalls -- the property the previous ``to_thread`` was there for.
                 #
                 # Lock order is app_lifecycle_lock -> config lock, matching
-                # ``handle_app_uninstall`` (routes.py), which already nests them that way
+                # ``_run_uninstall`` (routes_uninstall.py), which already nests them that way
                 # for the same reason. Verified across the tree: 14 functions take
                 # ``app_lifecycle_lock`` and none of them is reachable from inside a
                 # config-lock block, so the reverse order does not exist.
@@ -538,10 +544,31 @@ async def handle_enable_app(request: web.Request) -> web.Response:
                 if svc_warn:
                     resp.setdefault("warnings", []).append(_redact_warning(svc_warn))
 
+        # The record as enabled, not as read before the lock: a reinstall it waited on
+        # may have changed the servers.
+        enabled_info = await asyncio.to_thread(get_app, name) or {}
+        reach_chats = enabled_info.get("resources", "gateway") == "gateway" and bool(
+            enabled_info.get("manifest", {}).get("mcpServers")
+        )
         sel().log_api_access(
             caller="dashboard", operation="app_enable", outcome="completed", resources=name
         )
-        return web.json_response(resp)
+        # Under the lock, so a disable that waits on it announces after this, never before.
+        _announce_app_state(request, name, enabled=True)
+
+    # After the lock: a gateway-managed app's MCP servers are in the agent spec, or will be
+    # once its backend's health watch writes an HTTP one, so end as an MCP page write does
+    # and a chat already open gets them too (app-kit-platform §1).
+    if reach_chats:
+        from kiro_crew.dashboard.handlers.template_server_request import _reach_sessions
+
+        try:
+            await _reach_sessions(request)
+        except Exception:  # noqa: BLE001 - the enable has committed
+            logger.warning("Open chats did not get %s's MCP change", name, exc_info=True)
+    # A Bot chat the owner turned this app's server on for reconnects (``bot_chat_app_tools``).
+    await bot_chat_app_tools.after_app_change(request.app.get("state"))
+    return web.json_response(resp)
 
 
 async def handle_disable_app(request: web.Request) -> web.Response:
@@ -561,14 +588,32 @@ async def handle_disable_app(request: web.Request) -> web.Response:
     name = request.match_info["name"]
     info = await asyncio.to_thread(get_app, name)
     if not info:
+        # No installed record, but a Bot chat may still run the app's tools: stop
+        # those from the Bot tracking tables before answering.
+        from kiro_crew.bot_chat_ending_fence import stop_tracked_bot_chats
+
+        failed = await stop_tracked_bot_chats(request.app.get("state"), name)
+        if failed:
+            return web.json_response(
+                {
+                    "error": f"app {name!r} is not installed, but its Bot chats could not be stopped",
+                    "code": "bot_chat_stop_incomplete",
+                    "bot_chat_stop_failed": failed,
+                    "retryable": True,
+                },
+                status=409,
+            )
         return web.json_response({"error": f"app {name!r} not installed"}, status=404)
 
     warnings: list[str] = []
+    _disable_bot_stop_failures: list[str] = []
+    from kiro_crew.bot_chat_app_tools import app_stop_fence
 
     # Per-app lifecycle lock: disable stops the backend and deregisters
     # resources — must not interleave with a concurrent install/update/
-    # uninstall/enable of the same app.
-    async with app_lifecycle_lock(name):
+    # uninstall/enable of the same app. The stop fence spans the teardown and
+    # the disabled-state write, so no Bot chat mounts the app in between.
+    async with app_lifecycle_lock(name), app_stop_fence(name):
         startup_refusal = await _refuse_while_startup_hook_runs(name, action="disable")
         if startup_refusal is not None:
             return startup_refusal
@@ -586,13 +631,21 @@ async def handle_disable_app(request: web.Request) -> web.Response:
         # resources through the ONE shared teardown that revoking an app's
         # third-party execution grant also calls — see apps/teardown.py. Keeping a
         # second copy here is how the revoke path came to miss steps.
-        teardown = await teardown_app_runtime(name, info)
+        teardown = await teardown_app_runtime(name, info, state=request.app.get("state"))
         # This handler's documented contract is that disable proceeds even when a
         # step fails, so both lists become user-visible warnings rather than an
         # abort. (Trust revocation treats `failures` as fatal instead — it must not
         # claim an app was stopped when its crons may still fire.)
         for note in (*teardown.warnings, *teardown.failures):
             warnings.append(_redact_warning(note))
+        # Bot-chat stop failures go in their own key, which the Apps page shows
+        # as the stop-failed notice with the Bots' names and a retry, the same
+        # notice uninstall and trust revoke get; they are not repeated as raw
+        # warnings, which would name the Bots by slug.
+        _disable_bot_stop_failures = teardown.bot_stop_failures
+        if teardown.bot_stop_errored and not _disable_bot_stop_failures:
+            # stop_app_bot_chat_servers raised: which Bot chats still run is unknown.
+            _disable_bot_stop_failures = ["unknown"]
 
         result = await asyncio.to_thread(disable_app, name)
         if not result.ok:
@@ -607,11 +660,10 @@ async def handle_disable_app(request: web.Request) -> web.Response:
         _unregister_notification_channels(request, name)
 
         # Run builtin on_disable hook if available. `name` is the manifest name
-        # (hyphenated, e.g. `code-review-sage`) while `BUILTIN_NAMES` and the
+        # (hyphenated, e.g. `issue-radar`) while `BUILTIN_NAMES` and the
         # package dirs use underscores, so the membership test and the import both
         # need the normalized form — without it this hook is unreachable for every
-        # multi-word builtin, which is all of them but `meetings`, `mochi` and
-        # `papyrus`.
+        # multi-word builtin, which is all of them but `mochi`.
         module_name = name.replace("-", "_")
         from kiro_crew.apps.builtin_adoption import builtin_package_released
 
@@ -647,7 +699,7 @@ async def handle_disable_app(request: web.Request) -> web.Response:
                 # stalls -- the property the previous ``to_thread`` was there for.
                 #
                 # Lock order is app_lifecycle_lock -> config lock, matching
-                # ``handle_app_uninstall`` (routes.py), which already nests them that way
+                # ``_run_uninstall`` (routes_uninstall.py), which already nests them that way
                 # for the same reason. Verified across the tree: 14 functions take
                 # ``app_lifecycle_lock`` and none of them is reachable from inside a
                 # config-lock block, so the reverse order does not exist.
@@ -672,7 +724,82 @@ async def handle_disable_app(request: web.Request) -> web.Response:
         resp = result.to_dict()
         if warnings:
             resp["warnings"] = warnings
-        return web.json_response(resp)
+        if _disable_bot_stop_failures:
+            resp["bot_chat_stop_failed"] = _disable_bot_stop_failures
+        # Under the lock, so an enable that waits on it announces after this, never
+        # before: a late "off" would otherwise overwrite that "on" in every tab.
+        await _end_turned_off_app_views(request, name)
+
+    # After the lock: the teardown removed an enabled, gateway-managed app's MCP servers
+    # from the agent spec, so end as an MCP page write does and a chat already open
+    # drops them too (app-kit-platform §1).
+    gateway_managed = info.get("resources", "gateway") == "gateway"
+    if info.get("enabled") and gateway_managed and (info.get("manifest") or {}).get("mcpServers"):
+        from kiro_crew.dashboard.handlers.template_server_request import _reach_sessions
+
+        try:
+            await _reach_sessions(request)
+        except Exception:  # noqa: BLE001 - the disable has committed
+            logger.warning("Open chats did not get %s's MCP change", name, exc_info=True)
+    # Bot chat stop and after_app_change are handled inside teardown_app_runtime
+    # (called with state= above) so session_consent.py and other non-handler paths
+    # are covered too.  No separate calls here.
+    return web.json_response(resp)
+
+
+async def _end_turned_off_app_views(request: web.Request, name: str) -> None:
+    """Stop the live browser views of *name*'s slots and tell every open dashboard.
+
+    The ``app_state`` frame lets a tab that shows the app (or its view) re-read the
+    app list at once instead of on its next focus. Best effort: the disable has
+    committed, and every live-view route refuses an off app's slot anyway. The caller
+    holds ``app_lifecycle_lock(name)`` (see ``_announce_app_state``).
+    """
+    state = request.app.get("state")
+    try:
+        from kiro_crew.dashboard.handlers.browser_live import end_app_browser_views  # noqa: PLC0415
+
+        await end_app_browser_views(state, name)
+    except Exception:  # noqa: BLE001 - the disable has committed
+        logger.warning("Live browser views of %s did not end", name, exc_info=True)
+    _announce_app_state(request, name, enabled=False)
+
+
+#: This gateway process, for ``app_state`` frames (see ``_announce_app_state``).
+_APP_STATE_BOOT = os.urandom(16).hex()
+_APP_STATE_SEQ_LOCK = threading.Lock()
+_app_state_last_seq = 0
+
+
+def _next_app_state_seq() -> int:
+    """A strictly increasing ``seq``. ``monotonic_ns`` never goes back but can repeat:
+    on Windows (about 15 ms a tick) two frames can read the same value."""
+    global _app_state_last_seq
+    with _APP_STATE_SEQ_LOCK:
+        _app_state_last_seq = max(time.monotonic_ns(), _app_state_last_seq + 1)
+        return _app_state_last_seq
+
+
+def _announce_app_state(request: web.Request, name: str, *, enabled: bool) -> None:
+    """Tell every open dashboard that *name* was turned on or off (``app_state``).
+
+    An app page reads its app once, so without this a tab keeps showing an app that
+    another tab turned off. Callers hold ``app_lifecycle_lock(name)``, so frames of one
+    app go out in the order the changes committed. ``seq`` says that order to a tab
+    that gets them out of order anyway (a reconnect): it is strictly increasing
+    within one process (``_next_app_state_seq``). ``boot`` is drawn once per process,
+    so a tab takes any ``seq`` from a gateway that restarted (a pid can repeat, and
+    the clock can restart lower). Best effort: the change has committed.
+    """
+    state = request.app.get("state")
+    broadcast = getattr(state, "broadcast_ws", None) if state is not None else None
+    if broadcast is None:
+        return
+    frame = {"app": name, "enabled": enabled, "seq": _next_app_state_seq(), "boot": _APP_STATE_BOOT}
+    try:
+        broadcast("app_state", frame)
+    except Exception:  # noqa: BLE001 - best effort
+        logger.debug("app_state broadcast for %s failed", name, exc_info=True)
 
 
 async def handle_open_app(request: web.Request) -> web.Response:
@@ -714,7 +841,9 @@ async def handle_open_app(request: web.Request) -> web.Response:
     if not open_cmd:
         return web.json_response({"error": "app has no openCommand"}, status=400)
 
-    denied = app_execution_denied(
+    # Off-loop: a granted app's admission reads its installed row (``get_app``).
+    denied = await asyncio.to_thread(
+        app_execution_denied,
         name,
         action="open_command",
         app_root=apps_dir() / name,
@@ -770,7 +899,10 @@ async def handle_open_app(request: web.Request) -> web.Response:
     try:
         base_cmd = ["/bin/sh", "-c", open_cmd]
         sandboxed_cmd, _cleanup = await wrap_argv_async(
-            base_cmd, mode="standard", _prepare=wrap_argv
+            base_cmd,
+            mode="standard",
+            _prepare=wrap_argv,
+            extra_hidden_dirs=await asyncio.to_thread(app_backend_secret_mask_targets),
         )
         sandboxed_cmd = cgroup_scope_argv(sandboxed_cmd)  # cgroup DoS ceiling
         # The manifest's own shell string runs here, and an installed app is

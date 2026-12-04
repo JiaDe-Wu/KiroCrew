@@ -28,6 +28,7 @@ from kiro_crew.pod import cli as pod_cli
 from kiro_crew.pod import runtime as rt
 from kiro_crew.pod import unit as unit_mod
 from kiro_crew.pod.config import PodConfig
+from kiro_crew.service.common import systemd_quote
 
 # The invoking user's REAL home, captured at import time — before the autouse
 # ``_isolate_pod_host_state`` fixture pins HOME to a tmp dir. Used only to assert
@@ -154,10 +155,11 @@ class TestUnitExecSelfHeal:
     def test_dangling_binary_detected(self, tmp_path, monkeypatch):
         from kiro_crew.pod import unit as unit_mod
 
+        dangling = (tmp_path / "gone/.venv/bin/kirocrew").as_posix()
         cfg = self._cfg_with_unit(
             tmp_path,
             monkeypatch,
-            f"ExecStart={(tmp_path / 'gone/.venv/bin/kirocrew').as_posix()} pod _run %i",
+            f"ExecStart={systemd_quote(dangling)} pod _run %i",
         )
         assert unit_mod.unit_exec_ok(cfg) is False
 
@@ -167,7 +169,9 @@ class TestUnitExecSelfHeal:
         exe = tmp_path / "kirocrew"
         exe.write_text("#!/bin/sh\n")
         exe.chmod(0o755)
-        cfg = self._cfg_with_unit(tmp_path, monkeypatch, f"ExecStart={exe.as_posix()} pod _run %i")
+        cfg = self._cfg_with_unit(
+            tmp_path, monkeypatch, f"ExecStart={systemd_quote(exe.as_posix())} pod _run %i"
+        )
         assert unit_mod.unit_exec_ok(cfg) is True
 
     def test_missing_unit_file_detected(self, tmp_path, monkeypatch):
@@ -187,10 +191,14 @@ class TestUnitExecSelfHeal:
         exe = tmp_path / "kirocrew"
         exe.write_text("#!/bin/sh\n")
         exe.chmod(0o755)
-        cfg = self._cfg_with_unit(tmp_path, monkeypatch, f"ExecStart={exe.as_posix()} pod _run %i")
+        cfg = self._cfg_with_unit(
+            tmp_path, monkeypatch, f"ExecStart={systemd_quote(exe.as_posix())} pod _run %i"
+        )
         unit_path = tmp_path / "pod@.service"
         assert unit_mod.unit_is_current(cfg) is True  # what this build renders
-        unit_path.write_text(unit_path.read_text() + f"ExecStopPost={exe} pod _cleanup %i\n")
+        unit_path.write_text(
+            unit_path.read_text() + f"ExecStopPost={systemd_quote(str(exe))} pod _cleanup %i\n"
+        )
         assert unit_mod.unit_is_current(cfg) is False
 
     @requires_posix_pod_lifecycle
@@ -333,6 +341,25 @@ class TestPlatformGuard:
         assert result.status == rt.USER_BUS_REACHABLE
         assert result.detail == "degraded"
 
+    def test_a_systemctl_that_does_not_answer_is_a_pod_error(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The verbs' dispatch turns a PodError into one line; a raw timeout was a traceback.
+
+        Not PodBackendAbsent: a manager that did not answer is no proof that no pod runs.
+        """
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+        monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+        (tmp_path / "bus").touch()
+
+        def _stuck(cmd, **kwargs):
+            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 15))
+
+        monkeypatch.setattr(rt, "_run", _stuck)
+        with pytest.raises(rt.PodError, match="did not answer") as exc:
+            rt.active_names(PodConfig.load())
+        assert not isinstance(exc.value, rt.PodBackendAbsent)
+
     def test_user_bus_probe_classifies_outer_sandbox_denial(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
@@ -356,6 +383,11 @@ class TestPlatformGuard:
         assert "container" in message
         assert "launcher shim" in message
         assert "host shell" in message
+        # The usual caller is an agent's sandboxed shell: name the tool path.
+        assert rt.AGENT_POD_TOOLS_HINT in message
+        assert "pod_up" in message and "Dev Fleet" in message
+        # Only tools the adoption-pinned Dev Fleet release declares are named.
+        assert "pod_api" not in message and "pod_provision" not in message
 
     def test_stale_explicit_bus_address_is_operational_error(
         self, monkeypatch: pytest.MonkeyPatch
@@ -644,6 +676,27 @@ class TestPlatformGuard:
         assert not isinstance(exc.value, rt.PodBackendAbsent)
         with pytest.raises(rt.PodError, match="trusted system"):
             rt.systemctl("list-units")
+
+    def test_recent_journal_never_runs_a_path_journalctl(
+        self, cfg: PodConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setattr(rt, "IS_MACOS", False)
+        monkeypatch.setattr(rt, "IS_WINDOWS", False)
+        monkeypatch.setattr(rt, "require_systemd", lambda: None)
+        impostor_dir = tmp_path / "bin"
+        impostor_dir.mkdir()
+        marker = tmp_path / "impostor-ran"
+        impostor = impostor_dir / "journalctl"
+        impostor.write_text(f'#!/bin/sh\necho ran > "{marker}"\n', encoding="utf-8")
+        impostor.chmod(0o755)
+        monkeypatch.setenv("PATH", str(impostor_dir))
+        monkeypatch.setattr(platform_compat, "trusted_system_bin", lambda _name: None)
+
+        said = rt.recent_journal(cfg, "alpha", 5)
+
+        assert not marker.exists(), "a journalctl found on PATH was run"
+        assert said.startswith("(could not read the pod journal:")
+        assert "trusted system directories" in said
 
     def test_recent_journal_gated(self, cfg: PodConfig, monkeypatch: pytest.MonkeyPatch) -> None:
         """journalctl is a sibling of systemctl, not routed through it — gate it too."""
@@ -945,12 +998,14 @@ class TestSessionBus:
         etc = tmp_path / "etc"
         vendor.mkdir()
         etc.mkdir()
+        # The unit-path walk under test is the fallback for an unanswerable system manager.
+        monkeypatch.setattr(rt, "_system_load_state", lambda _unit: None)
         monkeypatch.setattr(rt, "_SYSTEMD_SYSTEM_UNIT_DIRS", (str(etc), str(vendor)))
         assert rt.user_manager_unit(4242) is None
 
         # A uid unit in a NON-`/etc` directory must count. Searching a narrower
-        # list for this shape than for the template is what made the probe report
-        # "absent" on a host with a working manager, which is the bug this PR fixes.
+        # list for this shape than for the template makes the probe report
+        # "absent" on a host with a working manager.
         (vendor / "user@4242.service").touch()
         # Build the expectation the way the probe does. These are systemd unit
         # paths, so the probe joins with "/" on every platform; rendering the
@@ -982,25 +1037,81 @@ class TestSessionBus:
         assert "Fix: loginctl enable-linger" in msg
         assert "cannot help" not in msg
 
-    def test_missing_bus_is_reported_without_spawning(
+    def test_missing_bus_spawns_only_the_system_unit_query(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         monkeypatch.setattr(rt, "IS_MACOS", False)
         monkeypatch.setattr(rt, "IS_WINDOWS", False)
         monkeypatch.setattr(rt, "IS_LINUX", True)
         monkeypatch.setattr(rt.shutil, "which", lambda _n: "/usr/bin/systemctl")
+        monkeypatch.setattr(
+            rt.platform_compat, "trusted_system_bin", lambda _n: "/usr/bin/systemctl"
+        )
+        monkeypatch.setattr(rt.os, "getuid", lambda: 4242, raising=False)
+        monkeypatch.setattr(rt, "_SYSTEMD_SYSTEM_UNIT_DIRS", (str(tmp_path / "units"),))
         self._bus(monkeypatch, tmp_path / "run", exists=False)
         spawned: list[list[str]] = []
-        monkeypatch.setattr(rt, "_run", lambda cmd, **_kwargs: spawned.append(cmd))
+
+        def _failing_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+            spawned.append(cmd)
+            return subprocess.CompletedProcess(cmd, 1, "", "Failed to connect to bus")
+
+        monkeypatch.setattr(rt, "_run", _failing_run)
 
         result = rt.probe_user_bus()
         assert result.status == rt.USER_BUS_NO_SESSION
         assert result.detail == ""
+        assert spawned == []
+        # Each gate asks the SYSTEM manager which remedy applies, once, and even a
+        # failed answer leaves the refusal PodBackendAbsent.
         with pytest.raises(rt.PodBackendAbsent):
             rt.require_systemd()
         with pytest.raises(rt.PodBackendAbsent):
             rt.require_backend()
-        assert spawned == []
+        show = ["/usr/bin/systemctl", "show", "--property=LoadState", "user@4242.service"]
+        assert spawned == [show, show]
+
+    def test_user_manager_unit_takes_the_system_managers_answer(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """systemd decides presence: a masked unit is absent though its file is on disk."""
+        (tmp_path / "user@.service").touch()
+        monkeypatch.setattr(rt, "_SYSTEMD_SYSTEM_UNIT_DIRS", (str(tmp_path),))
+        monkeypatch.setattr(
+            rt.platform_compat, "trusted_system_bin", lambda _n: "/usr/bin/systemctl"
+        )
+        spawned: list[list[str]] = []
+
+        def _run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+            spawned.append(cmd)
+            return answer
+
+        monkeypatch.setattr(rt, "_run", _run)
+
+        answer = _cp(stdout="LoadState=masked\n")
+        assert rt.user_manager_unit(4242) is None
+        assert spawned == [
+            ["/usr/bin/systemctl", "show", "--property=LoadState", "user@4242.service"]
+        ]
+        answer = _cp(stdout="LoadState=not-found\n")
+        assert rt.user_manager_unit(4242) is None
+        answer = _cp(stdout="LoadState=loaded\n")
+        assert rt.user_manager_unit(4242) == "user@4242.service"
+        # A manager that cannot answer falls back to the unit-path walk.
+        walked = f"{tmp_path}/user@.service"
+        answer = _cp(returncode=1, stderr="Failed to connect to bus: No such file or directory")
+        assert rt.user_manager_unit(4242) == walked
+        answer = _cp(returncode=1, stdout="LoadState=not-found\n")
+        assert rt.user_manager_unit(4242) == walked
+        for stdout in ("", "LoadState=\n", "loaded\n"):
+            answer = _cp(stdout=stdout)
+            assert rt.user_manager_unit(4242) == walked
+
+        def _hung(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+            raise subprocess.TimeoutExpired(cmd, 0)
+
+        monkeypatch.setattr(rt, "_run", _hung)
+        assert rt.user_manager_unit(4242) == walked
 
     def test_systemctl_env_is_the_only_env_source_for_systemd_calls(self) -> None:
         """Anti-regression: a future direct ``subprocess.run(["systemctl", ...])``
@@ -1066,13 +1177,10 @@ class TestSessionBus:
             ):
                 continue
             literal_systemd += 1
-            assert _uses_systemctl_env(
-                node
-            ), f"line {node.lineno}: {head.value} spawned without env=_systemctl_env()"
 
-        # journalctl in recent_journal is the one literal systemd spawn; if that
-        # drops to zero the scan above has stopped covering anything.
-        assert literal_systemd >= 1, "no literal systemd spawn found — scan is inert"
+        # A bare systemctl/journalctl head would be resolved from PATH; every systemd
+        # spawn names a trusted absolute binary and goes through _run instead.
+        assert literal_systemd == 0, "a systemd tool is spawned by bare name, not via _run"
         # The variable-argv chokepoint every systemctl() call funnels through.
         chokepoint = next(
             n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_run"
@@ -1082,3 +1190,13 @@ class TestSessionBus:
             for n in ast.walk(chokepoint)
             if isinstance(n, ast.Call)
         ), "_run no longer passes env=_systemctl_env()"
+        # The journal read is a systemd spawn too, so the chokepoint check covers it.
+        recent = next(
+            n
+            for n in ast.walk(tree)
+            if isinstance(n, ast.FunctionDef) and n.name == "recent_journal"
+        )
+        assert any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_run"
+            for n in ast.walk(recent)
+        ), "recent_journal no longer spawns journalctl through _run"

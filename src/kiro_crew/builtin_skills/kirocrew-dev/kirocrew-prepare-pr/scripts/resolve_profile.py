@@ -33,13 +33,15 @@ silently ignored (so the profile is never quietly wrong).
 
 Usage:  python3 resolve_profile.py [repo_root] [base_ref]
         (repo defaults to git toplevel or CWD; base_ref pins every profile
-        input. When omitted, the remote default branch is used if one exists;
-        only a repo with no remote is read from the working tree.)
-Exit:   0 resolved (JSON on stdout) - 2 env / parse error
+        input, and a branch name there means its origin copy. When omitted, the
+        remote default branch is used if one exists; only a repo with no remote
+        is read from the working tree.)
+Exit:   0 resolved (JSON on stdout) - 2 env / parse / usage error
 """
 
 import fnmatch
 import importlib
+import importlib.util
 import json
 import os
 import subprocess
@@ -47,6 +49,26 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROFILES_DIR = os.path.join(os.path.dirname(HERE), "profiles")
+
+
+def _sibling(filename, name):
+    """``filename`` beside this script, loaded by path and without writing bytecode."""
+    spec = importlib.util.spec_from_file_location(name, os.path.join(HERE, filename))
+    if spec is None or spec.loader is None:  # pragma: no cover - defensive
+        raise ImportError("cannot import kirocrew-prepare-pr sibling " + filename)
+    module = importlib.util.module_from_spec(spec)
+    writes_bytecode, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = writes_bytecode
+    return module
+
+
+# argv[0] resolution and the batch-launcher guard ``run`` applies.
+_tool_argv = _sibling("_tool_argv.py", "_prepare_pr_profile_tool_argv")
+# How a base_ref argument is read, the same in every prepare-pr script.
+_base_ref = _sibling("_base_ref.py", "_prepare_pr_profile_base_ref")
 
 # Files whose combined presence identifies the Kiro Crew repo (or a faithful
 # fork) with a very low false-positive rate. All must be present to match.
@@ -62,9 +84,12 @@ def err(msg):
 
 
 def run(args, cwd=None):
+    argv, refused = _tool_argv.resolve(args)
+    if refused:
+        return refused
     try:
         p = subprocess.run(
-            args, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace"
+            argv, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace"
         )
         return p.returncode, p.stdout.strip(), p.stderr.strip()
     except OSError:
@@ -364,8 +389,10 @@ def resolve(root, base_ref=None):
     """
     if base_ref:
         # An unresolvable ref is a hard error, never a silent fallback that
-        # would quietly hand resolution back to the branch checkout.
-        rc, _, _ = _git(root, "rev-parse", "--verify", base_ref + "^{commit}")
+        # would quietly hand resolution back to the branch checkout. ``~0`` peels to
+        # a commit as ``^{commit}`` does, without the ``^`` _tool_argv refuses for a
+        # batch-launcher git.
+        rc, _, _ = _git(root, "rev-parse", "--verify", base_ref + "~0")
         if rc != 0:
             raise RuntimeError("cannot resolve base ref {!r}".format(base_ref))
         reader: TreeReader = PinnedTreeReader(root, base_ref)
@@ -404,17 +431,27 @@ def resolve(root, base_ref=None):
 def default_base_ref(root):
     """Trusted default base for CLI use: git's own record of the remote default
     branch, else origin/main when it resolves, else None (no remote to pin to,
-    so the working tree is the only source there is)."""
-    rc, out, _ = _git(root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+    so the working tree is the only source there is).  Both answers are full
+    refs: a short ``origin/main`` resolves a local branch, tag or other ref of
+    that name first."""
+    rc, out, _ = _git(root, "symbolic-ref", "refs/remotes/origin/HEAD")
     if rc == 0 and out:
         return out
-    rc, _, _ = _git(root, "rev-parse", "--verify", "origin/main^{commit}")
+    rc, _, _ = _git(root, "rev-parse", "--verify", "refs/remotes/origin/main~0")
     if rc == 0:
-        return "origin/main"
+        return "refs/remotes/origin/main"
     return None
 
 
 def main(argv):
+    if any(a in ("-h", "--help") for a in argv[1:]):
+        print(__doc__)
+        return 0
+    unknown = [a for a in argv[1:] if a.startswith("-")]
+    if unknown:
+        # Read as the repo root, a flag resolves a profile for a path that does not exist.
+        err("ERROR: unrecognized argument '{}'. Run with --help for usage.".format(unknown[0]))
+        return 2
     start = argv[1] if len(argv) > 1 else os.getcwd()
     base_ref = argv[2] if len(argv) > 2 else None
     root = find_repo_root(start)
@@ -422,6 +459,8 @@ def main(argv):
         # Never default to the branch checkout when there is a remote base to
         # pin to -- the checkout is the input profile resolution distrusts.
         base_ref = default_base_ref(root)
+    else:
+        base_ref = _base_ref.base_revision(base_ref, lambda args: _git(root, *args)[0])
     try:
         profile = resolve(root, base_ref=base_ref)
     except RuntimeError as exc:

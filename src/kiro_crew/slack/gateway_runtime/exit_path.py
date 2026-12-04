@@ -10,9 +10,10 @@ Orchestrator fields read: ``_adaptive_controller``, ``_auto_migrate_task``,
 ``_inbound_replay_task``, ``_marker_clear_pending``, ``_marker_write_task``,
 ``_memory_repair_stop``, ``_memory_repair_task``, ``_memory_startup``,
 ``_model_download_task``, ``_profile_watch_task``, ``_sign_in_refresher_task``,
-``_socket_client``, ``_update_check_task``, ``cron_svc``, ``dashboard_state``,
+``_socket_client``, ``_test_mode``, ``_update_check_task``, ``cron_svc``, ``dashboard_state``,
 ``heartbeat_svc``, ``sessions``, ``subagent_mgr``, ``task_runner``.
-Orchestrator fields written: ``_force_exit_claimed`` (by the signal-handler install).
+Orchestrator fields written: ``_force_exit_claimed`` (by the signal-handler install),
+``_ctrl_c_marking`` (by the first Ctrl-C).
 
 Composed by :mod:`kiro_crew.slack.gateway`, whose globals its functions run on;
 see :mod:`kiro_crew.slack.gateway_runtime`.
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
         Any,
         GatewayOrchestrator,
         _stop_session_environments,
+        bind_refused_exit_code,
         drain_sign_in_refresher,
         flush_audit_queue,
         flush_audit_queue_before_hard_exit,
@@ -44,6 +46,7 @@ if TYPE_CHECKING:
         persistence_lost_exit_code,
         platform_compat,
         registry,
+        run_pre_exec_stops,
         shutdown_event,
         shutdown_exit_code,
         subprocess_executor,
@@ -73,12 +76,8 @@ async def _shutdown(self: GatewayOrchestrator) -> None:
     # alongside the steps below, which do not touch the install, and is
     # awaited before the handler and service teardown, bounded by
     # UPDATE_INSTALLER_STOP_SECS.
-    # A policy apply the dashboard started (``POST /api/update``) is the same
-    # installer shape, so it is stopped and awaited here with the coordinator,
-    # inside the same budget: aiohttp cancels its request handler only after
-    # its own shutdown timeout, which the graceful cap exits ahead of.
     update_task = self._update_check_task
-    installer_tasks: set[asyncio.Task[Any]] = set(self._dashboard_policy_applies())
+    installer_tasks: set[asyncio.Task[Any]] = set()
     if update_task is not None:
         installer_tasks.add(update_task)
     installer_tasks = {task for task in installer_tasks if not task.done()}
@@ -93,6 +92,14 @@ async def _shutdown(self: GatewayOrchestrator) -> None:
         from kiro_crew.dashboard.chat_runner import stop_eager_spawns
 
         eager_spawns = stop_eager_spawns(self.dashboard_state)
+    # The chats this stop cuts go to the last-stop record. `kirocrew resume`
+    # resumes them, and the next boot does only when an update ran in between,
+    # so a stop and start on one version never re-runs a turn on its own.
+    # Recorded before the memory stop below can fail a turn in flight, and
+    # rewritten by every stop (removed when no chat runs).
+    from kiro_crew.dashboard import restart_resume
+
+    await restart_resume.record_running_slots(self.dashboard_state, stop=True)
     self._memory_repair_stop.set()
     if self._memory_repair_task is not None:
         self._memory_repair_task.cancel()
@@ -171,6 +178,10 @@ async def _shutdown(self: GatewayOrchestrator) -> None:
                     self.dashboard_state,
                 ),
                 timeout=5.0,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Dashboard slot save before shutdown did not finish within 5.0s; shutting down without it"
             )
         except Exception:
             logger.debug("Dashboard slot save before shutdown failed", exc_info=True)
@@ -300,9 +311,11 @@ async def _stop_services_and_sessions(
     """The teardown ``_shutdown`` runs once AutoNudge has drained.
 
     Cancelled handlers first, then cron and heartbeat, the MCP broker, the
-    session, channel and dashboard closes, and last the subagent store and
-    memory startup those closes release. Only then is the closed AutoNudge
-    service withdrawn from its process-wide singleton. ``eager_spawns`` are the
+    session, channel and dashboard closes, one bounded wait for Owner approval
+    records still being written, then the subagent store and memory
+    startup those closes release and the unwinding dashboard turns. Only then is
+    the closed AutoNudge service withdrawn from its process-wide singleton, and
+    last comes one prune of this home's unused skill views. ``eager_spawns`` are the
     speculative session starts ``_shutdown`` stopped before its first await;
     they are awaited here with the session closes.
     """
@@ -316,7 +329,27 @@ async def _stop_services_and_sessions(
         await asyncio.gather(*self._handler_tasks, return_exceptions=True)
 
     if self.cron_svc:
-        await self.cron_svc.stop()
+        from kiro_crew import cron as _cron_facade
+
+        try:
+            await self.cron_svc.stop()
+        finally:
+            # A pause landed by stop()'s own held-record flush scheduled a
+            # notice on this loop; drain it bounded before the loop ends, as
+            # the interrupt notices are, so a schedule's last word is not
+            # cancelled with the process — in a finally, because a raising
+            # stop() is exactly the exit that would otherwise destroy it. One
+            # slower than the bound is cancelled, not left to die as "Task
+            # was destroyed but it is pending" at loop close. The callback
+            # itself is per-service (set_auto_pause_alert) and dies with it.
+            pending = [f for f in getattr(self, "_auto_pause_alerts", ()) if not f.done()]
+            if pending:
+                await asyncio.wait(
+                    [asyncio.wrap_future(f) for f in pending],
+                    timeout=_cron_facade._INTERRUPT_ALERT_WAIT_SECS,
+                )
+                for fut in pending:
+                    fut.cancel()
     if self.heartbeat_svc:
         self.heartbeat_svc.stop()
         await self.heartbeat_svc.wait_closed()
@@ -324,8 +357,10 @@ async def _stop_services_and_sessions(
     # Stop the pooled MCP gateway broker + its backends. gatewayd is
     # spawned with start_new_session (and no PR_SET_PDEATHSIG), so on a
     # clean Kiro Crew exit it and its pooled MCP subprocesses would
-    # otherwise leak orphaned until the next start's flock adoption.
-    await self._stop_mcp_broker()
+    # otherwise leak orphaned until the next start's flock adoption. The
+    # post-bind auto-share task goes first: a broker start it is inside would
+    # otherwise land after this stop.
+    await self._stop_mcp_broker_for_exit()
 
     # Kill all ACP processes and close connections
     cleanup_tasks: list = []
@@ -377,6 +412,16 @@ async def _stop_services_and_sessions(
     if cleanup_tasks:
         await asyncio.gather(*cleanup_tasks, return_exceptions=True)
 
+    # An approval answered just before this stop may still be on its way to the
+    # Owner approval record, written by a task nothing else awaits; the hard exit
+    # after this method would cut it and the next start would read the row as
+    # expired. After the closes above, so no later answer can arrive. Bounded, and
+    # it never raises; it returns at once when there is nothing to write.
+    if self.dashboard_state:
+        from kiro_crew.dashboard.crew_api_approvals import finish_writes_before_exit
+
+        await finish_writes_before_exit(self.dashboard_state, PERSISTENCE_DRAIN_GRACE_SECS, "stop")
+
     # AFTER the gather, not beside cancel_all() above: cancel_all() is what stops
     # the runs that still write to the durable task queue, so closing the store
     # before it finishes would pull the connection out from under them. Off-loop,
@@ -389,8 +434,8 @@ async def _stop_services_and_sessions(
 
     # close_all() above ended every ACP session, so a dashboard turn that was
     # mid-reply is now unwinding, and it saves the text its user watched stream
-    # before it ends; the hard exit after this method would beat the save. Last,
-    # so the steps above keep their share of the shutdown deadline.
+    # before it ends; the hard exit after this method would beat the save. After
+    # the closes, so the steps above keep their share of the shutdown deadline.
     await wait_for_unwinding_turns(self.dashboard_state)
     # Keep the closed service reachable until every dashboard handler and
     # connection is gone. A slot close admitted during teardown must reach
@@ -400,6 +445,16 @@ async def _stop_services_and_sessions(
     # both withdraw the singleton only after the same teardown boundary.
     if self.autonudge_svc:
         self.autonudge_svc._unpublish()
+    # Last, as it is best-effort: a runtime whose kill completed released its
+    # skill views, but each release prunes on a daemon thread that the hard exit
+    # can cut, and a data home stopped and then deleted has no next boot to drain
+    # them. One more prune, awaited and bounded by the projection's own lock
+    # ceiling. Skipped in test mode like the boot drain, so the offline E2E gate
+    # never touches the real agents directory.
+    if not getattr(self, "_test_mode", False):
+        from kiro_crew.agent_sdk.drivers import acp as acp_driver
+
+        await asyncio.to_thread(acp_driver.prune_skill_view_aliases_at_stop)
 
 
 def _write_marker_worker(self: GatewayOrchestrator, run_marker: Any, port: int) -> None:
@@ -453,6 +508,7 @@ def _install_shutdown_signal_handlers(self: GatewayOrchestrator) -> None:
     # same event used by the authenticated owner shutdown route.
     loop = asyncio.get_running_loop()
     _shutting_down = False
+    _repeat_term_logged = False
     # Set once, by the second signal, the moment it takes over the exit. From
     # then on the force-exit thread below is the ONLY thing that ends the
     # process: ``_shutdown_and_exit`` reads this before each of its own drains
@@ -515,8 +571,18 @@ def _install_shutdown_signal_handlers(self: GatewayOrchestrator) -> None:
             pass  # force exit must never be blocked by logging
         platform_compat.hard_exit(0)
 
-    def _on_signal(*_args: object) -> None:
-        nonlocal _shutting_down
+    def _mark_ctrl_c() -> None:
+        # Ctrl+C on a foreground gateway is a stop the user chose, so the grants
+        # kept across other exits end with it (``kept_grants``). Never raises.
+        try:
+            from kiro_crew import kept_grants
+
+            kept_grants.mark_user_stop("ctrl_c")
+        except Exception:
+            logger.debug("Could not mark the Ctrl+C stop", exc_info=True)
+
+    def _on_signal(sig: object = None) -> None:
+        nonlocal _shutting_down, _repeat_term_logged
         # Before anything else, on every signal: a stop owns any apply in
         # flight (cancelled here), so its build child dies here, ahead of
         # any exit path.
@@ -526,7 +592,29 @@ def _install_shutdown_signal_handlers(self: GatewayOrchestrator) -> None:
                 # Single shot: a repeat signal while the force exit drains must
                 # neither start a second drain nor exit over the unwritten tail.
                 return
+            if sig == signal.SIGTERM:
+                # A repeat SIGTERM is a stop request for a stop already under
+                # way, not an operator's "force it": a service manager can
+                # deliver two in one stop (an older unit's control-group kill
+                # plus a forwarded one). Force-exiting on it would cut the
+                # graceful shutdown short. The shutdown is bounded on its own,
+                # the manager's stop timeout SIGKILLs past that, and Ctrl-C
+                # (SIGINT) stays the escape.
+                if not _repeat_term_logged:
+                    _repeat_term_logged = True
+                    logger.warning("Repeat SIGTERM ignored: graceful shutdown already running")
+                return
             force_exit_claimed.set()
+            # A Ctrl+C that forces a stop already under way (after a SIGTERM, or a
+            # second Ctrl+C before the first one's mark was written) is still a
+            # stop the user chose: the mark goes down on the exit thread first.
+            user_chose = sig is None or sig == signal.SIGINT
+
+            def _exit() -> None:
+                if user_chose:
+                    _mark_ctrl_c()
+                _force_exit()
+
             # The backstop for a step that overruns its own bound (the orphan
             # sweep has none): the process ends at this deadline whatever the
             # force-exit thread is doing. Comfortably past the sum of the
@@ -540,7 +628,7 @@ def _install_shutdown_signal_handlers(self: GatewayOrchestrator) -> None:
             drain_inline = False
             try:
                 deadline.start()
-                threading.Thread(target=_force_exit, name="kc-force-exit", daemon=False).start()
+                threading.Thread(target=_exit, name="kc-force-exit", daemon=False).start()
             except RuntimeError:
                 # No thread could be started (the interpreter is finalizing or
                 # out of threads). Drain inline: blocking the loop for the
@@ -558,14 +646,28 @@ def _install_shutdown_signal_handlers(self: GatewayOrchestrator) -> None:
             except Exception:
                 pass  # force exit must never be blocked by output
             if drain_inline:
-                _force_exit()
+                _exit()
             return
         _shutting_down = True
+        if sig is None or sig == signal.SIGINT:
+            # The mark is written on a thread of its own, off the loop, while the
+            # shutdown starts; ``_shutdown_and_exit`` waits for it (bounded) before
+            # ``os._exit``, which ends the process without waiting for anything.
+            # SIGTERM is not a user stop: a service manager sends it on its own, at
+            # a host reboot among others, and ``kirocrew stop`` marks its own stop
+            # before it signals. ``None`` is the Windows SIGINT fallback.
+            try:
+                marking = threading.Thread(target=_mark_ctrl_c, name="kc-ctrl-c-mark", daemon=True)
+                marking.start()
+            except RuntimeError:
+                _mark_ctrl_c()  # no thread can start: mark inline
+            else:
+                self._ctrl_c_marking = marking
         shutdown_event.set()
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
-            loop.add_signal_handler(sig, _on_signal)
+            loop.add_signal_handler(sig, _on_signal, sig)
         except NotImplementedError:
             # Windows ProactorEventLoop does not support add_signal_handler.
             # Fall back to signal.signal for SIGINT so shutdown_event still
@@ -621,6 +723,10 @@ async def _shutdown_and_exit(
     # boot (a seccomp filter inherited from a torn-down sandbox turning
     # file opens into ENOSYS). That cannot be cured in-process, so it must
     # exit non-zero too for the supervisor to relaunch a fresh process.
+    #
+    # A refused bind address is a fourth: the policy refuses the address
+    # the gateway listens on and the in-app restart could not run, so a relaunch is
+    # what binds the address the policy permits.
     exit_code = (
         shutdown_exit_code(watchdog)
         or persistence_lost_exit_code(getattr(self, "_persistence_watchdog_task", None))
@@ -628,6 +734,7 @@ async def _shutdown_and_exit(
         or listener_guard_exit_code(
             getattr(self.dashboard_state, "_secondary_listener_guard", None)
         )
+        or bind_refused_exit_code(self.dashboard_state)
     )
 
     # Drop this gateway's run-marker BEFORE _shutdown() releases the
@@ -691,6 +798,20 @@ async def _shutdown_and_exit(
         logger.warning("Graceful shutdown timed out — force exiting")
     await _sign_in_drain
     await _env_stop
+    # The app backends this gateway spawned. The dashboard's cleanup hook stops
+    # them, but the web server runs that hook only after its in-flight requests
+    # drain, so a graceful shutdown that ran out of time may never have reached
+    # it, and os._exit below would leave each backend and its sandbox tree
+    # running. A sweep that already ran left nothing tracked, so this returns at
+    # once. Bounded by the sweep's own budget. Imported here, not at module
+    # scope: AUTOSDE's no-new-work-on-gateway-boot-path rule asks for an
+    # optional subsystem's import to be gated.
+    try:
+        from kiro_crew.apps.hooks_integration import stop_spawned_backends_at_exit
+
+        await stop_spawned_backends_at_exit()
+    except Exception:  # noqa: BLE001 - shutdown must not raise
+        logger.warning("stopping app backends at exit failed", exc_info=True)
 
     print("👻 Goodbye!")
     # Kill any kiro-cli processes that survived graceful shutdown.
@@ -710,6 +831,15 @@ async def _shutdown_and_exit(
         await asyncio.wait_for(shutdown_cleanup(), timeout=6.0)
     except Exception:  # noqa: BLE001 - shutdown must not raise
         logger.debug("shared crew slice release at exit failed", exc_info=True)
+    # The supervised children a dashboard cleanup hook stops: the browser harness
+    # daemon with its browser and worker, the instance tunnels, the sleep
+    # inhibitor. A graceful shutdown that ran out of time never reached those
+    # hooks, and os._exit below would leave each child running under PID 1. Each
+    # owner registers the same stop with the pre-exec seam at startup and
+    # unregisters it once its cleanup hook has stopped the child, so after a
+    # shutdown that did reach the hooks only stops that are safe to repeat are
+    # left. Bounded inside the seam, which never raises.
+    await run_pre_exec_stops(occasion="exit")
     # The skill-usage ledgers debounce their writes to one per 60 s, and their
     # flush thread is a daemon: a hit accepted inside that window lives only in
     # memory, and os._exit below kills it. Flush them here, off-loop and
@@ -742,6 +872,13 @@ async def _shutdown_and_exit(
             logger.warning("the session's log did not fully drain before exit")
     except Exception:  # noqa: BLE001 - shutdown must not raise
         logger.debug("the session's log drain failed during shutdown", exc_info=True)
+    # Queued trace spans, for the same reason: the batch processor's own atexit
+    # flush never runs past os._exit, and the turns cancelled by the shutdown
+    # above have just ended theirs. Bounded and off-loop inside the module; a
+    # no-op when tracing was never on.
+    from kiro_crew.tracing import provider as tracing_provider
+
+    await tracing_provider.flush_for_exit()
     # The member event log's queued appends, for the same reason and on the same
     # terms. Its appends are ORDERED on one executor, so the tail sitting there
     # at exit is the newest transitions -- a patrol stop, a slot close -- and
@@ -778,6 +915,18 @@ async def _shutdown_and_exit(
     await flush_audit_queue_before_hard_exit()
     await self._park_if_force_exit_claimed()
     await drain_log_queue_before_hard_exit()
+    # Marked once every teardown step above has returned: a teardown that wedges
+    # and is then killed never gets here, so its header-only dump is kept as the
+    # trace of that death. Bounded, so a stalled data home cannot hold the exit,
+    # and before the last park, so a force exit claimed meanwhile still owns it.
+    from kiro_crew.dashboard import crash_dump_store
+
+    await crash_dump_store.mark_clean_exit()
+    # A Ctrl+C's user-stop mark is written on its own thread; bounded, so a stalled
+    # disk cannot hold the exit.
+    marking = getattr(self, "_ctrl_c_marking", None)
+    if marking is not None:
+        await asyncio.to_thread(marking.join, _CTRL_C_MARK_WAIT_SECS)
     await self._park_if_force_exit_claimed()
     os._exit(exit_code)
 
@@ -817,3 +966,5 @@ _MARKER_WRITE_WAIT_SECS = 5.0
 # gateway.log drain (2 s) -- with room for the orphan sweep, which has no bound
 # of its own, so it only ever cuts a step that has overrun.
 _FORCE_EXIT_DEADLINE_SECS = 20.0
+#: How long the first Ctrl+C waits for its user-stop mark before the stop starts.
+_CTRL_C_MARK_WAIT_SECS = 5.0

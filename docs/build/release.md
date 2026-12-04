@@ -27,6 +27,14 @@ mapping to get wrong. `test_publish_feed_contract.py` pins the channel set
 against `publish-cli.yml`, and `cli.sh` rejects anything outside it before
 touching the CDN.
 
+Every packaged build prefers Kiro Crew's own KAS engine for an unset
+`agent.kas_bundle`: the decision reads the distribution `scripts/stamp-distribution.sh`
+bakes (`beacon.baked_distribution()`, anything but `source`), not the lane, so
+nightly, insider and stable behave alike and a stable that ships the insider
+candidate's bytes behaves exactly as that candidate did
+(`acp/kas_build_default.kas_bundle_preferred_by_build`). Pinned by
+`test_kas_bundle_nightly_default.py`.
+
 Channel is derived from the tag, and nothing else. `release.yml`'s `version` job
 treats **any** prerelease label as insider and maps it to a PEP 440 `rcN` wheel
 using the label's trailing number. Cutting the branch, numbering the RCs,
@@ -119,10 +127,10 @@ mechanism:
     `update_latest_version` (the arm target `verify_shadow_venv` compares
     byte-for-byte, and the update popup's per-version snooze/skip keys),
     Electron's `info.version` (`versionLooksPrerelease` derives the update lane
-    from the `-` suffix), and every `_is_newer` / floor comparison. Folding one
-    of these in place broke the entire stable in-app apply path once (caught in
-    review); folding the snooze key would make dismissing `0.4.0` swallow the
-    next release's rc candidate.
+    from the `-` suffix, an edition's numeric `-N` build excepted), and every
+    `_is_newer` / floor comparison. Folding one of these in place broke the
+    entire stable in-app apply path once (caught in review); folding the snooze
+    key would make dismissing `0.4.0` swallow the next release's rc candidate.
   - *Display therefore always reads a folded SIBLING field, never the raw one*:
     `version_display` and `update_latest_version_display` on the status frame,
     `latest_version_display` on `/api/update/check` and the channel-switch
@@ -166,7 +174,7 @@ mechanism:
   way: whether it rebuilds or republishes the candidate's bytes, its version is
   newer than everything the stable feed has served.
   `test/test_check_feed_advance.py` pins the verdicts and the wiring.
-- **The insider desktop update feed catches up to stable.** A stable `X.Y.Z` is
+- **The insider update feeds catch up to stable.** A stable `X.Y.Z` is
   newer than every `X.Y.Z-rc.N`, yet an RC run is the only thing that moves the
   insider pointer by itself, so insiders would stay on the last RC that reached
   their feed until the next one is cut. The insider guard also counts a bare tag
@@ -177,9 +185,18 @@ mechanism:
   `--channel insider`:
   insiders on an older RC are offered the stable build, and an insider line
   already ahead of it keeps its pointer. Only the electron-updater channel file
-  is copied — not the legacy `latest-mac.json` bridge, not the `latest/`
-  download aliases, and not the CLI feed, whose manifest is signed for one
-  channel.
+  is copied — not the legacy `latest-mac.json` bridge and not the `latest/`
+  download aliases. The CLI feed cannot be copied: its manifest is signed for
+  one channel and names a wheel under that channel's `cli/` prefix. So a stable
+  `publish-cli.yml` run signs a second manifest for insider and, as its last
+  step and only when the same guard advances, stages the same wheel under
+  `cli/insider/<version>/` and writes that manifest to
+  `feed/insider/latest-cli.json`. The same run also lists the stable wheel in
+  the insider PEP 503 index, with no guard: an index only adds a version and
+  pip installs the newest one listed, so an insider line already ahead still
+  resolves to its own build. `publish-docker.yml` moves `:insider` to a stable
+  release's digest as its last alias write, behind the same guard run against
+  the repo's tags, which are pushed before any run publishes them.
 
 ### Runbook: promoting an RC to stable
 
@@ -211,8 +228,12 @@ code.
      manifest names today
      (`https://desktop-release.q.us-east-1.amazonaws.com/latest/manifest.json`)
      and decide whether to bump it — after testing the app against the newer
-     release, never blind. A bump is two files in one commit: the version in
-     `packaging/kiro-cli-version`, and in `packaging/kiro-cli-sha256` the
+     release, never blind. That manifest names the newest release only;
+     `index.json` on the same host lists every release with its sha256s, for
+     a pin older than latest. No 3.x release publishes `Kiro CLI.dmg`, the
+     file the macOS bundle stages. A bump is two files in one commit: the
+     version in `packaging/kiro-cli-version`, and in
+     `packaging/kiro-cli-sha256` the
      manifest's `sha256` for each staged artifact (`<version>/Kiro CLI.dmg`,
      `<version>/kirocli-x86_64-linux.zip`, `<version>/kirocli-aarch64-linux.zip`,
      `<version>/kiro-cli-x86_64-pc-windows-msvc.msi`, and the two
@@ -230,7 +251,13 @@ code.
      not a build failure: the pinned artifact stays downloadable under its own
      version prefix, which is also why a hotfix rebuild of an older tag keeps
      working after upstream releases. See [desktop-app](desktop-app.md) "Bundled
-     kiro-cli".
+     kiro-cli". Whether or not you bump the kiro-cli pin, compare the trigger
+     alias table of the engine the newest kiro-cli release runs with
+     Kiro Crew's, as the paragraph after "Bumping:" in
+     `src/kiro_crew/acp/kas_pin.py` describes, and open an issue for any
+     difference no open issue already tracks and no `docs/decisions/` entry
+     settles: that engine can be newer than the pin, and a spelling Kiro Crew
+     lacks is a spec hook it refuses.
    - *VC++ runtime pin (read by the same `BUNDLE_KIRO_CLI=1` Windows build)*:
      `packaging/vc-runtime-pin.json` pins the Microsoft Visual C++
      redistributable whose `vcruntime140*.dll` and `msvcp140*.dll` are staged
@@ -253,7 +280,9 @@ code.
      mismatch. Compare each pin with upstream and bump the stale ones: pick a
      release at least 7 days old, record each artifact's sha256 (mise: its
      release `SHASUMS256.txt`; AWS: two downloads that match), keep
-     `AWSCLI_VERSION` equal to the crew runtime Dockerfile's, and run
+     `AWSCLI_VERSION` equal to the crew runtime Dockerfile's and the plugin
+     pins equal to the copy in `src/kiro_crew/cloud/ssm.py` (the gateway's own
+     installer), and run
      `test/test_installer_tool_pins.py`. The procedure is in each file's header. A
      stale pin is not a failure; the pinned artifacts stay downloadable.
 2. **Cut the RC — verify content, not PR status.** On the target commit confirm:
@@ -303,34 +332,39 @@ code.
 
 ## Workflows in the release path
 
-Every one of these exists on `main`. Two trigger workflows call the same set of
+Every one of these exists on `main`. Two trigger workflows (plus `release-lts.yml`,
+see "LTS edition releases") call the same set of
 reusable ones, which hold all of the build, sign, and publish logic so the
 recipe exists exactly once; the triggers carry only their trigger, their
 concurrency group, and their version derivation.
 
 | Workflow | Kind | Role |
 |---|---|---|
-| `nightly.yml` | trigger (schedule + dispatch) | Derives the date stamp, then calls everything below. `concurrency: nightly-build` with `cancel-in-progress: true`. |
+| `nightly.yml` | trigger (schedule + dispatch) | Derives the date stamp, then calls everything below. `concurrency: nightly-build`; only a scheduled run cancels the run in progress (`cancel-in-progress: ${{ github.event_name == 'schedule' }}`), so a manual dispatch waits behind the scheduled nightly instead of cancelling it. |
 | `release.yml` | trigger (`push` on `v*` tags) | Derives version + channel + wheel version from the tag. A prerelease tag builds, publishes to insider, and records the immutable promotion bundle. A bare tag verifies the same-commit successful prerelease run, then rebuilds under the bare version by default; `STABLE_PROMOTE_BYTES` opts one base into exact-byte reuse. Then it creates the GitHub Release. `concurrency: release-publish` with `cancel-in-progress: false` (queued). |
-| `dependency-vulnerability.yml` | reusable gate | `scripts/check_npm_audit.py`. On a release every build job needs it; on a nightly every **publish** job needs it and no build job does, so a slow registry delays publication rather than failing the build. |
+| `dependency-vulnerability.yml` | reusable gate | `scripts/check_npm_audit.py`. On a release every build job needs it; on a nightly every **publish** job needs it and no build job does, so a slow registry delays publication rather than failing the build. Its own daily `schedule:` run at 22:00 UTC gates nothing: it is the early warning that files a `scheduled-failure` issue eight hours before the nightly. |
 | `build-wheel.yml` | reusable build | Stamps the PEP 440 version into `pyproject.toml` and `__init__.py`, stamps the distribution channel, builds the frontend and stages it into the package, then `python -m build`. Uploads artifact `cli-wheel` (wheel + sdist). Credential-free. |
+| `build-platform-wheels.yml` | reusable build | Turns the `cli-wheel` pure wheel into one `py3-none-<tag>` wheel per host the pinned KAS engine runs on, each leg on its own host, and gates each (`scripts/kas_platform_wheel.py verify` + a clean install + `pip check`). Uploads `cli-wheel-<tag>`. Credential-free. |
 | `build-desktop.yml` | reusable build | Matrix `macos-15` (universal macOS app) and `ubuntu-22.04` / `ubuntu-22.04-arm` (AppImage + deb + rpm) via `packaging/build-desktop.sh`, then a `smoke-linux-packages` job that installs the deb and rpm in Ubuntu 24.04 and Amazon Linux 2023 containers. Deliberately credential-free (`contents: read` only, pinned by `test_workflow_permissions.py`), so it builds **unsigned** and hands the `.app` downstream. `nightly.yml` passes `soft_fail_arm64: true`, which marks the arm64 leg alone `continue-on-error` so a failed arm64 build cannot skip the x64 publishers; the smoke never carries it, so a package that will not install still holds both arches. A second macOS job, `build-desktop-mac-single-arch`, builds arm64-only and x86_64-only DMGs behind the `mac_single_arch` input (`nightly.yml` and `release.yml` both pass true). It is `continue-on-error` only under `soft_fail_mac_single_arch: true`, which `nightly.yml` passes and `release.yml` does not: on release both DMGs are required promotion-bundle roles, so a failed single-arch build fails the aggregate before any publisher writes an immutable key. Each DMG is then signed and fed by its own `sign-and-notarize.yml` call (`mac_variant`), and the universal call excludes both artifact names when flattening, so the universal DMG stays the only mac bytes the universal leg signs and feeds. |
 | `build-windows.yml` | reusable build | `kirocrew-windows-4-core` on this repository and `windows-latest` on a fork, an NSIS `Setup.exe`. Separate from `build-desktop.yml` because Authenticode signing has to happen *inside* the build (the installer compresses its own already-signed executable), so this job holds an AWS Signer identity and `build-desktop.yml` can stay credential-free. Callers pass `soft_fail: true`, so a Windows failure cannot skip the mac/Linux lanes. |
 | `publish-windows.yml` | reusable publish | Publishes the signed x64 installer and blockmap, then `feed/<channel>/latest.yml` and the `latest/` installer alias. It probes the soft-failed build artifact and skips when none exists; stable uses the fresh build by default or the optional candidate pair in byte-reuse mode. |
-| `publish-cli.yml` | reusable publish | Wheel + `SHA256SUMS` + KMS-signed `cli-manifest.json` to `cli/<channel>/<version>/`, the same signed manifest to `feed/<channel>/latest-cli.json`, and a PEP 503 index under `feed/<channel>/simple/`. |
+| `publish-cli.yml` | reusable publish | Wheel + `SHA256SUMS` + KMS-signed `cli-manifest.json` to `cli/<channel>/<version>/`, the same signed manifest to `feed/<channel>/latest-cli.json`, and a PEP 503 index under `feed/<channel>/simple/`. A stable release repeats the first two for insider with an insider-signed manifest when the insider guard advances, and always adds its wheel to the insider index. |
 | `publish-linux.yml` | reusable publish | One Linux artifact to `desktop/<channel>/<version>/`, its channel file under `<feed prefix>/latest-linux[-arm64].yml`, then the `latest/` alias. Invoked ONCE PER (ARCH, FORMAT) PAIR — `arch: x64\|arm64` × `format: appimage\|deb\|rpm`, six callers — each with its own keys and feed, so no two ever share one. |
-| `sign-and-notarize.yml` | reusable publish | Three chained jobs (`sign`, `notarize`, `publish`) covering the whole macOS trust chain and the mac feed write. Called THREE TIMES by each trigger: once for the universal DMG (`feed/<channel>/latest-mac.yml`) and once per single-arch DMG with `mac_variant: arm64 \| x64` + `mac_artifact`, which suffixes every shared key, artifact and in-artifact zip name with the arch and writes `feed/<channel>/<arch>/latest-mac.yml`. All three are required lanes on `release.yml`, and the promotion bundle carries all three zip/DMG pairs (`mac_zip[_<arch>]` / `dmg[_<arch>]` roles). |
-| `publish-docker.yml` | reusable publish | Multi-arch (`linux/amd64,linux/arm64`) image built from the same wheel, pushed to `ghcr.io/<owner>/kirocrew`. |
+| `sign-and-notarize.yml` | reusable publish | Four chained jobs (`sign`, `notarize`, `blockmap`, `publish`) covering the whole macOS trust chain and the mac feed write. `blockmap` holds no credentials and builds the differential-update blockmap from the notarized zip with the pinned electron-builder; `publish` writes it beside the zip before the feed, only when it was built from the bytes the CDN serves, and goes on without it when it is missing (that version's updates are then full downloads). Called THREE TIMES by each trigger: once for the universal DMG (`feed/<channel>/latest-mac.yml`) and once per single-arch DMG with `mac_variant: arm64 \| x64` + `mac_artifact`, which suffixes every shared key, artifact and in-artifact zip name with the arch and writes `feed/<channel>/<arch>/latest-mac.yml`. All three are required lanes on `release.yml`, and the promotion bundle carries all three zip/DMG pairs (`mac_zip[_<arch>]` / `dmg[_<arch>]` roles). |
+| `publish-docker.yml` | reusable publish | Multi-arch (`linux/amd64,linux/arm64`) image built from the same wheel, pushed to `ghcr.io/<owner>/kirocrew`. A stable release also moves `:insider` when the insider guard advances. |
 | `publish-installer.yml` | independent publish | Publishes `cli.sh` to the distribution bucket root. Triggered by a push to `main` touching `cli.sh` (path-filtered), plus manual dispatch. **Not** part of a channel release. |
+| `publish-helm.yml` | independent publish | Packages `deploy/helm/kiro-crew` and pushes it to `oci://ghcr.io/<owner>/charts/kiro-crew` under its own `Chart.yaml` version, attests the digest and checks an anonymous pull. Manual dispatch from `main`, or a GitHub Release a person publishes. A chart version already in the registry is never pushed again. **Not** part of a channel release: the chart is versioned separately and pins its Kiro Crew image by digest. |
 
 Release-adjacent, deliberately outside the release path:
 
 | Workflow | Role |
 |---|---|
-| `ota-test.yml` | End-to-end macOS auto-update proof: builds two real app versions signed with one throwaway self-signed identity in a temp keychain, serves a local feed, drives consent over the Chrome DevTools Protocol, and asserts the on-disk bundle version flips and the app relaunches. A second leg pads the update ZIP past 1.1 GiB with incompressible bytes, the size at which the macOS updater once crashed mid-install. Nightly at `40 8 * * *` plus dispatch. Proves the **swap mechanism**, not Gatekeeper acceptance. Needs no secrets. |
+| `ota-test.yml` | End-to-end macOS auto-update proof: builds two real app versions signed with one throwaway self-signed identity in a temp keychain, serves a local feed, drives consent over the Chrome DevTools Protocol, and asserts the on-disk bundle version flips and the app relaunches. A second leg pads the update ZIP past 1.1 GiB with incompressible bytes, the size at which the macOS updater once crashed mid-install. Nightly at `40 8 * * *` plus dispatch. A `universal-to-arm64` leg installs the universal build and asserts the local feed log shows a `feed/<channel>/arm64/latest-mac.yml` request and none for the channel root, and the swapped binary is arm64. Proves the **swap mechanism**, not Gatekeeper acceptance. Needs no secrets. |
 | `docker-smoke.yml` | PR gate on the container contract (amd64, load-to-daemon, no push). |
 | `pages.yml` | Deploys the marketing site in `site/` to GitHub Pages on `main`, path-scoped to `site/**`. |
 | `ship-report.yml` | Daily (3am PDT) merged-PR summary to Slack. Not a release step. |
+| `kas-al2-build.yml` | Manual dispatch only. Builds the Amazon Linux 2 KAS pieces (`packaging/kas-al2/`: Node and onnxruntime, linux-x64 and linux-arm64), runs their `verify` checks on amazonlinux:2 and amazonlinux:2023, and uploads the outputs, sha256 files, provenance and wall times as run artifacts. No credentials and no upload. |
+| `build-ffmpeg-decoder.yml` | Builds the minimal audio-only ffmpeg decoder the desktop app ships, per platform; manual dispatch publishes it as its own GitHub release, which the desktop build pins by size and SHA-256. Cut once per ffmpeg bump, never on a schedule. |
 
 ## Where artifacts land
 
@@ -358,6 +392,7 @@ cli/<channel>/<version>/cli-manifest.json                    immutable
 desktop/<channel>/<version>/KiroCrew.zip                     immutable
 desktop/<channel>/<version>/KiroCrew.dmg                     immutable (universal)
 desktop/<channel>/<version>/KiroCrew-{arm64,x64}.{zip,dmg}   immutable (single-arch)
+desktop/<channel>/<version>/KiroCrew[-{arm64,x64}].zip.blockmap immutable (optional)
 desktop/<channel>/<version>/KiroCrew-x86_64.AppImage         immutable
 desktop/<channel>/<version>/KiroCrew-aarch64.AppImage        immutable
 desktop/<channel>/<version>/KiroCrew-x86_64.deb              immutable
@@ -399,10 +434,13 @@ one with no exact kernel version (a non-`.0` macOS 11+ floor).
 
 Every channel file, on every platform, also carries `releaseNotes`: the version's
 `CHANGELOG.md` section, which the desktop app shows for a pending update before the
-user installs it. `scripts/feed_release_notes.py` picks the section the way
-Settings > Releases does (`0.4.0-insider.14` reads `## [0.4.0]`) and prints it as one
-JSON string, which is also a YAML double-quoted scalar, so no changelog text can
-break the file. A version with no section, in practice a nightly, gets `""`.
+user installs it. `scripts/feed_release_notes.py` picks the section the way the release
+notes in Settings > About do (`0.4.0-insider.14` reads `## [0.4.0]`) and prints it as
+one ASCII YAML double-quoted scalar on one line, so no changelog text can break the
+file. It is the JSON string form, except that a character past U+FFFF (an emoji) is
+written `\UXXXXXXXX`: JSON's surrogate pair is refused by strict YAML parsers,
+libyaml (Homebrew's livecheck) and go-yaml (yq). A version with no section, in
+practice a nightly, gets `""`.
 
 Every public URL is exactly one of two classes, and the class decides the cache
 policy:
@@ -568,16 +606,23 @@ and this job downloads no artifacts to race.
 
 Nothing in the repository publishes to PyPI, and `pip install kirocrew` from
 PyPI is not a supported path. `publish-cli.yml` builds a **private static PEP 503
-index** per channel under `feed/<channel>/simple/` and installs go through it:
+index** per channel under `feed/<channel>/simple/`. The channel index carries
+only `kirocrew`, so an install still needs PyPI for the dependencies, and a
+different project named `kirocrew` is on PyPI. pip pools candidates across every
+index it is given and takes the highest version, so the documented installs never
+hand pip the channel index beside PyPI. They use uv with the channel index first
+(uv's default `first-index` strategy takes `kirocrew` only from it), or install
+the signed wheel by direct URL with `#sha256=`
+([install guide](../guides/install.md#installing-a-published-wheel-with-pip)):
 
 ```bash
-pip install --pre kirocrew --extra-index-url https://updates.crew.kiro.dev/feed/insider/simple/
+# kirocrew-uv.toml: [[index]] url = ".../feed/stable/simple/", ignore-error-codes = [403]
+uv tool install --config-file kirocrew-uv.toml kirocrew
 ```
 
-`--extra-index-url` (not `--index-url`) is deliberate: the channel index carries
-only `kirocrew`, so cutting off PyPI would fail on dependency resolution. pip
-verifies the `#sha256=` fragment on each link, giving the same fail-closed
-integrity as the feed. Because CloudFront with OAC does not resolve directory
+The CDN answers 403 for a package it does not host, which is why the index needs
+`ignore-error-codes`. Each link carries a `#sha256=` fragment that the installer
+verifies, giving the same fail-closed integrity as the feed. Because CloudFront with OAC does not resolve directory
 indexes, the workflow uploads both `.../simple/kirocrew/index.html` and the
 literal trailing-slash key `.../simple/kirocrew/` that pip requests, using
 `s3api put-object` (an `s3 cp` to a trailing-slash destination silently writes a
@@ -585,9 +630,75 @@ different key). The project page is merged with the live one so prior versions
 stay installable, and a non-200/non-404 fetch aborts the step rather than
 truncating the version history.
 
+Every link carries `data-requires-python`, so pip on an older interpreter refuses
+with "Requires-Python >=3.12" instead of falling back to a release from before the
+floor was raised. A new link takes the wheel's own `Requires-Python`; the merge
+keeps each link's attributes, and stamps any link published before the attribute
+existed with `>=3.12`. That stamp is deliberate even where a pre-0.6 wheel's
+METADATA says `>=3.10`: this index serves only the supported 3.12+ line
+([decision](../decisions/2026-11-09-pip-older-than-3-12-is-refused-not-given-a-pre-0-6-release.md)).
+`pip install --ignore-requires-python` is the escape hatch.
+
+Every branch that can tag a release must merge the page the same way, because a
+tag runs the workflow from its own commit. A release branch whose merge still keeps
+only bare links would publish a page holding just its own link and drop the
+channel's whole version history. So a release branch cut before links carried
+attributes takes the attribute-keeping merge pattern before its next tag.
+
+### Platform wheels carry the KAS engine
+
+Beside the pure `kirocrew-<v>-py3-none-any.whl`, every fresh build publishes one
+wheel per host the KAS engine runs on (#39623): `kirocrew-<v>-py3-none-<tag>.whl`
+for `manylinux_2_28_x86_64`, `manylinux_2_28_aarch64`, `macosx_11_0_arm64` and
+`macosx_11_0_x86_64`. Each is the pure wheel plus the pinned engine and its Node
+at `kiro_crew/_kas_engine/<pin>/`, so install and update need no engine download
+and code and engine switch together. Windows and every other host keep the pure
+wheel and `kirocrew kas install`, which stays the fallback and migration path.
+
+- **Build.** `build-platform-wheels.yml` (after `build-wheel.yml` in the same run), one leg per tag on the host
+  it is for: `scripts/kas_platform_wheel.py build` stages the engine with the
+  backend's own installer (every byte against the pinned manifest, the staged Node
+  run once) and `trim_for_shipping`, writes the engine's notices into the tree
+  (`packaging/kas_notices.py`, as the desktop staging does; a package with no
+  license text fails the leg), then writes the wheel. Each leg is also its
+  wheel's gate: `verify` fails unless the wheel holds the pinned engine with the
+  manifest's digests and a Node for its tag, and a clean install must report
+  `(built into the wheel)` with nothing downloaded and pass the same
+  `python -I -m pip check` the update runs before it promotes a new venv
+  (`pip install` reads only the filename's tag, `pip check` reads the WHEEL
+  headers). A failed leg fails the
+  reusable workflow, so the release publishes nothing.
+- **Publish.** `publish-cli.yml` re-runs `verify` over all four (a missing tag
+  fails the job), attests them, and for each writes `<prefix>/<wheel>`,
+  `<prefix>/cli-manifest-<tag>.json` and, when the pure feed advanced,
+  `feed/<channel>/latest-cli-<tag>.json`: the same signed schema as
+  `latest-cli.json`, naming that tag's wheel. `latest-cli.json` itself is never
+  changed, because released clients refuse any field they do not know. The
+  checksums go to `<prefix>/SHA256SUMS-platform`, and the channel's PEP 503 page
+  lists the platform wheels too, so an install from the channel index takes the
+  platform wheel by tag on its own.
+- **Clients.** `wheel_engine.fetch_verified_manifest` and `cli.sh` read
+  `latest-cli.json` first: it names the channel's version. On a host with a tag
+  (`wheel_engine_platform.host_wheel_tag`; Linux needs glibc 2.28) they then read
+  `latest-cli-<tag>.json` and use it only when it names that same version; absent
+  (403/404) or another version leaves the pure wheel. A pinned `cli.sh --version`
+  installs the pure wheel.
+- **Promotion.** A stable promotion republishes the RC's bytes from the promotion
+  bundle, which carries no platform wheels yet, so a promoted stable publishes the
+  pure wheel alone. Its platform manifests keep naming the previous version, which
+  the same-version rule above ignores, and its clients get the engine from
+  `kirocrew kas install`. The stable-to-insider mirror is the same case.
+- **Engine guarantee.** No supported install runs without its engine: the platform
+  wheels are gated above, a desktop build in CI refuses `BUNDLE_KAS=0`
+  (`packaging/build-desktop.sh`), an update refuses to switch when the new
+  release's `kas install --if-in-use` fails whatever `agent.kas_bundle` says
+  (`platform/release_apply.py`), and a pure-wheel install that has no engine gets
+  it at the first gateway start (`acp/kas_engine_startup.py`), which reports a
+  failure loudly (`kirocrew kas status` and `kirocrew doctor` fail).
+
 ## The macOS trust chain
 
-`sign-and-notarize.yml`, three jobs, called with `write_feed: true` by both
+`sign-and-notarize.yml`, four jobs, called with `write_feed: true` by both
 triggers. Nothing about it is caller-specific: the trigger files carry only
 version derivation and `uses:` calls. Both triggers call it three times — once
 for the universal DMG and once per single-arch DMG (`mac_variant: arm64 | x64`,
@@ -602,7 +713,16 @@ the same name the fresh path wrote into its own gated artifact. On `release.yml`
 the two single-arch callers are required lanes beside the universal one:
 `record-promotion`, `github-release` and `record-stable-promotion` all wait on
 all three, and the release page carries `KiroCrew-<v>-{universal,arm64,x64}.dmg`
-with the matching `*-mac.zip`.
+with the matching `*-mac.zip`. `nightly.yml` and `release-lts.yml` each split
+their three calls in two with the `stage` input: `sign-and-notarize*`
+(`stage: prepare`: `sign` and `notarize`, nothing public) starts as soon as
+`build-desktop` is done, and `publish-macos*` (`stage: publish`: `blockmap` and
+`publish`, reading the same run's gated artifact) waits for it and for the
+caller's publish gate: the nightly's publish gates on `nightly.yml`,
+`release-candidate-tests` on `release-lts.yml`. That takes signing and Apple
+notarization off the back of the macOS test suite and of the LTS candidate
+suite. Only `release.yml` leaves `stage` empty and runs the four jobs as one
+call.
 
 1. **sign** (ubuntu). Flattens the build artifacts, attests SLSA provenance for
    the wheel, sdist, and AppImages (not the mac zip or DMG, whose bytes are not
@@ -624,7 +744,8 @@ with the matching `*-mac.zip`.
    unsigned app is removed and replaced with the stapled app before the image
    is shrunk and recompressed. This preserves the Finder background and icon
    positions while ensuring no unsigned app survives. The resulting DMG is
-   signed by a second CDSigner task with a `type: dmg` manifest, notarized,
+   signed by a second CDSigner task with a `type: "app"` manifest that names the
+   DMG as its output, notarized,
    stapled, and held to the same `spctl` gate. The DMG signature is load-bearing
    twice over: an `hdiutil` DMG carries an adhoc signature that the Apple notary
    accepts but Gatekeeper treats as "no usable signature" ("app is damaged" on
@@ -635,8 +756,12 @@ with the matching `*-mac.zip`.
    downstream. The Apple credential is fetched from AWS Secrets Manager at
    runtime, masked, scoped to single steps in this job, and never written to
    `GITHUB_ENV`, a file, or a log.
-3. **publish** (ubuntu). Copies the gated zip and DMG to the distribution
-   bucket, writes `latest-mac.yml`, writes the legacy `latest-mac.json` bridge,
+3. **blockmap** (ubuntu, no credentials). Builds the differential-update
+   blockmap from the notarized zip with the pinned electron-builder. A failure
+   here costs that version's differential updates, not its publication.
+4. **publish** (ubuntu). Copies the gated zip and DMG to the distribution
+   bucket, writes the blockmap beside the zip when it was built from the bytes
+   the CDN serves, writes `latest-mac.yml`, writes the legacy `latest-mac.json` bridge,
    then the human `latest/KiroCrew.dmg` alias. Separate from notarize so a
    transient S3 failure retries as a two-minute ubuntu job instead of repeating
    two Apple submissions, and so the expensive macOS runner never burns minutes
@@ -664,7 +789,8 @@ byte-for-byte would otherwise leave the old object published while the feed
 described the new one, and every client would refuse to install.
 
 Ordering **across** runs has two layers: the trigger workflows' `concurrency`
-groups (nightly cancels an in-flight older run, release queues), plus
+groups (a scheduled nightly cancels an in-flight older run, a manual nightly
+and a release queue), plus
 `scripts/check_feed_advance.py` before each mutable pointer write. The guard
 compares the candidate with both the live CDN feed and repository tags; older
 runs still publish immutable versioned assets but do not move feeds or aliases.
@@ -776,7 +902,7 @@ on their own artifact, and the arm64 publishers go red on their missing one
 rather than skipping. `release.yml` keeps the coupling, because its run records
 the stable promotion candidate and all three arm64 Linux roles are REQUIRED in
 `scripts/release_promotion.py` -- an x64-only publish there burns immutable keys
-for a version that can never be promoted (tracked in #1030).
+for a version that can never be promoted.
 
 `SHA256SUMS` sits beside the wheel for legacy tooling, but it is only a
 corruption check. Authenticity comes from a canonical JSON artifact manifest
@@ -823,6 +949,13 @@ bucket is private and a manifest must never advertise a raw S3 URL.
 `pub_date` is derived from the source commit's timestamp rather than wall clock,
 so a retried job produces a byte-identical manifest and the immutable write
 still succeeds.
+
+**The optional advance notice, `announce.json`.** Beside `latest-cli.json` the
+feed may carry `feed/<channel>/announce.json`, which the gateway reads to draw
+the About page's "Upcoming update" block (field schema and failure rules:
+[learn-cron-dashboard](../system-specs/modules/learn-cron-dashboard.md), "Upcoming
+update notice"). It is unsigned display text. No workflow in this repository
+writes it; without the file the gateway draws no block.
 
 Key provisioning, the `kms:GetPublicKey` + `kms:Sign` grant, and the rotation
 procedure (dual-trust, never an in-place swap, because schema v1 pins exactly
@@ -874,12 +1007,34 @@ What each consumer does with it:
   is updated. The gateway itself keeps running, and every verification or
   parse failure degrades to the ordinary dismissible prompt: the floor fails
   toward freedom, never toward coercion.
+- **Desktop bundles and containers** take no update verdict from the CLI
+  feed, and read it for this one field. Neither has a channel file, so the
+  lane is the one the running build was cut from (an LTS desktop reads
+  `lts`; a promoted stable build with an rc stamp reads stable). The gateway
+  verifies that lane's `latest-cli.json` the same way and keeps the floor
+  only when it is below it. A desktop bundle's offer and bytes stay the
+  app's own feed's, which is published apart from the CLI's: while the build
+  the app offers is still below the floor, the prompt stays an ordinary one
+  that can be closed. That holds for this feed floor alone: when the policy
+  floor (`updates.min_version`) binds the install, the prompt stays locked. A
+  container keeps the floor only once the newer image can be pulled from
+  GHCR: the prompt then shows the `docker pull` command for that image.
+  Before the image is published the container shows nothing, because a floor
+  with nothing to pull asks for what nobody can do. The signature check runs
+  the system `openssl`, looked up in the system folders only. A plain Windows
+  host has none there, so a Windows desktop app drops the feed floor like any
+  unverified one; the policy floor does not depend on it.
 - **The installer** verifies the field's format and otherwise ignores it — it
   always installs the signed version, which is exactly how a floored install
   gets satisfied.
 - **The enterprise governance pin** (`updates.min_version` in
   `security_policy.json`) is independent and OR'd with the feed floor;
   either alone makes the update mandatory.
+- **The desktop app's "Update ready" dialog**, shown once the app has
+  downloaded a build, reads the same `update_required` verdict: for a build
+  that reaches the floor it cannot be closed until the person sets the build
+  to install on quit
+  ([governance.md](../system-specs/modules/governance.md#update-pins-updates--policy-only)).
 
 Rules for setting the floor:
 
@@ -888,6 +1043,9 @@ Rules for setting the floor:
 - Never set it in the same release that introduces floor support: clients
   only learn to read the field after updating once, so a floor only moves
   clients that already run a floor-aware build.
+- The floor locks a desktop app's prompt only once the app's own feed offers
+  a build that reaches it. After a floored release, check that feed as in
+  [Verifying a release](#verifying-a-release).
 - Clear or lower it only to roll back a mistake; installs above the floor are
   never affected. `cli-manifest.py` refuses a floor above the manifest's own
   version and any non-bare-release value at publish time.
@@ -934,9 +1092,20 @@ the installed source rather than a mock. It fails, rather than passing vacuously
 when `CI` is set and the library is not installed, and is skipped elsewhere. If
 that test fails after a bump, it is not flaky and it is not the test's problem: the library rewrapped the error, and
 the attribution scheme in `runtime/update/feed-lane.js` and the check lifecycle it reads from `runtime/update/freshness-gate.js` — not one line of it —
-needs re-reading before the bump lands. The version range stays a caret on purpose: `npm ci` builds
+needs re-reading before the bump lands. The same file pins the premise the Download
+click rests on: `downloadUpdate()` fetches only what `doCheckForUpdates()`, the
+event-emitting check, stored in `this.updateInfoAndProvider`, and
+`getUpdateInfoAndProvider()`, the read that emits nothing, never sets it. That is why
+the click's freshness gate in `runtime/update/feed-lane.js` runs a real
+`checkForUpdates()` rather than a read; when that test fails, re-read that gate before
+the bump lands. The pre-install gate in `runtime/update/freshness-gate.js` is the one
+that reads: `isUpdaterActive()`, then `getUpdateInfoAndProvider()` judged by
+`isUpdateAvailable()`, the rule `doCheckForUpdates()` decides with.
+`electron-updater-error-identity.test.js` also asserts that none of the three emits an
+event and that a check still decides with that rule; when that test fails, re-read the
+pre-install gate. The version range stays a caret on purpose: `npm ci` builds
 from `package-lock.json`, so resolution is already exact in CI, and the canary is
-the general guard for the premise rather than a frozen version number.
+the general guard for both premises rather than a frozen version number.
 
 It runs in packaged macOS, Linux and Windows builds: `SUPPORTED_PLATFORMS` is
 exactly `{darwin, linux, win32}`.
@@ -947,7 +1116,7 @@ path. On Linux the install shape decides: an AppImage is replaced in place (so
 the directory holding it must be writable, which `bundle-location.js`'s
 `canUpdateLinuxInstall` gates on), while a deb or rpm is handed to
 `dpkg`/`rpm` behind an elevation prompt by electron-updater's `DebUpdater` /
-`RpmUpdater`. `resolveLinuxInstall()` picks the shape from three positive
+`RpmUpdater`. `classifyLinuxInstall()` picks the shape from three positive
 signals — `resources/package-type`, `$APPIMAGE`, and an `/opt` install path —
 and a package whose FORMAT cannot be named is refused rather than pointed at
 another format's feed. On Windows `NsisUpdater` reads
@@ -967,11 +1136,14 @@ Two Windows details do not generalise from the other platforms:
   it also has to contend with `Provider.findFile()` disambiguating entries by
   matching `process.arch` against the URL path.
 - **Windows updates are visible but non-interactive.** `quitAndInstall` passes
-  `isSilent=false` and `isForceRunAfter=true`. The assisted installer
+  `isSilent=false` and `isForceRunAfter=false` (see "Updates install on the
+  user's quit" below), so the installer does not start the app again; the one
+  exception is a Restart now the user asked for. The assisted installer
   (`nsis.oneClick: false`) uses update-only hooks in `installer.nsh` to skip the
   Welcome, install-mode, and Finish decisions, leaving only the native
-  extraction page and its real progress visible. At completion it runs the
-  locked electron-builder `StartApp` contract and exits successfully. The same
+  extraction page and its real progress visible. At completion it exits
+  successfully, running the locked electron-builder `StartApp` contract only
+  when the update was started with `--force-run`. The same
   hooks call `SetSilent normal` for `/S --updated`, so a client released before
   this behavior change also gets visible progress on its first upgrade into it.
   The downloaded installer owns this UI contract: a downgrade or channel
@@ -1060,35 +1232,62 @@ platform — on macOS that flag stages eagerly, which arms ShipIt to swap the
 bundle on ANY exit (including exits that skip the gateway teardown) and cannot
 be un-armed, so it would also defeat release retraction.
 
+**Updates install on the user's quit, never while the app runs.** The Install
+click ARMS the staged build (`install()` on the lane, `updateAPI.install()` in
+the renderer): it does not stop the gateway, does not call `quitAndInstall` and
+quits nothing, and the renderer is told with `armed: true` on the `downloaded`
+state. The renderer reads that as finished, not as an install still in flight:
+`useInstallDispatch` releases its latch, the modal and the About card say the
+update installs when the user quits, and a Restart now action calls
+`updateAPI.relaunch()`. An armed stage installs even when the auto-download preference is off,
+because the user chose it. The install itself runs only from the `before-quit`
+handler, after the gateway has fully stopped, and that handler calls
+`quitAndInstall(false, false)`: the app is not relaunched by it. Squirrel.Mac
+brings the app back after its swap whatever that argument says; that is the
+platform's behavior. `updateAPI.relaunch()` (Restart now) is a plain quit and
+relaunch: with an armed stage the quit's install runs and then relaunches
+(`quitAndInstall(false, true)`), otherwise it is `app.relaunch()`. The maintainer's
+rulings are
+the 2026-11-10 decision "updates never restart a running gateway".
+The managed lane follows the same rule with its own commands; see
+[desktop-app.md → Externally-managed installs](desktop-app.md#externally-managed-installs-repackagers).
+
 **A stage is re-verified against the feed before it installs, so an install
 always applies the NEWEST build.** A download can sit staged for hours while
 newer releases publish, and installing it then applies a superseded build the
-user must immediately update again. Both install paths — the About panel's
-explicit install and the deferred install on quit — therefore call
+user must immediately update again. The quit-time install therefore calls
 `verifyStageIsLatest` (`website/electron/runtime/update/freshness-gate.js`, composed by `feed-lane.js`) first.
-It drives an ordinary `checkForUpdates`, or waits for the one already in flight,
-and reads the verdict back out of the existing handlers, so the direction gate
-and the retraction path make the decision rather than a second copy of that
-rule. Three outcomes:
+It reads the feed without a check: electron-updater's own fetch and its own
+"is there an update" rule (the version, the build's minimum OS version and the
+staged-rollout share), with no update event and nothing touched, judged by the
+same function the `update-available` handler uses, so the direction gate decides
+rather than a second copy of that rule. A check already in flight is waited for
+instead, and its handlers' verdict is read back out of the stage. Four outcomes:
 
 - `latest` — the feed still serves the staged version, so the install proceeds.
 - `superseded` — a newer build published, or the release was retracted. The
-  install is REFUSED and the newer build pursued instead. On the manual path the
-  card moves to what the feed now serves (the newer build's `found` or
-  `downloading`, or "up to date" for a retraction) with no separate notice; the
-  quit path explains the refusal in a native notification (below).
+  install is REFUSED and the quit explains why in a native notification (below);
+  the next launch's check offers what the feed serves then.
+- `channel-changed` — the stage came from a channel this install no longer
+  follows, or the check that judged it was sent to one. Every stage and every
+  offer records the channel whose feed served it, so the install is REFUSED
+  whether the switch came before the click or during the wait, and whether or
+  not the feed answered: fail-open never crosses channels. A promoted release
+  the selected channel also serves is the same build, so that channel's check
+  takes the stage over and it installs. On the manual path the card shows
+  `checking` while the selected channel is asked; the quit path explains the
+  refusal in a native notification (below).
 - `unknown` — **fail open.** The feed was unreachable, or answered nothing
   within 8s. Bytes the user already downloaded must not become uninstallable
   because the network went away, so the stage installs, exactly as an install
-  without the gate would. A check the gate stops waiting for is marked
-  abandoned, so its late answer or failure cannot touch the stage or the
-  dispatch.
+  without the gate would. A read the gate stops waiting for has nothing to land,
+  and a check it stops waiting for is marked abandoned, so its late answer or
+  failure cannot touch the stage or the dispatch.
 
-The gate's own re-check is kept off the renderer: its `checking`, a failure
-it folds into `unknown`, and a restated `downloaded` for a stage that is still
-the newest are not pushed, so the ready card stays up during the wait and, on the
-quit path, the `installing` overlay emitted before the gate stays up through the
-gateway stop.
+The gate's read reaches the renderer not at all, and a check it waits for is kept
+off it: that check's failure, folded into `unknown`, and a restated `downloaded`
+for a stage that is still the newest are not pushed, so on the quit path the
+`installing` overlay emitted before the gate stays up through the gateway stop.
 
 **A Download click re-checks the feed the same way before it spends the
 transfer.** With auto-download off, a `found` card can wait hours for its click,
@@ -1101,8 +1300,9 @@ The wait has the same 8s bound and fails open to the offered build; a check it
 stops waiting for is abandoned, so its late answer cannot redirect the download
 in progress. A later gate that joins that still-running check (an install, or a
 Retry of the download) lifts the abandonment, because no install is running then
-and its verdict needs the answer. If the channel preference changed during the
-wait, nothing downloads and the new lane is checked instead (the card shows
+and its verdict needs the answer. If the offer came from a channel this install
+no longer follows, whether the switch came before the click or during the wait,
+nothing downloads and the selected channel is checked instead (the card shows
 `checking`), once the old check has fully settled; a second click that wakes
 behind that new-lane check stands down and leaves the answer to it. The
 automatic download is exempt: it starts from
@@ -1112,13 +1312,15 @@ Two consequences worth knowing when reading a bug report. The quit path verifies
 `quiet`, so a newer build discovered as the app exits is *not* auto-downloaded —
 that would be a ~350MB fetch seconds before the process ends; it is offered on
 the next launch instead. And a refusal on the quit path still quits, with a
-native notification explaining why — separate copy for a withdrawn stage versus
-one deferred by a check still running at the dispatch (possible only when the
-stage carries no version, so the gate had nothing to wait for), because only the
-first is a retraction and the second re-offers the same build next launch. The
-dashboard's arm endpoint (`api_update_arm` in
-`src/kiro_crew/dashboard/handlers/updates.py`) re-checks the feed the same way,
-and awaits an already-running check rather than arming its cached verdict.
+native notification explaining why — separate copy for a withdrawn stage, a
+stage from a channel the user left, and one deferred by a check still running at
+the dispatch (possible only when the stage carries no version, so the gate had
+nothing to wait for), because only the first is a retraction, the second waits
+for the selected channel's answer, and the third re-offers the same build next
+launch. The dashboard's arm endpoint (`api_update_arm` in
+`src/kiro_crew/dashboard/handlers/updates_step_up.py`) re-checks the feed the
+same way, and awaits an already-running check rather than arming its cached
+verdict.
 
 Turning the preference off keeps bytes already fetched but **disarms the
 install-on-quit for a stage that was downloaded automatically**, so the update a
@@ -1161,7 +1363,7 @@ The consequences to know:
 - **The "you are running prerelease bytes" note still keys on the stamp**
   (`stampedChannel`), not on the followed channel, because that statement is
   about the bytes and stays literally true on a promoted stable install.
-- **An enterprise build has no opt-in.** It follows `stable`, the minimal set of the `updates.channel` control (RFC crew-enterprise-edition, D3), whatever the preference says. `runtime/update/policy-channel.js` reads the baked edition, `resolveChannel()` lets that channel replace the preference, About shows the channel read-only with the "Locked by policy" badge, and `update:set-channel` refuses with `locked_by_policy`. A build that cannot follow the required channel (a nightly install) gets no update lane (`disabled: "policy-channel"`); About names the required channel and links that channel's build. An oss build is unchanged.
+- **An LTS build has no opt-in.** It follows `lts`, the edition's own channel (RFC crew-lts-edition, D11), whatever the preference or a policy `updates.channel` pin says. `lts` is not a channel an oss build offers, so neither edition reads the other's feed. `release-lts.yml` publishes `lts` (see "LTS edition releases"), and neither edition falls back to the other's channel. `runtime/update/policy-channel.js` reads the baked edition, `resolveChannel()` lets that channel replace the preference, About shows the channel read-only with the "Locked by policy" badge, and `update:set-channel` refuses with `locked_by_policy`. A build that cannot follow the required channel (a nightly install) gets no update lane (`disabled: "policy-channel"`); About names the required channel and links that channel's build. An oss build is unchanged.
 
 The specific to Kiro Crew part is install ordering: the app supervises a bundled
 Python gateway child, so before `quitAndInstall` the client stops it gracefully
@@ -1276,8 +1478,9 @@ The publish role's OIDC trust accepts exactly two subjects: `ref:refs/heads/main
 and `environment:prod`. Release runs are tag-triggered (`ref:refs/tags/v*`),
 which is **not** trusted, so every publishing job declares `environment: prod`,
 which switches the caller's subject. This is not optional plumbing: it is why
-`publish-cli.yml`, `publish-linux.yml`, `publish-installer.yml`, and all three
-jobs in `sign-and-notarize.yml` name the environment, and why `build-windows.yml`
+`publish-cli.yml`, `publish-linux.yml`, `publish-installer.yml`, and the three
+credentialed jobs in `sign-and-notarize.yml` (`sign`, `notarize`, `publish`; the
+credential-free `blockmap` has none) name the environment, and why `build-windows.yml`
 takes `use_prod_environment` as an input rather than deriving it (inside a called
 reusable workflow the `github` context reports the *caller's* trigger and never
 `workflow_call`, so an `event_name` test would leave the environment unset on
@@ -1551,6 +1754,28 @@ The rules that keep the two from drifting:
   shipped section the only editable one. It tells them apart by the release ref, so
   a fix that deserves a changelog line goes onto the release branch first and is
   then ported as above.
+
+## LTS edition releases
+
+The LTS edition (RFC crew-lts-edition, D11) ships from its own tag, `lts-vX.Y.Z`, on its own `lts` channel. `.github/workflows/release-lts.yml` runs on `lts-v*` tags only; `release.yml` runs on `v*` tags only, so neither tag reaches the other workflow. Both share the `release-publish` concurrency group.
+
+| Step | What runs |
+|---|---|
+| Version | `lts-vX.Y.Z` maps to `X.Y.Z`; any other tag shape fails |
+| Gate | The backend suite on the tagged commit, and the dependency vulnerability gate |
+| Build | `build-wheel.yml`, `build-desktop.yml`, `build-windows.yml` with `edition: lts` |
+| Sign + publish | `sign-and-notarize.yml` (3 legs, each split in two: `stage: prepare` beside the suite, `stage: publish` behind `release-candidate-tests`), `publish-linux.yml` (6), `publish-windows.yml`, `publish-cli.yml`, all with `channel: lts` |
+
+It writes only lts paths: `feed/lts/`, `cli/lts/`, `desktop/lts/` and the signing bucket's `lts/` keys. Every published file uses the LTS stem: `KiroCrew-LTS.dmg`, `KiroCrew-LTS-arm64.dmg`, `KiroCrew-LTS-x86_64.AppImage`, `KiroCrew-LTS-Setup.exe`, and the wheel `kirocrew_lts-X.Y.Z-py3-none-any.whl` of the distribution `kirocrew-lts`. The desktop app is a side-by-side `KiroCrew LTS` app, built like nightly (`packaging/build-desktop.sh`): its own product name, Linux package and executable names, npm name, `nsis.guid` and Windows app ID, with the shared macOS bundle id, so no new signing identifier. There is no Docker image and no GitHub release. `cli.sh --channel lts` installs the LTS wheel.
+
+Every input these workflows gained (`edition`) defaults to `oss`, and every LTS name is chosen only when the channel or edition is `lts`, so a `v*` release is unchanged (`test/test_release_lts_workflow.py`). To try an LTS desktop build without publishing, run `build-desktop.yml` or `build-windows.yml` by hand with `edition: lts`.
+
+Before the first real `lts-v*` tag, two repository settings are needed. Only the owner can change them, and the order matters:
+
+1. The tag ruleset `release-tags-admin-only` covers `refs/tags/lts-v*` as well as `refs/tags/v*`, so only admins can cut an LTS release.
+2. Only then, the `prod` environment's deployment policy allows tag `lts-v*`. Every sign and publish job runs in `prod`, which today admits branch `main` and tag `v*` only.
+
+Done the other way round, there is a window in which `prod` admits `lts-v*` while any user with push access can still create such a tag, and so cut a signed LTS release.
 
 ## Deliberately not built
 

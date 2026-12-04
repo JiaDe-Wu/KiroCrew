@@ -49,10 +49,11 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
 from kiro_crew import pinned_fs, platform_compat
-from kiro_crew.atomic_write import atomic_write
+from kiro_crew.atomic_write import atomic_write, read_bytes_with_retry
+from kiro_crew.constants import WINDOWS_DEVICE_STEMS
 from kiro_crew.dashboard.urls import dashboard_socket_name
 from kiro_crew.platform_compat import IS_LINUX, IS_MACOS, IS_WINDOWS, file_lock, open_lock_file
-from kiro_crew.pod import launchd
+from kiro_crew.pod import env_overrides, launchd
 from kiro_crew.pod import provision as prov
 from kiro_crew.pod import windows as win_backend
 from kiro_crew.pod.config import PodConfig
@@ -143,7 +144,8 @@ if TYPE_CHECKING:  # served by ``__getattr__`` at runtime; named here for mypy
     )
 
 # Pod names become systemd instance names and path segments; keep them strict.
-_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,60}$")
+# ``\Z``, not ``$``: ``$`` also matches before a trailing newline.
+_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,60}\Z")
 
 
 class PodError(RuntimeError):
@@ -175,6 +177,18 @@ class PodOwnershipUnproven(PodError):
 
 def validate_name(name: str) -> str:
     if not name or not _NAME_RE.match(name):
+        raise PodError(f"invalid pod name {name!r}")
+    return name
+
+
+def validate_new_name(name: str) -> str:
+    """:func:`validate_name`, plus a Windows device stem refusal, for a verb creating a pod.
+
+    ``nul`` or ``con.x`` can be no home, env file or ``feat/<name>`` ref on Windows. Verbs
+    on an existing pod keep :func:`validate_name`, so one made before stays stoppable.
+    """
+    validate_name(name)
+    if name.split(".", 1)[0].lower() in WINDOWS_DEVICE_STEMS:
         raise PodError(f"invalid pod name {name!r}")
     return name
 
@@ -289,15 +303,41 @@ def read_env_file(cfg: PodConfig, name: str) -> dict[str, str]:
     reading it as ``{}`` would launch the pod without the operator's variables,
     and :func:`write_env_file` would then overwrite the file it could not read.
     """
-    # Imported here: the config loader is a heavy import the pod CLI does not
-    # otherwise need at module load.
-    from kiro_crew.config.loader import EnvFileWideEncodingError, decode_env_bytes
-
     path = cfg.env_file(name)
     try:
         raw = path.read_bytes()
     except OSError:
         return {}
+    return _decode_env_file(path, raw)
+
+
+def _read_env_bytes_for_write(path: Path) -> bytes | None:
+    """The env file's bytes, ``None`` when it does not exist, else :class:`PodError`.
+
+    The base of a merge-write must be the file's real contents: merging onto the
+    ``{}`` that :func:`read_env_file` answers for an unreadable file would publish
+    only the update and drop ``CHECKOUT``, ``PORT``, ``SEED`` and ``APPROVAL``,
+    and a dropped ``APPROVAL`` lands the next boot on auto-approve. So the read
+    rides out a Windows sharing hold (:func:`read_bytes_with_retry`), and any
+    other failure than a missing file is refused before anything is written.
+    """
+    try:
+        return read_bytes_with_retry(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise PodError(
+            f"pod env file {path} cannot be read ({exc.strerror or exc}); "
+            "it was left unchanged, run the command again"
+        ) from exc
+
+
+def _decode_env_file(path: Path, raw: bytes) -> dict[str, str]:
+    """Decode and parse env-file *raw* bytes read from *path* (see :func:`read_env_file`)."""
+    # Imported here: the config loader is a heavy import the pod CLI does not
+    # otherwise need at module load.
+    from kiro_crew.config.loader import EnvFileWideEncodingError, decode_env_bytes
+
     try:
         # The product writes this file as UTF-8, so a file without a mark is
         # read as UTF-8 first; only bytes that are not valid UTF-8 (a file saved
@@ -308,16 +348,33 @@ def read_env_file(cfg: PodConfig, name: str) -> dict[str, str]:
             f"pod env file {path} is saved with a {exc.reason}; save it as UTF-8"
         ) from exc
     except UnicodeDecodeError:
-        text = decode_env_bytes(raw)
+        # Name the ANSI code page explicitly rather than letting
+        # decode_env_bytes fall to locale.getpreferredencoding: the gateway
+        # launches its children under UTF-8 mode (PYTHONUTF8=1), in which
+        # getpreferredencoding answers "utf-8", so the bare fallback would re-run
+        # the UTF-8 decode that just failed. locale.getencoding (3.11+) ignores
+        # UTF-8 mode and returns the real code page the pod's own boot reads such
+        # a file with. A file neither decoder can read raises PodError naming the
+        # file, like the wide-encoding arm above, instead of a bare
+        # UnicodeDecodeError with no handler.
+        import locale
+
+        try:
+            text = decode_env_bytes(raw, locale.getencoding())
+        except UnicodeDecodeError as exc:
+            raise PodError(
+                f"pod env file {path} is not valid UTF-8 or {locale.getencoding()} "
+                f"({exc.reason}); save it as UTF-8"
+            ) from exc
     return _parse_env_text(text)
 
 
 def write_env_file(cfg: PodConfig, name: str, updates: dict[str, str]) -> None:
     """Merge *updates* into the pod's env file, preserving existing keys.
 
-    Values MUST be single-line: the ``KEY='value'`` format does not escape
-    newlines, so a multi-line value would not round-trip. ``--seed`` is
-    user-supplied, so reject a newline-bearing value loudly (fail-closed) rather
+    Values MUST be NUL-free and single-line under ``str.splitlines()``: the
+    ``KEY='value'`` format does not escape line boundaries. ``--seed`` is
+    user-supplied, so reject an invalid value loudly (fail-closed) rather
     than silently writing an un-parseable file.
 
     **Written atomically**, because readers are deliberately lock-free: ``boot``
@@ -337,13 +394,15 @@ def write_env_file(cfg: PodConfig, name: str, updates: dict[str, str]) -> None:
     re-acquiring it inside an outer transaction safe.
     """
     for key, val in updates.items():
-        if "\n" in val or "\r" in val:
+        if not env_overrides.is_single_line_env_value(val):
             raise PodError(f"pod env value for {key!r} must be single-line")
     with pod_name_mutex(cfg, name):
-        data = read_env_file(cfg, name)
+        path = cfg.env_file(name)
+        raw = _read_env_bytes_for_write(path)
+        data = {} if raw is None else _decode_env_file(path, raw)
         data.update(updates)
         for key, val in data.items():
-            if "\n" in val or "\r" in val:
+            if not env_overrides.is_single_line_env_value(val):
                 raise PodError(f"pod env value for {key!r} must be single-line")
         cfg.pods_dir.mkdir(parents=True, exist_ok=True)
         # Keep a UTF-8 byte-order mark the file was saved with: it is what makes
@@ -568,9 +627,9 @@ class UserBusProbe:
 # `/usr/lib/systemd/system`, kept for split-usr hosts. Order decides only which
 # path a message names; presence is "any one of these exists".
 #
-# Known limitations: a MASKED template (symlinked to `/dev/null`) reads as present,
-# and `$SYSTEMD_UNIT_PATH` moves the load path out from under this list. Asking
-# `systemctl list-unit-files 'user@*.service'` at SYSTEM scope would cover both.
+# Only the fallback for when the system manager cannot be asked (see
+# `user_manager_unit`): this walk reads a MASKED template as present and does
+# not see `$SYSTEMD_UNIT_PATH`.
 _SYSTEMD_SYSTEM_UNIT_DIRS = (
     "/etc/systemd/system.control",
     "/run/systemd/system.control",
@@ -610,12 +669,10 @@ def _user_manager_template() -> str | None:
     out, so neither shape is present and ``loginctl enable-linger`` has nothing to
     start.
 
-    Probed by unit path rather than by asking ``systemctl``, because the question
-    is whether the machinery EXISTS at all; asking the very tool that needs it
-    returns the raw "Failed to connect to bus" that :func:`require_systemd` is
-    there to translate. Deliberately NOT keyed on the bus socket either: a stray
-    session ``dbus-daemon`` can create the socket on a host with no per-user
-    manager, which makes the socket a false positive for "pods can run".
+    Probed by unit path, the fallback for when the system manager cannot be
+    asked. Deliberately NOT keyed on the bus socket: a stray session
+    ``dbus-daemon`` can create the socket on a host with no per-user manager,
+    which makes the socket a false positive for "pods can run".
     """
     for path in _unit_paths(_USER_MANAGER_TEMPLATE_NAME):
         if os.path.exists(path):
@@ -623,8 +680,30 @@ def _user_manager_template() -> str | None:
     return None
 
 
+def _system_load_state(unit: str) -> str | None:
+    """``LoadState`` the SYSTEM manager reports for ``unit``; ``None`` if it cannot say.
+
+    System scope needs no user bus. PID 1 resolves the name as it would to start
+    it: a concrete unit file before its template, masks, its own unit path.
+    """
+    systemctl_bin = platform_compat.trusted_system_bin("systemctl")
+    if systemctl_bin is None:
+        return None
+    try:
+        cp = _run(
+            [systemctl_bin, "show", "--property=LoadState", unit],
+            timeout=_USER_BUS_PROBE_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    key, _, state = cp.stdout.strip().partition("=")
+    if cp.returncode != 0 or key != "LoadState" or not state:
+        return None
+    return state
+
+
 def user_manager_unit(uid: int) -> str | None:
-    """Path of a per-user manager unit this host could start, or ``None``.
+    """Name or path of a per-user manager unit this host could start, or ``None``.
 
     Wider than :func:`_user_manager_template` on purpose, and it is this — not the
     template alone — that answers "can this host have a ``systemd --user``
@@ -640,7 +719,15 @@ def user_manager_unit(uid: int) -> str | None:
     without ever consulting the template, so keying the platform gate on the
     template alone would refuse pods on a host that followed this repo's own
     guide and has a working instance.
+
+    The system manager answers first, so a masked unit counts as absent; the
+    unit-path walk runs only when it cannot be asked.
     """
+    if uid >= 0:
+        unit = f"user@{uid}.service"
+        state = _system_load_state(unit)
+        if state is not None:
+            return None if state in ("not-found", "masked") else unit
     template = _user_manager_template()
     if template is not None:
         return template
@@ -731,6 +818,19 @@ def probe_user_bus() -> UserBusProbe:
     return UserBusProbe(USER_BUS_ERROR, sock, detail)
 
 
+#: The next step for an agent session, whose sandboxed shell is the usual caller
+#: that a pod command refuses. The Dev Fleet pod tools run in the gateway, which
+#: holds the host bus and mints the pod token itself. A session lists its tools
+#: when it starts, so one already open when the app is enabled does not get them.
+#: shortcut: names only the tools the adoption-pinned Dev Fleet release declares,
+#: name the newer pod tools here once the app repo ships them and the pin is bumped.
+AGENT_POD_TOOLS_HINT = (
+    "From an agent session, use the pod_up tool instead (pod_status, pod_restart "
+    "and pod_down too). They need the Dev Fleet app turned on in Apps, and they "
+    "appear only in a chat started after it is turned on."
+)
+
+
 def _no_user_manager_remedy() -> str:
     """The remedy for a host with no per-user systemd instance running.
 
@@ -761,7 +861,8 @@ def user_bus_failure_message(result: UserBusProbe) -> str:
         message = (
             f"Cannot reach the systemd user bus at {result.socket} ({reason}). "
             "An outer layer, such as a container or launcher shim, blocks this "
-            "process from reaching the user bus. Run pod commands from a host shell."
+            "process from reaching the user bus. Run pod commands from a host shell.\n"
+            + AGENT_POD_TOOLS_HINT
         )
     elif result.status == USER_BUS_NO_SESSION:
         message = (
@@ -797,14 +898,17 @@ def require_systemd() -> None:
     """Raise :class:`PodError` unless cheap systemd prerequisites exist.
 
     Pods are Linux ``systemd --user`` only (see ``pod/README.md`` → Platform).
-    This gate stays in-process because every systemd and journalctl helper calls
-    it. The authoritative connection attempt belongs at :func:`require_backend`
-    verb entry and in doctor, not before every unit query.
+    This gate spawns nothing while a bus address exists, because every systemd
+    and journalctl helper calls it. The authoritative connection attempt belongs
+    at :func:`require_backend` verb entry and in doctor, not before every unit
+    query.
 
     A missing bus has two causes with different remedies. With a per-user
     manager unit installed, ``enable-linger`` starts the stopped instance.
     Without either a template or a concrete uid unit, there is no manager for
     linger to start: name the platform limit and point at ``dev-backend.sh``.
+    Only this branch asks the system manager (:func:`user_manager_unit`), and
+    its answer picks the remedy; the refusal is ``PodBackendAbsent`` either way.
     """
     if not IS_LINUX:
         raise PodError(
@@ -818,9 +922,8 @@ def require_systemd() -> None:
         if user_manager_unit(uid) is None:
             raise PodBackendAbsent(
                 "pods require `systemd --user`, which this host does not provide: no "
-                "per-user manager unit is installed (looked for "
-                f"{_USER_MANAGER_TEMPLATE_NAME} and user@{uid}.service under "
-                f"{', '.join(_SYSTEMD_SYSTEM_UNIT_DIRS)}).\n"
+                f"per-user manager unit is installed (user@{uid}.service and the "
+                f"{_USER_MANAGER_TEMPLATE_NAME} template are absent or masked).\n"
                 "Enterprise Linux 7 derivatives (RHEL 7, CentOS 7, Amazon Linux 2) ship "
                 "systemd without it, so `loginctl enable-linger` cannot help: there is "
                 "no unit for it to start.\n"
@@ -853,6 +956,12 @@ def require_backend() -> None:
             raise PodBackendAbsent(str(exc)) from exc
         except win_backend.WindowsTaskError as exc:  # translate to the pod error type
             raise PodError(str(exc)) from exc
+        except subprocess.TimeoutExpired as exc:
+            # Not PodBackendAbsent: a scheduler that did not answer is no proof of none.
+            raise PodError(
+                f"Task Scheduler did not answer within {exc.timeout}s; run "
+                "`sc.exe query Schedule` to check the Task Scheduler service"
+            ) from exc
         return
 
     require_systemd()
@@ -871,7 +980,14 @@ def systemctl(*args: str, timeout: int = 15) -> subprocess.CompletedProcess:
             "pods require `systemctl --user`, but no systemctl executable was found "
             "in trusted system directories; refusing to resolve it from PATH."
         )
-    return _run([systemctl_bin, "--user", *args], timeout=timeout)
+    try:
+        return _run([systemctl_bin, "--user", *args], timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        # Not PodBackendAbsent: a manager that did not answer is no proof of none.
+        raise PodError(
+            f"`systemctl --user {args[0] if args else ''}` did not answer within "
+            f"{exc.timeout}s; run `systemctl --user is-system-running` to see why"
+        ) from exc
 
 
 def is_active(cfg: PodConfig, name: str) -> bool:
@@ -1003,16 +1119,20 @@ def recent_journal(
     if since is not None and JOURNAL_SINCE_USEC in since:
         secs, usecs = divmod(since[JOURNAL_SINCE_USEC], 1_000_000)
         bound.append(f"--since=@{secs}.{usecs:06d}")
-    cp = subprocess.run(
-        ["journalctl", "--user", "-u", pod_unit(cfg, name), "-n", str(lines), "--no-pager", *bound],
-        capture_output=True,
-        timeout=10,
-        env=_systemctl_env(),
-        # The journal stores UTF-8 and journalctl prints it raw, even under the
-        # LC_ALL=C that _systemctl_env pins, so a locale decode can garble or
-        # raise on a non-ASCII path in the very boot failure this surfaces.
-        **UTF8_TEXT,
-    )
+    unit = pod_unit(cfg, name)
+    journalctl_bin = platform_compat.trusted_system_bin("journalctl")
+    if journalctl_bin is None:
+        return "(could not read the pod journal: no journalctl in the trusted system directories)"
+    try:
+        # _run decodes as UTF-8: journalctl prints the journal's UTF-8 raw even
+        # under the LC_ALL=C it pins, and a boot failure may name a non-ASCII path.
+        cp = _run(
+            [journalctl_bin, "--user", "-u", unit, "-n", str(lines), "--no-pager", *bound],
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        # Said, not raised: `pod up` prints this tail and must still stop the unit.
+        return f"(could not read the pod journal: {exc})"
     return cp.stdout
 
 
@@ -1158,7 +1278,8 @@ def pod_plane_mutex(cfg: PodConfig):
 # Slack is deliberately absent: it has no config-level enable, being gated purely
 # on credentials that ``build_pod_env`` scrubs.
 #
-# ``test_pod.py`` pins this tuple against ``channels.builtin_channel_descriptors()``
+# ``test_pod_env.py::TestSeedSanitization`` pins this tuple against
+# ``channels.builtin_channel_descriptors()``
 # so a channel added to the roster cannot reach a pod ungated.
 SEED_DISABLED_SECTIONS: tuple[str, ...] = (
     "tunnel",
@@ -1231,7 +1352,37 @@ def sanitized_seed_config(seed_dir: Path) -> dict | None:
     if not isinstance(data, dict):
         return None
     _apply_seed_config_floor(data)
+    # A copied instance label names the seed's gateway, not this pod: kept, the
+    # pod's tab and its transfers would claim to be that gateway.
+    if isinstance(data.get("dashboard"), dict):
+        data["dashboard"].pop("instance_label", None)
     return data
+
+
+def _share_host_kas_engines(env: dict[str, str]) -> None:
+    """Let the pod run a KAS engine the host already installed, instead of fetching it.
+
+    The pod's data home starts with no ``engines/kas``, so its first KAS chat would
+    download the pinned engine again (hundreds of MB). ``KIROCREW_BUNDLED_KAS_DIR``
+    is the root ``acp.kas_bundle.installed_bundle`` asks after the pod's own, so
+    pointing it at the host's ``engines/kas`` lets a pod whose pin the host has
+    installed run that copy; any other pin is fetched into the pod's home as before.
+    A root the environment already names (the desktop app's staged engine) is kept.
+
+    This saves a download and is not a boundary: the pod's gateway runs the
+    worktree's code as the operator outside the agent sandbox, so it can write
+    that directory like any other. Only the sandboxed agents inside the pod see
+    the root read-only (``sandbox_tiers``).
+    """
+    from kiro_crew.constants import BUNDLED_KAS_DIR_ENV
+
+    if (env.get(BUNDLED_KAS_DIR_ENV) or "").strip():
+        return
+    from kiro_crew.agent_sdk.kas_bundle import kas_engines_root
+
+    root = kas_engines_root()
+    if root.is_dir():
+        env[BUNDLED_KAS_DIR_ENV] = str(root)
 
 
 def build_pod_env(
@@ -1355,7 +1506,7 @@ def build_pod_env(
         "KIROCREW_BIND": "127.0.0.1",
         # The pod's OWN venv leads PATH, ahead of cfg.gateway_path (which starts
         # with ~/.local/bin). Without this a bare `kirocrew` inside a pod — an
-        # agent bash turn, a subprocess, `_kirocrew_bin()`'s "console-script on
+        # agent bash turn, a subprocess, `_resolve_kirocrew_bin()`'s "console-script on
         # PATH" probe — resolves the machine-wide shim instead of the checkout
         # under test, so the pod silently exercises the global install and stays
         # coupled to a symlink it does not own.
@@ -1385,6 +1536,14 @@ def build_pod_env(
     # Same cross-plane guard for the companion host evidence (exported only
     # for specific-interface binds — see dashboard.server).
     env.pop("KIROCREW_BOUND_HOST", None)
+    # An agent session's temp dir is its scratch under the caller's data home,
+    # which every sandbox masks; a `pod exec` child that works there (`eval`
+    # builds its workspace under TMPDIR) would hand its agent a missing cwd.
+    # Only values under that scratch root go; the user's own temp dir stays.
+    from kiro_crew.agent_scratch import drop_inherited_scratch_env
+
+    drop_inherited_scratch_env(env)
+    _share_host_kas_engines(env)
     if skip_model_download:
         # Set AFTER the scrub loop so no present-or-future scrub pattern can strip
         # the guarantee back out.

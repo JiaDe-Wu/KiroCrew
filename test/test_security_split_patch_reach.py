@@ -55,7 +55,7 @@ _BINDS_THE_PACKAGE = re.compile(
 #: the stream holdback bounds, ``redact`` beside the stream redactor that defaults to it,
 #: the shell-reader names the argv floor reads late through ``_shell_normalizer``, the
 #: payload-walk helpers the nested-payload extractor calls, a name only a loop over string
-#: constants patches, and the glob pair patched on the reader directly.
+#: constants patches, and the heredoc and token readers patched on the reader directly.
 _KNOWN_SEAMS: dict[str, frozenset[str]] = {
     PACKAGE: frozenset(
         {
@@ -76,7 +76,7 @@ _KNOWN_SEAMS: dict[str, frozenset[str]] = {
             "_decode_shell_quoted_literals",
         }
     ),
-    READER: frozenset({"_brace_pairs", "_glob_to_regex"}),
+    READER: frozenset({"_heredoc_body_quotes_literal", "_self_tokens"}),
 }
 
 
@@ -181,6 +181,7 @@ def loop_patched_names(source: str | ast.Module) -> dict[str, set[str]]:
 
 
 @functools.lru_cache(maxsize=1)
+@source_corpus.untraced()
 def _corpus_patched_names() -> dict[str, frozenset[str]]:
     """Target -> every name the test trees patch through it, scanned once per worker."""
     found: dict[str, set[str]] = {PACKAGE: set(), READER: set()}

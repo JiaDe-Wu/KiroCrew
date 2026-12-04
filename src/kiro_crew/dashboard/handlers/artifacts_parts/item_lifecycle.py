@@ -28,6 +28,7 @@ from kiro_crew.dashboard.handlers.artifacts_parts.record_serialization import _s
 from kiro_crew.dashboard.handlers.artifacts_parts.route_plumbing import (
     _audit,
     _err,
+    _is_agent_call,
     _json_response,
     _non_owner_refusal,
     _notify_artifact_update,
@@ -35,6 +36,7 @@ from kiro_crew.dashboard.handlers.artifacts_parts.route_plumbing import (
     _run_off_loop,
     logger,
 )
+from kiro_crew.publish_governance import bind_egress_session
 from kiro_crew.security import is_sensitive_path
 
 
@@ -155,7 +157,24 @@ async def api_artifact_delete(request: web.Request) -> web.Response:
             extra={"slug": request.match_info.get("slug", "")},
         )
         return _err("restricted session cannot delete artifacts", status=403)
-    slug = request.match_info.get("slug", "")
+    return await delete_artifact(request, state, request.match_info.get("slug", ""))
+
+
+async def delete_artifact(
+    request: web.Request, state: Any, slug: str, *, judged_created_at: str | None = None
+) -> web.Response:
+    """Delete *slug* as ``DELETE /api/artifacts/{slug}`` does, once its caller is admitted.
+
+    The withdrawal of a published copy first, then the removal pinned to the generation
+    read here, each outcome audited. *judged_created_at* is for a caller that decided
+    whether this request may delete the artifact from a record it read before this
+    call (an app deleting one it created): the generation that decision was made on.
+    When the slug now holds another generation, nothing is withdrawn or removed and the
+    answer is 409, so the decision never reaches an artifact it was not made on.
+    """
+    # The withdrawal below sends to the copy's destination, and each send is checked
+    # against the session bound here (`publish_governance.dispatch_denied_reason`).
+    bind_egress_session(request)
     # Capture the pre-delete version so the deleted-variant WS event carries the
     # last-known version.
     try:
@@ -166,6 +185,25 @@ async def api_artifact_delete(request: web.Request) -> web.Response:
         # reaches the delete() call below, which returns a clean 4xx (a bare
         # ArtifactNotFoundError catch here would leak ArtifactValidationError as a 500).
         _existing = None
+    # A record that could not be read here leaves `_existing` None, so the removal
+    # below is pinned to `EXPECT_ABSENT` and refuses whatever the slug holds.
+    if (
+        judged_created_at is not None
+        and _existing is not None
+        and _existing.created_at != judged_created_at
+    ):
+        msg = (
+            "The artifact under this name is not the one this delete was allowed for -- "
+            "it was replaced after that check, so it was left alone."
+        )
+        _audit(
+            tool="artifact_delete",
+            request=request,
+            outcome="denied",
+            error=msg,
+            extra={"slug": slug},
+        )
+        return _err(msg, status=409)
     # Withdraw the destination copy BEFORE the local delete, so the publication -- the
     # only handle that can withdraw it -- still exists while the attempt is made. The
     # reverse order was tried and reverted twice; this ordering is the one with the
@@ -472,8 +510,7 @@ async def api_artifact_record_event(request: web.Request) -> web.Response:
             "use POST /api/artifacts (create), PATCH /api/artifacts/{slug} "
             "(update / iterate / revert) for content-mutating events"
         )
-    is_mcp = request.headers.get("X-Internal-Secret") is not None
-    actor = "agent" if is_mcp else "user"
+    actor = "agent" if _is_agent_call(request) else "user"
     session_id_hdr = request.headers.get("X-Session-Key")
     if session_id_hdr == "dashboard:ui":
         session_id_hdr = None
@@ -599,7 +636,10 @@ async def api_artifact_relocate(request: web.Request) -> web.Response:
             strip_extended_length_prefix,
         )
 
-        resolved_path = await asyncio.to_thread(Path(os.path.expanduser(source_path)).resolve)
+        try:
+            resolved_path = await asyncio.to_thread(Path(os.path.expanduser(source_path)).resolve)
+        except ValueError:  # a NUL byte or a lone surrogate in the path
+            return _err(f"path does not exist: {source_path}", status=400)
         # The folded path is what gets stat'ed and stored, so a name only the
         # ``\\?\`` spelling can reach (a trailing dot, a DOS device) is refused:
         # its plain spelling names a different file.
@@ -672,13 +712,14 @@ async def api_artifact_relocate(request: web.Request) -> web.Response:
         # Blocking store read/write (meta.json + up to 25 MiB current.html) —
         # offload off the event loop.
         await _run_off_loop(lambda: store.get(slug))
-    except ArtifactNotFoundError as exc:
+        await _run_off_loop(lambda: store.relocate(slug, source_path))
+        # Reload the full artifact (with content from the new source_path) so the
+        # response carries the live file bytes rather than content: null.
+        art = await _run_off_loop(lambda: store.get(slug))
+    except ArtifactNotFoundError as exc:  # also a delete racing the relocate
         return _err(str(exc), status=404)
-
-    await _run_off_loop(lambda: store.relocate(slug, source_path))
-    # Reload the full artifact (with content from the new source_path) so the
-    # response carries the live file bytes rather than content: null.
-    art = await _run_off_loop(lambda: store.get(slug))
+    except ArtifactValidationError as exc:  # a malformed slug, or a refused relocate
+        return _err(str(exc))
 
     _audit(
         tool="artifact_relocate",

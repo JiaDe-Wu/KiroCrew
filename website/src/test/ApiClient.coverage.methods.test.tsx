@@ -18,6 +18,7 @@ import {
   FILE_SEARCH_TIMEOUT_MS,
 } from '../api/client'
 import { __resetErrorJournalForTests, recentErrors } from '../utils/errorReport'
+import { apiErrorCode } from '../api/apiError'
 import { copyToClipboard } from '../utils/clipboard'
 import { resizeImageForModel } from '../utils/resizeImage'
 import { __resetArtifactWrites } from '../lib/artifactWrites'
@@ -287,6 +288,12 @@ describe('uploadFiles', () => {
     expect(await pending).toMatchObject({ paths: [], error: 'Internal Server Error' })
   })
 
+  it('names the status when a proxy error page comes back with no status text', async () => {
+    const pending = api.uploadFiles([png('a.png')])
+    ;(await nextXhr()).respond(503, '<!DOCTYPE html><html><body>Service Unavailable</body></html>')
+    expect(await pending).toMatchObject({ paths: [], error: 'HTTP 503' })
+  })
+
   it('hands the start and each step of the bytes going out to onProgress', async () => {
     const onProgress = vi.fn()
     const pending = api.uploadFiles([png('a.png')], undefined, onProgress)
@@ -477,6 +484,16 @@ describe('installFromRegistryStream', () => {
     await expect(api.installFromRegistryStream('demo', () => {})).rejects.toThrow('gateway said no')
   })
 
+  it('reads a JSON refusal before the stream as an ApiError, not raw JSON', async () => {
+    fetchMock.mockResolvedValue(
+      res(403, '{"error":"owner authorization required","code":"owner_only"}'),
+    )
+    const err = await api.installFromRegistryStream('demo', () => {}).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(ApiError)
+    expect(apiErrorCode(err)).toBe('owner_only')
+    expect((err as Error).message).not.toContain('{"error"')
+  })
+
   it('forwards the abort signal', async () => {
     const ctl = new AbortController()
     const { response, body } = streamRes(['event: done\ndata: {"ok":true}\n\n'])
@@ -522,6 +539,20 @@ describe('publishToProvider', () => {
   it('reports the bare status when a failure carries no body', async () => {
     fetchMock.mockResolvedValue(res(502, '', { text: '' }))
     await expect(api.publishToProvider('s', 'aws')).rejects.toThrow('HTTP 502')
+  })
+})
+
+describe('artifactDocx', () => {
+  it('runs session-expiry recovery on a refused export, and a saved one clears the banner', async () => {
+    const banner = () => document.getElementById('mc-session-expired')
+    fetchMock.mockResolvedValueOnce(res(403, { error: 'auth' }, { headers: { 'X-Auth-Required': 'true' } }))
+    fetchMock.mockResolvedValue(res(401, 'revoked'))
+    await expect(api.artifactDocx('plan')).rejects.toBeInstanceOf(ApiError)
+    await vi.waitFor(() => expect(banner()).not.toBeNull())
+    expect(fetchMock).toHaveBeenCalledWith('/api/auth/refresh', expect.anything())
+    fetchMock.mockResolvedValue(res(200, 'docx'))
+    await expect(api.artifactDocx('plan')).resolves.toBeInstanceOf(Blob)
+    expect(banner()).toBeNull()
   })
 })
 
@@ -608,12 +639,16 @@ describe('every api method issues one well-formed /api request', () => {
     // Memory reads take typed objects; positional strings do not satisfy the
     // query/record contract and would manufacture undefined URL parameters.
     memoryRecords: ['member-reviewer', { q: 'contact', kind: 'fact' }, 0, 50],
+    // A decide takes the typed target it is bound to, not a bare id.
+    decideApproval: [{ origin: 'native', id: 'sw-1', slot: 'sw-2', mid: 'sw-3' }, 'approve'],
     memoryRecordHistory: ['member-reviewer', { kind: 'fact', id: 'user.contact' }, 25, 0],
     // `invokeFileMenuItem(item, ctx)`: the URL is `item.endpoint`.
     invokeFileMenuItem: [
       { id: 'send', app: 'doc-store', endpoint: '/api/apps/doc-store/send' },
       { surface: 'file-overflow', path: '/tmp/a.txt', kind: 'file' },
     ],
+    // `prepareAppSession(item)`: the URL is `item.endpoint`, as above.
+    prepareAppSession: [{ id: 'new-ws', endpoint: '/api/apps/doc-store/create' }],
     // `importSessionFromFile(file)` posts the file's BYTES as the request body,
     // deliberately un-wrapped. The generic `'sw-1'` would arrive as a STRING
     // body, which `call()` then tries to JSON-parse -- a harness artifact,
@@ -625,6 +660,14 @@ describe('every api method issues one well-formed /api request', () => {
     updateInstance: ['sw-1', {}, { signal: CALLER_SIGNAL }],
     chatSlotDetail: ['sw-1', undefined, undefined, CALLER_SIGNAL],
     sendChat: ['sw-1', 'sw-2', 'sw-3', CALLER_SIGNAL],
+    // `sessionsSearchMessages(params, signal)`: the query string is built from `params`.
+    sessionsSearchMessages: [{ q: 'sw-1', agent: 'sw-2', role: 'user', since: 1 }, CALLER_SIGNAL],
+    // `chatHistorySearch(slot, params, signal)`: the query string is built from `params`.
+    chatHistorySearch: ['sw-1', { q: 'sw-2', kind: 'files', since: 1, until: 2, before: 3 }, CALLER_SIGNAL],
+    // `chatHistoryAround(slot, start, end, signal, mid)`: `start` and `end` are row numbers.
+    chatHistoryAround: ['sw-1', 0, 20, CALLER_SIGNAL, 'sw-2'],
+    // `chatHistoryCounts(slot, params, signal)`: the query string is built from `params`.
+    chatHistoryCounts: ['sw-1', { q: 'sw-2', since: 1, until: 2 }, CALLER_SIGNAL],
     spawnStatus: ['sw-1', { signal: CALLER_SIGNAL }],
     fileSearch: ['sw-1', 'sw-2', CALLER_SIGNAL],
     pathComplete: ['sw-1', 'sw-2', 'sw-3', CALLER_SIGNAL],
@@ -635,6 +678,8 @@ describe('every api method issues one well-formed /api request', () => {
     sharedCrewSessions: [{ creator: 'mine', q: 'sw-1', cursor: 'sw-2', limit: 50 }],
     sharedCrewCancelWork: ['sw-1', 3],
     sessionArchiveRead: ['sw-1', CALLER_SIGNAL],
+    // `removeMcpBodyField(row)`: the query string is the row's three fields.
+    removeMcpBodyField: [{ server: 'sw-1', tool: 'sw-2', field: 'sw-3' }],
   }
 
   it('covers the whole surface (guards against the table silently shrinking)', () => {
@@ -662,7 +707,8 @@ describe('every api method issues one well-formed /api request', () => {
     expect(fetchMock, `${name} issued the wrong request count`).toHaveBeenCalledTimes(expectedRequests)
     const { url, init } = call(expectedRequests - 1)
     expect(typeof url, `${name} did not pass a string URL`).toBe('string')
-    expect(url.startsWith('/api/'), `${name} escaped the /api prefix: ${url}`).toBe(true)
+    // The Crew API Owner routes (`/v1/crew/owner/...`) are the one other gateway prefix.
+    expect(url.startsWith('/api/') || url.startsWith('/v1/crew/owner/'), `${name} escaped the /api prefix: ${url}`).toBe(true)
     for (const junk of ['undefined', '[object Object]', 'NaN', '/null']) {
       expect(url.includes(junk), `${name} leaked ${junk} into ${url}`).toBe(false)
     }

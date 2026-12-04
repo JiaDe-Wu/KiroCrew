@@ -271,7 +271,7 @@ def rejected_specs(specs: list[str]) -> list[str]:
     bad: list[str] = []
     for spec in specs:
         head = _NAME_END.split(spec.strip(), 1)[0].strip()
-        if not _PLAIN_NAME.match(head):
+        if not _PLAIN_NAME.fullmatch(head):
             bad.append(f"{spec!r} is not a plain requirement name")
         elif head.lower().endswith(_ARCHIVE_SUFFIXES):
             # A bare `foo.whl` is a legal NAME by character set, but pip resolves it
@@ -784,7 +784,8 @@ def venv_not_mapped_to(origin: str | None, repo: Path) -> str | None:
         )
     mapped = os.path.normcase(str(Path(origin).resolve()))
     root = os.path.normcase(str(Path(repo).resolve()))
-    if mapped != root and not mapped.startswith(root + os.sep):
+    # A drive or filesystem root (``C:\``, ``/``) already ends in a separator.
+    if mapped != root and not mapped.startswith(root.rstrip(os.sep) + os.sep):
         return (
             f"the target venv imports this project from {Path(origin).resolve()}, "
             f"which is outside {Path(repo).resolve()}, so a dependency install "

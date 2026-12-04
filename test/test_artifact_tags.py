@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 from named_cases_helpers import named_cases
 
+from kiro_crew import default_ignorable
 from kiro_crew.artifact_store import rules
 from kiro_crew.artifacts import ArtifactStore, ArtifactValidationError, normalize_tag
 from kiro_crew.validation import (
@@ -165,16 +166,17 @@ class TestNormalizeTag:
         # newer (Python 3.13 ships 15.1) the table cannot be verified here, so the test
         # is skipped with the regeneration step in its reason rather than failed; CI's
         # 3.12 runners, where the versions match, are where the pin holds.
-        if unicodedata.unidata_version != rules._DEFAULT_IGNORABLE_UNICODE_VERSION:
+        version = default_ignorable.DEFAULT_IGNORABLE_UNICODE_VERSION
+        if unicodedata.unidata_version != version:
             pytest.skip(
-                f"rules._DEFAULT_IGNORABLE_RANGES is Default_Ignorable_Code_Point from Unicode "
-                f"{rules._DEFAULT_IGNORABLE_UNICODE_VERSION}, but this Python's unicodedata is "
+                f"default_ignorable.DEFAULT_IGNORABLE_RANGES is Default_Ignorable_Code_Point "
+                f"from Unicode {version}, but this Python's unicodedata is "
                 f"{unicodedata.unidata_version}: regenerate the ranges from that version's "
                 "DerivedCoreProperties.txt, re-pin the count in "
                 "test_the_invisible_table_is_the_published_property, and bump "
-                "rules._DEFAULT_IGNORABLE_UNICODE_VERSION"
+                "default_ignorable.DEFAULT_IGNORABLE_UNICODE_VERSION"
             )
-        assert unicodedata.unidata_version == rules._DEFAULT_IGNORABLE_UNICODE_VERSION
+        assert unicodedata.unidata_version == version
 
     @pytest.mark.parametrize(
         "tag",
@@ -402,7 +404,24 @@ class TestMcpGateReadsTheSameRule:
             == "M\u00fcnchen"
         )
 
-    @pytest.mark.parametrize("tag", ["-bad", "a/b", "\U0001f642", "\u58f2" * 65])
+    @pytest.mark.parametrize(
+        "tag",
+        [
+            *named_cases(
+                "test_save_refuses_with_the_rules_reason",
+                "tag",
+                ["-bad", "a/b", "\U0001f642", "\u58f2" * 65],
+            ),
+            # The gate hands the raw tag to the one rule, so an edge-whitespace tag
+            # (a newline-ending tag among them) is refused on the MCP save path
+            # exactly as the store refuses it, rather than being trimmed and accepted.
+            *named_cases(
+                "test_save_refuses_an_edge_whitespace_tag_like_the_store",
+                "tag",
+                ["nl\n", "a" * 64 + "\n", "trail ", "\tlead"],
+            ),
+        ],
+    )
     def test_save_refuses_with_the_rules_reason(self, tag: str) -> None:
         with pytest.raises(ValidationError, match="tags"):
             validate_tool_args(self._save_args(tag), ARTIFACT_SAVE_SCHEMA)
@@ -425,14 +444,6 @@ class TestMcpGateReadsTheSameRule:
             ValidationError, match=r"item\[1\]: a tag must start with a letter or digit"
         ):
             validate_tool_args(self._save_args("ok", "-bad"), ARTIFACT_SAVE_SCHEMA)
-
-    @pytest.mark.parametrize("tag", ["nl\n", "a" * 64 + "\n", "trail ", "\tlead"])
-    def test_save_refuses_an_edge_whitespace_tag_like_the_store(self, tag: str) -> None:
-        # The gate hands the raw tag to the one rule, so an edge-whitespace tag
-        # (a newline-ending tag among them) is refused on the MCP save path
-        # exactly as the store refuses it, rather than being trimmed and accepted.
-        with pytest.raises(ValidationError, match="tags"):
-            validate_tool_args(self._save_args(tag), ARTIFACT_SAVE_SCHEMA)
 
     def test_update_refuses_a_newline_ending_tag_like_the_store(self) -> None:
         with pytest.raises(ValidationError, match=r"U\+000A"):

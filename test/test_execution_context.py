@@ -555,15 +555,23 @@ def test_every_binder_declares_whether_it_vouches():
     # a record the session can write. `record_agent_selection` threads the decision
     # because it serves both shapes.
     #
-    # `rebind_cron_session_template` rebinds a `cron:` key, which is never the
-    # caller slot of an own-store admission, so it publishes with `vouch=False`.
+    # `rebind_cron_session_template` and `_move_member_named_session` rebind a
+    # `cron:` key, which is never the caller slot of an own-store admission, so
+    # they publish with `vouch=False`.
     #
     # `_repoint_member_threads` (the startup crewmate migration) rewrites only the
     # `template_id` of a member DM thread's record. Its store comes from that same
     # record, which the session can write, so it must not vouch: the thread's next
     # gate-verified admission re-vouches from its DM key and config instead.
+    #
+    # `_bind_turn_session` publishes an app's turn for one of its own Bots on a key
+    # derived under the Bot's thread (`members.member_app_turn_session_key`), which is
+    # never a dashboard slot, in a session the turn ends when it ends, and the store
+    # comes from the roster, so it publishes with `vouch=False`.
     expected = {
+        ("apps/app_members_sdk.py", "_bind_turn_session"): "False",
         ("cron_service/identity.py", "rebind_cron_session_template"): "False",
+        ("cron_service/identity.py", "_move_member_named_session"): "False",
         ("mate_config_migration.py", "_repoint_member_threads"): "False",
         ("dashboard/chat_fork.py", "_bind_fork_execution"): (
             "source_vouch_agrees(source[0], execution)"

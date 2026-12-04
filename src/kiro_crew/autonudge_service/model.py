@@ -134,6 +134,21 @@ STRUCTURAL_TERMINAL_REASON = "structural_terminal"
 MODEL_REFUSED_REASON = "model_refused"
 
 
+# Persisted reason for a loop stopped because a refused turn's cycle claim could not be
+# released in the store. Resumable: the next fire after a revival takes a fresh claim.
+CLAIM_UNSAVED_REASON = "claim_unsaved"
+
+
+# Persisted reason for a loop ``_load`` held stopped because a restart caught it
+# mid-delivery with an unresolved cycle claim. Resumable like ``claim_unsaved``.
+INTERRUPTED_CYCLE_REASON = "interrupted_cycle"
+
+
+# Persisted reason for a loop ``_load`` held stopped because its stored row is not one
+# the gateway committed. Kept as evidence: the dashboard resumes it, a re-arm does not.
+UNVERIFIED_ROW_REASON = "unverified_row"
+
+
 def new_goal_token() -> str:
     """A fresh opaque identity for a goal write.
 
@@ -237,13 +252,17 @@ _BUDGET_EXHAUSTED_REASONS = frozenset({CYCLE_CAP_REASON, RUNTIME_BUDGET_REASON})
 # in-flight cycle right after the user paused must NOT replace that pause and
 # make it directive-revivable; and (2) they are re-armable (folded into
 # ``_REPLACEABLE_LOOP_STOP_REASONS`` below). ``structural_terminal`` needs both,
-# for the same reason ``cycle_cap``/``runtime_budget`` do.
+# for the same reason ``cycle_cap``/``runtime_budget`` do. The two cycle-claim
+# stops need both too: the system records them, so a re-arm may displace them,
+# and a later reasonless pause must not relabel them ``manual``.
 _TERMINAL_BOUND_REASONS = _BUDGET_EXHAUSTED_REASONS | {
     APPROVAL_STALL_REASON,
     STRUCTURAL_TERMINAL_REASON,
     SESSION_START_FAILURE_REASON,
     CONSECUTIVE_FAILURE_REASON,
     MODEL_REFUSED_REASON,
+    CLAIM_UNSAVED_REASON,
+    INTERRUPTED_CYCLE_REASON,
 }
 
 
@@ -256,6 +275,17 @@ SENTINEL_DROPPED_REASON = "sentinel_dropped"
 # Persisted reason for a paused loop that recorded no reason of its own —
 # ``update(active=False)`` stores this default.
 MANUAL_STOP_REASON = "manual"
+
+
+#: The prefix of a stop an app recorded on its own loop (``app:<name>:<marker>``,
+#: ``AppNudges.update``). No host reason starts with it. The marker is the app's durable
+#: verdict on why the loop stopped, so a later stop of the already stopped loop keeps it.
+APP_STOP_MARKER_PREFIX = "app:"
+
+
+def is_app_stop_marker(value: object) -> bool:
+    """Whether a STORED stop reason is a marker an app recorded on its own loop."""
+    return isinstance(value, str) and value.startswith(APP_STOP_MARKER_PREFIX)
 
 
 #: Stops the SYSTEM imposed on a legacy loop, which a directive re-arm may
@@ -476,7 +506,8 @@ class NudgeLoop:
     # nobody answered within the window. Set by ``notify_approval_stalled`` and
     # read by ``_timer`` as a HOLD: the loop stays active but fires no cycle, spending
     # neither its cycle cap nor its runtime budget. Set only on proof, never on
-    # prediction. Cleared by ``release_approval_hold`` once a person is back, and on
+    # prediction. Cleared by ``release_approval_hold`` once a person is back or a
+    # new turn starts in the session, and on
     # every revival. Persisted, because the cause usually outlives a restart.
     approval_stalled: bool = False
     # When the current hold began (0 = not held, or a legacy row). On release the
@@ -769,8 +800,7 @@ def budget_elapsed(loop: "NudgeLoop", now: float | None = None) -> bool:
 
 
 #: Share of a loop's cycle or runtime cap at or under which the nudge header
-#: says ``10% or less left``. Mirrors ``RENEW_THRESHOLD`` in goal-conductor's
-#: ``patrol_budget.py``, which re-checks it before it renews.
+#: says ``10% or less left``.
 NUDGE_RENEW_DUE_SHARE = 0.10
 
 
@@ -848,6 +878,24 @@ def unreadable_bound_field(loop: "NudgeLoop") -> str | None:
         if stored_bound(getattr(loop, name, 0)) is None:
             return name
     return None
+
+
+def terminal_wake_line(loop: "NudgeLoop") -> str:
+    """The news an owed final turn opens with, or ``""`` when no such turn is owed.
+
+    The watched subject ended, so this turn is the watch's last: the line says how
+    it ended and that the loop stops after it, so the agent reports instead of
+    waiting for a wake that will not come.
+    """
+    monitor = getattr(loop, "monitor", None)
+    pending = str(getattr(monitor, "terminal_pending", "") or "") if monitor else ""
+    if not pending:
+        return ""
+    note = str(getattr(monitor, "terminal_note", "") or "")
+    if not note:
+        ending = "merged" if pending == "success" else "closed without merging"
+        note = f"{getattr(monitor, 'target', '') or 'The watched subject'} {ending}."
+    return f"[monitor finished] {note} This is the last wake; the loop stops after this turn."
 
 
 def nudge_cycle_header(loop: "NudgeLoop", now: float | None = None) -> str:

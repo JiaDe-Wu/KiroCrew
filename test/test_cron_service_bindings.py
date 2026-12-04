@@ -44,6 +44,7 @@ from typing import Any
 
 import facade_mirror_scan
 import pytest
+import source_corpus
 
 import kiro_crew.cron as cron
 from kiro_crew.cron import CronService
@@ -51,6 +52,8 @@ from kiro_crew.cron_service import service as service_package
 
 # The reach checks read the whole test tree; keep them on one worker.
 pytestmark = pytest.mark.xdist_group(name="tree_scan_cron_service_bindings")
+
+SHARED_BINDINGS_CHECKS = ("the_class_only_scan_can_fail",)
 
 _REPO = Path(__file__).resolve().parents[1]
 _PACKAGE = service_package.__name__
@@ -63,7 +66,8 @@ _MEMBERS: dict[str, tuple[str, object, str, str]] = {
     "__init__": ("function", False, "a34214912333", "cron"),
     "_ack_job_locked": ("function", False, "1dcd84422c4a", "job_writes"),
     "_adopt_job_locked": ("function", False, "a32584aeae3d", "job_ownership"),
-    "_alert_timeout": ("function", False, "a8bd674a6d78", "run_execution"),
+    "_alert_interrupt": ("function", False, "a8bd674a6d78", "run_execution"),
+    "_alert_timeout": ("function", False, "82eb4de9eff9", "run_execution"),
     "_apply_held_run_record": ("staticmethod", False, "98caeae2438c", "run_merge"),
     "_apply_held_run_records_to": ("function", False, "ee6ebb250947", "run_merge"),
     "_apply_loop_stall_breaker": ("function", False, "f21e39ec5ffb", "stall_breaker"),
@@ -71,7 +75,7 @@ _MEMBERS: dict[str, tuple[str, object, str, str]] = {
     "_audit_refused_removal": ("function", False, "a8d0fc85119c", "job_removal"),
     "_audit_requested_batch_removal": ("function", False, "cececffc99d5", "job_removal"),
     "_audit_requested_removal": ("function", False, "e0a80251bf41", "cron"),
-    "_build_job": ("staticmethod", False, "d58f9661c43d", "cron_service.fields"),
+    "_build_job": ("staticmethod", False, "287eab7fd0bf", "cron_service.fields"),
     "_bump_grant_epochs_for": ("function", False, "0ae10d347b25", "job_removal"),
     "_chat_folder_ids_locked": ("function", False, "67a56d539800", "job_ownership"),
     "_claim_run": ("function", False, "abf4e5d80aab", "run_registry"),
@@ -93,8 +97,10 @@ _MEMBERS: dict[str, tuple[str, object, str, str]] = {
     "_forget_store_document": ("function", False, "b60c5fea256e", "store_sync"),
     "_guard_off_event_loop": ("staticmethod", False, "6d7a93dbe237", "cron"),
     "_handles_of": ("staticmethod", False, "22fc29ddcddf", "run_kill"),
+    # The breaker's filing of a run a hard exit cut short, when no dump explains it.
+    "_file_cut_run": ("function", False, "648a677d2f09", "stall_breaker"),
     "_hold_run_record": ("function", False, "205f7c442654", "run_merge"),
-    "_is_due": ("staticmethod", False, "505a69c02ff3", "cron_service.schedule"),
+    "_is_due": ("staticmethod", False, "7f648885cd59", "cron_service.schedule"),
     "_keep_store_document": ("function", False, "b474d2621c43", "store_sync"),
     "_load": ("function", False, "b76bacb293b4", "store_sync"),
     "_loop_stall_breaker_verdict": ("function", False, "f21e39ec5ffb", "stall_breaker"),
@@ -110,27 +116,32 @@ _MEMBERS: dict[str, tuple[str, object, str, str]] = {
     "_quarantine_unreadable_locked": ("function", False, "d921fd8d443d", "service_lifecycle"),
     "_reaper_loop": ("function", True, "b60c5fea256e", "run_teardown"),
     "_reapply_held_run_records": ("function", False, "b60c5fea256e", "run_merge"),
+    "_record_continued_run_locked": ("function", False, "e4b0fba48e82", "job_writes"),
     "_record_fingerprint": ("function", False, "b60c5fea256e", "store_sync"),
-    "_release_children_of_removed": ("function", False, "ce71e5344713", "job_removal"),
+    "_release_children_of_removed": ("function", False, "d374574ea295", "job_removal"),
     "_release_held_run_record": ("function", False, "2465eb865788", "run_merge"),
     "_release_jobs_owned_by_locked": ("function", False, "0eb751fdb080", "job_ownership"),
-    "_remove_job_if_locked": ("function", False, "fce460c577da", "cron"),
-    "_remove_job_locked": ("function", False, "3da177de389d", "cron"),
-    "_remove_job_rows": ("function", False, "ce71e5344713", "job_removal"),
+    "_remove_job_if_locked": ("function", False, "677f99ce0afe", "cron"),
+    "_remove_job_locked": ("function", False, "04e3cc96a38d", "cron"),
+    "_remove_job_rows": ("function", False, "bf93afb4cf47", "job_removal"),
     "_remove_jobs_by_owner_locked": ("function", False, "c866068d019f", "job_removal"),
-    "_remove_jobs_locked": ("function", False, "143dcf019388", "job_removal"),
+    "_remove_jobs_locked": ("function", False, "ba6b53c36ded", "job_removal"),
     "_reset_and_kill_once": ("function", True, "3b055aa25104", "run_kill"),
     "_reset_fingerprint": ("function", False, "b60c5fea256e", "store_sync"),
-    "_run_claimed_manual": ("function", True, "d0a5f3855125", "run_registry"),
+    "_run_claimed_manual": ("function", True, "e89a271c4853", "run_registry"),
     "_run_job_isolated": ("function", True, "3e2c7932e9d5", "run_execution"),
     "_run_session_keys": ("function", False, "abecf674945c", "run_registry"),
     "_save": ("function", False, "ce13e6013574", "store_sync"),
+    # The save's rising-edge auto-pause announcer, split out so the seam
+    # import opens its reader.
+    "_announce_saved_pause_edges": ("function", False, "a45ea0daa81c", "store_sync"),
     "_save_held_run_records_locked": ("function", False, "b60c5fea256e", "run_merge"),
     "_saved_job_state": ("function", False, "7d3f7de35812", "run_merge"),
     "_session_process_handles": ("function", False, "21bf19694843", "run_kill"),
     "_sessions_under": ("function", False, "4006e562409e", "run_kill"),
     "_sigkill_session": ("function", True, "2bd4ceeed5eb", "run_kill"),
     "_sigkill_sessions": ("function", True, "020bda9371ba", "run_kill"),
+    "_skipped_records": ("data", False, "", ""),
     "_snapshot": ("staticmethod", False, "e950d87d36c5", "store_sync"),
     "_spawn_in_flight": ("function", False, "57a0bf994fdd", "run_kill"),
     "_store_extra": ("data", False, "", ""),
@@ -147,8 +158,8 @@ _MEMBERS: dict[str, tuple[str, object, str, str]] = {
     "ack_job": ("function", False, "1dcd84422c4a", "job_writes"),
     "ack_job_async": ("function", True, "1dcd84422c4a", "job_writes"),
     "active_session_keys": ("function", False, "602c14087aa8", "run_registry"),
-    "add_job": ("function", False, "887f725aa171", "job_writes"),
-    "add_job_async": ("function", True, "d46a2f8a751a", "job_writes"),
+    "add_job": ("function", False, "3c20156455a0", "job_writes"),
+    "add_job_async": ("function", True, "b9656687f891", "job_writes"),
     "add_job_if_absent": ("function", False, "43f1e87b70b1", "job_writes"),
     "add_job_if_absent_async": ("function", True, "43f1e87b70b1", "job_writes"),
     "add_managed_job": ("function", False, "f55b6bbe148d", "job_writes"),
@@ -174,6 +185,7 @@ _MEMBERS: dict[str, tuple[str, object, str, str]] = {
     "list_jobs_async": ("function", True, "767f787d6393", "store_sync"),
     "owner_keys_async": ("function", True, "67a56d539800", "job_ownership"),
     "raise_if_store_unreadable": ("function", False, "b60c5fea256e", "store_sync"),
+    "record_continued_run_async": ("function", True, "e4b0fba48e82", "job_writes"),
     "register_active_session_key": ("function", False, "6525c2a94d9c", "run_registry"),
     "release_jobs_owned_by": ("function", True, "0eb751fdb080", "job_ownership"),
     "remove_job": ("function", False, "8fea9f91e426", "job_removal"),
@@ -184,14 +196,25 @@ _MEMBERS: dict[str, tuple[str, object, str, str]] = {
     "remove_jobs_by_owner_sync": ("function", False, "1dda3a2e9ae6", "job_removal"),
     "remove_jobs_sync": ("function", False, "f314181d1f02", "job_removal"),
     "retire_finished_session_key": ("function", False, "6525c2a94d9c", "run_registry"),
-    "run_job": ("function", False, "59a56549db3e", "run_registry"),
+    "run_job": ("function", False, "965a55e3568d", "run_registry"),
     "running_since": ("function", False, "987a386c5e2e", "run_registry"),
+    "run_teardown": ("function", False, "07c596b0a8f1", "run_registry"),
+    "run_trigger": ("function", False, "7d3f7de35812", "run_registry"),
+    # When a claimed run in its jitter wait starts executing; the Schedule page's
+    # reader, beside ``running_since``.
+    "run_waiting_until": ("function", False, "987a386c5e2e", "run_registry"),
+    "set_interrupt_alert": ("function", False, "7a2c52d9ea93", "run_registry"),
     "set_refresh_callback": ("function", False, "7a2c52d9ea93", "run_registry"),
+    "set_run_ending_alert": ("function", False, "7a2c52d9ea93", "run_registry"),
     "set_timeout_alert": ("function", False, "7a2c52d9ea93", "run_registry"),
+    # The save's rising-edge auto-pause notice callback, per-service like the
+    # timeout and interrupt alerts.
+    "set_auto_pause_alert": ("function", False, "7a2c52d9ea93", "store_sync"),
     "start": ("function", True, "b60c5fea256e", "service_lifecycle"),
     "start_reaper": ("function", False, "bbb4b664cf76", "run_teardown"),
     "status": ("function", False, "16d9fe32838b", "store_sync"),
     "stop": ("function", True, "b60c5fea256e", "service_lifecycle"),
+    "trigger_run": ("function", False, "1867f8767e01", "run_registry"),
     "unack_job": ("function", False, "6bfa9f8fda21", "job_writes"),
     "unack_job_async": ("function", True, "6bfa9f8fda21", "job_writes"),
     "update_job": ("function", False, "b04f778a42dc", "job_writes"),
@@ -327,11 +350,6 @@ def _class_only_constructs(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[s
         if isinstance(spelled, str) and spelled.startswith("__") and not spelled.endswith("__"):
             found.append(spelled)
     return found
-
-
-def test_the_class_only_scan_can_fail() -> None:
-    tree = ast.parse("def f(self):\n    super().g()\n    return __class__, self.__hidden\n")
-    assert sorted(_class_only_constructs(tree.body[0])) == ["__class__", "__hidden", "super()"]
 
 
 @pytest.mark.parametrize("owner", _OWNERS)
@@ -477,6 +495,7 @@ def test_the_patch_scan_reads_every_spelling_and_resolves_a_literal_loop() -> No
 
 
 @functools.lru_cache(maxsize=1)
+@source_corpus.untraced()
 def _corpus() -> tuple[set[str], list[str]]:
     """Every name the test trees patch on ``kiro_crew.cron``, read once per process on first
     use (never at import, so collecting this file costs nothing)."""

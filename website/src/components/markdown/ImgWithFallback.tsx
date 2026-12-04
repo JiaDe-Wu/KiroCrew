@@ -9,7 +9,7 @@ import { mediaKindOf } from '../../utils/mediaExts'
 import { WINDOWS_ABS_PATH_RE, decodeLocalPath } from '../../utils/urlTransform'
 import { i18nT } from '../../i18n/t'
 import ErrorNotice from '../ErrorNotice'
-import { BasePathCtx, CompactImagesCtx, ImageVersionCtx, MdBlockStartCtx, MdSourceCtx } from './contexts'
+import { BasePathCtx, CompactImagesCtx, ImageVersionCtx, MdBlockStartCtx, MdSourceCtx, QuotedContentCtx } from './contexts'
 import { useTitleCuedCopy } from './copyFeedback'
 import { basenameOf } from './pathReferences'
 import {
@@ -23,6 +23,57 @@ import {
   useApprovalFocus,
 } from './remoteMedia'
 import { dispatchLightbox } from './Lightbox'
+
+/** A deep stand-in for the document's folder. URL resolution stops at the root,
+ *  so `..` past a shallow base would make `../d.png` and `../../d.png` look the
+ *  same; a relative path that climbs out of this base resolves to null instead. */
+const IMAGE_LINK_BASE_ROOT = '/d0/'
+const IMAGE_LINK_BASE = 'http://image.invalid' + Array.from({ length: 64 }, (_, i) => `/d${i}`).join('') + '/'
+
+function resolveImageLink(value: string): string | null {
+  let absolute = value.startsWith('/')
+  try {
+    new URL(value)
+    absolute = true
+  } catch { /* relative */ }
+  const url = new URL(value, IMAGE_LINK_BASE)
+  if (!absolute && !url.pathname.startsWith(IMAGE_LINK_BASE_ROOT)) return null
+  return url.href
+}
+
+/** Whether a link around an image points at that same image, the common
+ *  "click to enlarge" shape. Both sides are resolved against one fixed base,
+ *  so `./d.png` and `d.png` match. Any other link (a heading, an artifact, a
+ *  session, another file or web page) keeps its own click. */
+function linkIsTheImage(href: string | null, src: string | undefined): boolean {
+  if (!href || !src) return false
+  try {
+    const a = resolveImageLink(href)
+    return a !== null && a === resolveImageLink(src)
+  } catch {
+    return false
+  }
+}
+
+/** One click does one thing. Markdown often wraps an image in a link to the
+ *  image (`[![d](d.png)](d.png)`), and that link opens in a new tab, so a
+ *  click left to bubble opened the viewer here AND a new tab. A plain click
+ *  on such an image opens only the viewer. A modified click (Cmd/Ctrl/Shift/
+ *  Alt) is left to the link, and so is any click on an image whose link goes
+ *  somewhere else. */
+function onImageClick(e: React.MouseEvent<HTMLImageElement>, src: string | undefined): void {
+  const img = e.currentTarget
+  const link = img.closest('a[href]')
+  if (link) {
+    const modified = e.metaKey || e.ctrlKey || e.shiftKey || e.altKey
+    if (modified || !linkIsTheImage(link.getAttribute('href'), src)) return
+    // Stop the anchor's own handlers too: a local-path link would otherwise
+    // open the file beside the viewer.
+    e.preventDefault()
+    e.stopPropagation()
+  }
+  dispatchLightbox(img)
+}
 
 /** Markdown image with a React-rendered fallback chip when the URL is broken
  *  (see `BrokenImage`). The fallback is React-rendered rather than a hand-built
@@ -113,7 +164,7 @@ function BrokenImage({ path, alt, probeUrl, media }: { path: string; alt?: strin
           : <Copy size={12} aria-hidden="true" className="shrink-0 opacity-70" />}
       </span>
       {/* No hand-off: this fallback renders in every MarkdownRenderer host,
-          including the meeting note's Preview (NoteSidebar), where the note
+          including the Meetings app's note Preview, where the note
           draft lives only in the view the hand-off would unmount, and which
           withholds the hand-off on its own notice for that reason. A shared
           renderer cannot tell which host holds a draft, so it never offers
@@ -171,7 +222,7 @@ const MAX_SITE_ROOT_ANCESTORS = 8
  *  separator. `\` counts as a separator only on a drive-rooted Windows path
  *  (`windows`, read from the path itself unless the caller pins it for a walk
  *  up from one file); on POSIX a backslash is a legal file-name character. */
-function parentDirOf(path: string, windows = WINDOWS_ABS_PATH_RE.test(path)): string {
+export function parentDirOf(path: string, windows = WINDOWS_ABS_PATH_RE.test(path)): string {
   return windows ? path.replace(/[\\/][^\\/]*$/, '') : path.replace(/\/[^/]*$/, '')
 }
 
@@ -237,7 +288,14 @@ function localMediaUrl(path: string, version: string | null): string {
 
 /** Inline player for a local video or audio file referenced with image syntax.
  *  Same size caps as a transcript image, so a clip takes the space a
- *  screenshot would. A `<span>` wrapper because it renders inside a `<p>`. */
+ *  screenshot would. A `<span>` wrapper because it renders inside a `<p>`.
+ *
+ *  A video reserves its box the way a transcript image does (see `imgStyle`
+ *  in ImgWithFallback): until its metadata arrives a `<video>` is 300x150
+ *  whatever the clip, and the row it sits in is mounted again each time the
+ *  virtualized window scrolls back over it. The size learned on the first
+ *  load reserves the exact box on every later mount; before anything is
+ *  learned, the same fixed pending box an unloaded image gets. */
 function LocalMedia({ kind, src, label, title, compact, onError }: {
   kind: 'video' | 'audio'
   src: string
@@ -246,6 +304,10 @@ function LocalMedia({ kind, src, label, title, compact, onError }: {
   compact: boolean
   onError: () => void
 }) {
+  // `sizedSrc` is the src whose metadata this instance has seen: a reused
+  // instance handed another clip is unsized again without an effect.
+  const [sizedSrc, setSizedSrc] = useState<string | null>(null)
+  const learned = kind === 'video' ? getImageDims(src) : undefined
   return (
     <span className="block my-2">
       {kind === 'video'
@@ -258,9 +320,15 @@ function LocalMedia({ kind, src, label, title, compact, onError }: {
             aria-label={label}
             title={title}
             onError={onError}
-            className={compact
+            onLoadedMetadata={(e) => {
+              const el = e.currentTarget
+              rememberImageDims(src, el.videoWidth, el.videoHeight)
+              setSizedSrc(src)
+            }}
+            className={`${learned ? reservedImageClass(compact) + ' ' : ''}${compact
               ? 'ms-auto block max-w-[240px] max-h-[180px] rounded-md border border-border bg-bg-elevated'
-              : 'block max-w-[min(100%,760px)] max-h-[60vh] rounded-md border border-border bg-bg-elevated'}
+              : 'block max-w-[min(100%,760px)] max-h-[60vh] rounded-md border border-border bg-bg-elevated'}`}
+            style={learned ? reservedImageStyle(learned) : (sizedSrc === src ? undefined : pendingImageBoxStyle(compact))}
           />
         )
         : (
@@ -272,7 +340,7 @@ function LocalMedia({ kind, src, label, title, compact, onError }: {
             aria-label={label}
             title={title}
             onError={onError}
-            className={compact ? 'ms-auto block w-[240px] max-w-full' : 'block w-full max-w-md'}
+            className={compact ? 'ms-auto block w-[240px] max-w-full' : 'block w-[28rem] max-w-full'}
           />
         )}
     </span>
@@ -330,6 +398,7 @@ export function ImgWithFallback({
   // Present only where the host collects box comments on images (the file
   // viewer); everywhere else the image renders with no overlay.
   const commentHost = useContext(ImageCommentCtx)
+  const quoted = useContext(QuotedContentCtx)
   const commentImgRef = useRef<HTMLImageElement | null>(null)
   // Tell the host where this image sits, loaded or not, so it can count every
   // use of the same file (an offscreen lazy image included) when a saved box
@@ -343,6 +412,8 @@ export function ImgWithFallback({
   const srcColumn = node?.position?.start?.column
   useEffect(() => (registerImage && src ? registerImage(src, srcLine, srcColumn) : undefined), [registerImage, src, srcLine, srcColumn])
   if (!src) return null
+  // A quoted copy never requests the image: its alt text stands in (QuotedContentCtx).
+  if (quoted) return alt ? <span>{alt}</span> : null
   // A Windows drive/UNC path (`C:/…` — urlTransform passes it through for
   // image src) is as local as a POSIX `/…` path and must route to
   // /api/file-raw the same way; it must NOT take the basePath-relative branch
@@ -595,7 +666,7 @@ export function ImgWithFallback({
           ? 'ms-auto max-w-[240px] max-h-[180px] object-contain rounded-md border border-border cursor-pointer hover:opacity-90 transition-opacity'
           : 'max-w-[min(100%,760px)] max-h-[60vh] object-contain rounded-md border border-border cursor-pointer hover:opacity-90 transition-opacity'}`}
         style={imgStyle}
-        onClick={(e) => dispatchLightbox(e.currentTarget)}
+        onClick={(e) => onImageClick(e, src)}
         data-lightbox-image=""
         // Pages with the turn's file cards (see dispatchLightbox).
         data-lightbox-turn=""

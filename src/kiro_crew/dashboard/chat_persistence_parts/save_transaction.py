@@ -48,6 +48,12 @@ if TYPE_CHECKING:
 
 def save_all_slots_to_history(state: DashboardState) -> None:
     """Save all active slots to history. Called on gateway shutdown."""
+    # Which chats hold an approval mode, for the next boot's notice that the
+    # restart ended it. First, because it is one small file and the per-slot
+    # saves below can use up the caller's shutdown deadline.
+    from kiro_crew.dashboard import chat_trust_restart
+
+    chat_trust_restart.record(state)
     for key in list(state._slots.keys()):
         # Re-fetch the occupant at each turn: this sequential pass takes real
         # disk time per slot while the loop can still recreate keys, and the
@@ -68,12 +74,26 @@ def save_all_slots_to_history(state: DashboardState) -> None:
             slot = state._slots.get(key)
             if slot is None:
                 break
+            # A clean slot's rows are already on disk: ``_dirty`` stays True until
+            # a save confirms them, and a queued prompt shows as queue drift. Its
+            # metadata may not be: a model pick, for one, changes only the slot.
+            # So a clean slot builds its line as usual and is written only when
+            # that line differs from the one on disk. Rewriting the whole
+            # transcript to put the same bytes back used up the shutdown
+            # deadline before the slots that do owe a write got theirs.
+            clean = (
+                not getattr(slot, "_dirty", True)
+                and not getattr(slot, "queue_persist_pending", False)
+                and not getattr(slot, "_metadata_persist_inflight", 0)
+            )
             basis = SlotRegistry.open_takeover_basis(state, key)
             try:
                 if state._slots.get(key) is not slot:
                     continue
                 try:
-                    committed = _save_slot_to_history(state, slot, force=True, takeover_basis=basis)
+                    committed = _save_slot_to_history(
+                        state, slot, force=True, takeover_basis=basis, unless_unchanged=clean
+                    )
                 except Exception:
                     logger.error("Shutdown: failed to save slot %s", slot.key, exc_info=True)
                     break
@@ -160,13 +180,21 @@ def _save_slot_to_history(
     pending_mode_slot: _ChatSlot | None = None,
     mutes_opened_override: bool | None = None,
     muted_override: bool | None = None,
+    source_links_off_override: bool | None = None,
     after_commit_under_lock: Callable[[], None] | None = None,
     refuse_stale_empty_merge: bool = False,
     turn_timeout_override: tuple[int | None] | None = None,
+    autocompact_override: tuple[float | None] | None = None,
+    after_commit_on_transcript: Callable[[], None] | None = None,
     retired_rows: list[dict] | None = None,
     takeover_basis: TakeoverBasis | None = None,
+    unless_unchanged: bool = False,
 ) -> bool:
     """Persist slot messages to JSONL history (append-safe).
+
+    ``unless_unchanged`` is for a slot whose rows are already on disk (the
+    shutdown save of a clean slot): the line is built as usual, and nothing is
+    written when it equals the line on disk.
 
     The session file is a **frozen prefix** (the first ``slot._disk_older_count``
     lines, older than the in-memory window, copied verbatim and never rewritten,
@@ -300,7 +328,7 @@ def _save_slot_to_history(
     if snapshot is None:
         return False
     window, queue_snapshot, queue_candidates, disk_older = snapshot
-    note_auth_key, history_key = _write_guards.routing_snapshot(slot)
+    note_auth_key, history_key, routed_binding = _write_guards.routing_snapshot(slot)
     if expected_history_key is not None and history_key != expected_history_key:
         # The caller authorized a write against a specific transcript and the
         # slot's routing moved before this snapshot (a rebind on the event
@@ -376,8 +404,13 @@ def _save_slot_to_history(
                 ),
                 mutes_opened_override=mutes_opened_override,
                 muted_override=muted_override,
+                source_links_off_override=source_links_off_override,
                 after_commit_under_lock=after_commit_under_lock,
                 turn_timeout_override=turn_timeout_override,
+                autocompact_override=autocompact_override,
+                after_commit_on_transcript=after_commit_on_transcript,
+                routed_binding=routed_binding,
+                unless_unchanged=unless_unchanged,
             )
             if refusal is not None:
                 logger.warning("Slot %s empty-window save refused: %s", slot.key, refusal)
@@ -551,10 +584,26 @@ def _save_slot_to_history(
                     rows_only=rows_only,
                     mutes_opened_override=mutes_opened_override,
                     muted_override=muted_override,
-                    turn_timeout_override=turn_timeout_override,
+                    source_links_off_override=source_links_off_override,
+                    turn_timeout_override=_metadata_line.turn_timeout_fold(
+                        slot, turn_timeout_override, existing_meta, routed_binding, history_key
+                    ),
+                    autocompact_override=_metadata_line.autocompact_fold(
+                        slot, autocompact_override, routed_binding, history_key
+                    ),
                 )
             )
             meta_str = json.dumps(meta_line) + "\n"
+            if (
+                unless_unchanged
+                and not retired_drop_ids
+                # Re-read under the lock: an in-place row edit can land while the
+                # save waits for it, and that slot owes a write after all.
+                and not slot._dirty
+                and not slot.queue_persist_pending
+                and json.loads(meta_str) == existing_meta
+            ):
+                return True
 
             # ── Commit gate ─────────────────────────────────────────────────
             # The single atomic decision that orders this truncating write
@@ -598,20 +647,50 @@ def _save_slot_to_history(
                 )
                 return False
 
-            payload, frozen_prefix, foreign_lines = _transcript_merge.compose_payload(
-                state,
+            # Digested before any row is built, so a row mutated after this
+            # point reads as changed on the next save rather than as written.
+            digests = _transcript_merge.row_digests(window)
+            tail = _transcript_merge.appendable_tail(
                 slot,
                 path,
                 history_key,
                 window,
+                digests,
                 disk_older,
                 meta_str,
                 rewrite=rewrite,
                 retired_rows=retired_rows,
             )
+            # Text from a rewrite, a byte range of the transcript on a streamed
+            # rewrite; on an append, the cache's entry, possibly a range.
+            frozen_prefix: str | tuple | _transcript_merge.PrefixSource | None
+            if tail is None:
+                payload, frozen_prefix, foreign_lines, drop_archives = (
+                    _transcript_merge.compose_payload(
+                        state,
+                        slot,
+                        path,
+                        history_key,
+                        window,
+                        disk_older,
+                        meta_str,
+                        rewrite=rewrite,
+                        retired_rows=retired_rows,
+                        digests=digests,
+                    )
+                )
+            else:
+                # The file already holds everything but the new rows.
+                # The prefix cache stays valid only while its ``disk_older`` does.
+                _cache = slot._frozen_prefix_cache
+                frozen_prefix = _cache[3] if _cache and _cache[2] == disk_older else None
+                payload, foreign_lines, drop_archives = "".join(tail), [], lambda: None
 
             _preserve_mtime: float | None = None
-            if closed and (slot.linked_session_key or is_channel_session_key(history_key)):
+            # A save that keeps this slot's own close is not channel activity either.
+            if (closed or _metadata_line.keeps_own_close(slot, closed, existing_meta)) and (
+                slot.linked_session_key or is_channel_session_key(history_key)
+            ):
                 # This slot shares its transcript with a channel, and the
                 # reconciler decides whether a close still stands by comparing
                 # the file's mtime against ``closed_at``: activity newer than the
@@ -641,28 +720,39 @@ def _save_slot_to_history(
                 # count-based retry's short window. Off the event loop (the slot
                 # save offloads) the budget is spent; on the loop the retry
                 # re-raises at once and never sleeps.
-                atomic_write(
-                    path,
-                    payload,
-                    fsync=True,
-                    replace_budget_s=TRANSCRIPT_REPLACE_BUDGET_SECONDS,
-                )
+                if tail is not None:
+                    _transcript_merge.append_tail(path, tail)
+                else:
+                    # A streamed payload copies its frozen prefix from the
+                    # transcript instead of holding it in memory.
+                    _transcript_merge.write_payload(
+                        path,
+                        payload,
+                        atomic_write,
+                        replace_budget_s=TRANSCRIPT_REPLACE_BUDGET_SECONDS,
+                    )
             except BaseException:
                 # A failed save keeps nothing staged: its rows stay unjudged and
-                # the next save offers them again.
+                # the next save offers them again. Nor does it keep an archive of
+                # rows the unchanged transcript still holds.
                 _display_verdicts.take_pending()
+                drop_archives()
                 raise
             # The rows just written are judged for display once, now, on the
             # verdict worker (display_verdicts); a cheap hand-off, not the work.
-            _display_verdicts.submit_committed(slot.workspace)
+            _display_verdicts.submit_committed()
             # The staged value is now durable. Flip the live flag HERE, still
             # inside the transcript ``_locked`` block, so a concurrent dirty
             # flush -- which needs this same lock to serialize the slot -- cannot
             # observe the still-prior flag and overwrite the committed value.
             # This is the full-save twin of the empty-window merge's
-            # ``after_commit_under_lock`` hook; one or the other runs, never both.
+            # ``after_commit_under_lock`` hook; one save path or the other runs,
+            # never both. Both hooks run on every commit here; only the merge
+            # skips the first for a rebound slot (see ``merge_empty_window``).
             if after_commit_under_lock is not None:
                 after_commit_under_lock()
+            if after_commit_on_transcript is not None:
+                after_commit_on_transcript()
             _record_pending_memory_mode(pending_mode_target, _mode)
             # The write committed: the deferred-note drop records it retired
             # are now safe to consume (see ``build_full_line``). Discard is
@@ -693,19 +783,52 @@ def _save_slot_to_history(
             # foreign-append fast path. The foreign lines just preserved are cached
             # too: they now sit in the window region, and a bare frozen+window
             # rebuild would delete them.
-            _post_write_cache: tuple[float, int, int, str, list[str]] | None
+            #
+            # The prefix is cached as where it sits in this file, not as its
+            # text: a slot that stays open would otherwise hold a second copy of
+            # its whole older history for as long as it lives.
+            _post_write_cache: (
+                tuple[float, int, int, str | tuple[int | None, ...], list[str]] | None
+            )
             try:
                 _st = path.stat()
             except OSError:
                 _post_write_cache = None
             else:
                 _post_write_cache = (
-                    _st.st_mtime,
-                    _st.st_size,
-                    disk_older,
-                    frozen_prefix,
-                    foreign_lines,
+                    None
+                    if frozen_prefix is None
+                    else (
+                        _st.st_mtime,
+                        _st.st_size,
+                        disk_older,
+                        _transcript_merge.post_write_span(meta_str, frozen_prefix),
+                        foreign_lines,
+                    )
                 )
+            if isinstance(payload, _transcript_merge.StreamedPayload):
+                # The prefix's row count is known, so the count is stored and
+                # the next consolidation check does not re-read the file.
+                _transcript_merge.store_count_after_write(
+                    path,
+                    payload.prefix.span_after(meta_str),
+                    payload.tail.splitlines(keepends=True),
+                )
+            # What the next save needs to append instead of rewriting: only when
+            # the file holds exactly meta + prefix + this window, so no foreign line.
+            _identity = _transcript_merge.file_identity(path)
+            _post_write_basis = (
+                (
+                    str(path),
+                    _identity,
+                    disk_older,
+                    meta_str,
+                    digests,
+                    _transcript_merge.first_file_change_row(window),
+                )
+                if _identity is not None and not foreign_lines
+                else None
+            )
             # The disk identity this save just wrote (carried forward from
             # ``existing_meta`` when present), so the delete-won guard can
             # recognize a file recreated by another writer after a permanent
@@ -718,7 +841,7 @@ def _save_slot_to_history(
                     slot._pending_rewrite = False
                 # How many window messages are now on disk, so memory trimming can
                 # safely fold leading window messages into the frozen prefix.
-                slot._disk_window_len = len(window)
+                slot._disk_window_len = _write_guards.saved_rows_still_held(slot, window)
                 slot._disk_meta_created_at = _post_write_created_at
                 # A committed save is a direct observation of the file this slot
                 # writes — even when the carried-forward metadata is legacy and
@@ -731,6 +854,7 @@ def _save_slot_to_history(
                 # drift apart from a delete-recreate.
                 slot._disk_meta_key = history_key
                 slot._frozen_prefix_cache = _post_write_cache
+                slot._append_basis = _post_write_basis
                 if queue_line_is_ours:
                     # The queued prompts are now on disk, so the flush's drift
                     # check stops reporting them as owed until the queue moves
@@ -768,8 +892,11 @@ async def save_slot_off_loop(
     issued_by_the_retraction: bool = False,
     mutes_opened_override: bool | None = None,
     muted_override: bool | None = None,
+    source_links_off_override: bool | None = None,
     after_commit_under_lock: Callable[[], None] | None = None,
     turn_timeout_override: tuple[int | None] | None = None,
+    autocompact_override: tuple[float | None] | None = None,
+    after_commit_on_transcript: Callable[[], None] | None = None,
     retired_rows: list[dict] | None = None,
     takeover_basis: TakeoverBasis | None = None,
     verdict_source: str | None = None,
@@ -942,8 +1069,11 @@ async def save_slot_off_loop(
             pending_mode_slot=pending_mode_slot,
             mutes_opened_override=mutes_opened_override,
             muted_override=muted_override,
+            source_links_off_override=source_links_off_override,
             after_commit_under_lock=after_commit_under_lock,
             turn_timeout_override=turn_timeout_override,
+            autocompact_override=autocompact_override,
+            after_commit_on_transcript=after_commit_on_transcript,
             retired_rows=retired_rows,
             takeover_basis=_basis,
         )

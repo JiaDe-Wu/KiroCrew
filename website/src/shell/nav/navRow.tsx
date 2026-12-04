@@ -1,10 +1,11 @@
-import { forwardRef, type ForwardedRef } from 'react'
+import { createContext, forwardRef, useContext, type ForwardedRef } from 'react'
 import { OverlayPortal } from '../../components/overlayRoot'
 import { useNavigate } from 'react-router-dom'
-import { useAppSelector } from '../../store'
+import { useAppDispatch, useAppSelector } from '../../store'
+import { setActiveId } from '../../store/instancesSlice'
 import { getBuiltinSurface, selectSurfaceBadgeCount, selectSurfaceActivityCount } from '../../surfaces/registry'
 import { useIsMobile } from '../../hooks/useIsMobile'
-import { Bot } from 'lucide-react'
+import { Bot, ShieldAlert } from 'lucide-react'
 import { useMayLeaveForNavigation, useIsCurrentUrl } from '../../components/NavigationLeaveGuard'
 import { motion } from 'framer-motion'
 import { useNavShortcutHint } from '../../hooks/useNavShortcutHint'
@@ -14,11 +15,10 @@ import type { UiLocationId } from '../../uiLocations/descriptors'
 import type { AppRunState } from '../../appRunState'
 import { useNavTip } from './navTip'
 
-function BadgeIndicator({ count, collapsed, label }: { count: number; collapsed: boolean; label: string }) {
+function BadgeIndicator({ count, collapsed, label, name }: { count: number; collapsed: boolean; label: string; name: string }) {
   if (count <= 0) return null
-  const ariaLabel = `${count} ${label}`
   return collapsed
-    ? <span className="absolute top-1 right-1 w-2 h-2 bg-accent rounded-full z-10" role="status" aria-label={ariaLabel} />
+    ? <span className="absolute top-1 right-1 w-2 h-2 bg-accent rounded-full z-10" role="status" aria-label={name} />
     // Expanded: IN FLOW, not `absolute right-2`. The row's other right-edge
     // occupant is the hover/focus shortcut hint, which is an in-flow span — so an
     // absolutely-positioned badge sat ON TOP of it and a row with an unread count
@@ -28,22 +28,21 @@ function BadgeIndicator({ count, collapsed, label }: { count: number; collapsed:
     //
     // `title` names what the number IS, for sighted users: a bare pill beside a
     // bare bot glyph does not say what either counts, and the fix above makes the
-    // two reliably co-visible. It carries the LABEL ALONE, not `ariaLabel` — the
-    // label is a plural phrase, so "1 unread conversations" would be visibly
-    // wrong at count 1, and the count is already rendered in the pill an inch
-    // away. `aria-label` keeps the count because a screen reader gets no pill.
+    // two reliably co-visible. It carries the LABEL ALONE, not `name` — the
+    // label is a count-free plural phrase, and the count is already rendered in
+    // the pill an inch away. `aria-label` carries the count because a screen
+    // reader gets no pill.
     // The Settings rows' update dot likewise carries different title and aria strings.
-    : <span className="shrink-0 bg-accent text-accent-fg text-[12px] font-bold px-1 py-[2px] rounded-full min-w-[18px] text-center inline-block leading-[12px]" title={label} aria-label={ariaLabel}>{count}</span>
+    : <span className="shrink-0 bg-accent text-accent-fg text-[12px] font-bold px-1 py-[2px] rounded-full min-w-[18px] text-center inline-block leading-[12px]" title={label} aria-label={name}>{count}</span>
 }
 
 /** Sub-agent activity belongs in the expanded rail, where the bot icon and
  *  count communicate what is active. The collapsed rail omits it: a second
  *  anonymous dot competes with the unread badge without identifying a session,
  *  while the Sessions list provides the actionable per-session status. */
-function ActivityIndicator({ count, collapsed, label }: { count: number; collapsed: boolean; label: string }) {
+function ActivityIndicator({ count, collapsed, label, name }: { count: number; collapsed: boolean; label: string; name: string }) {
   if (count <= 0 || collapsed) return null
-  const ariaLabel = `${count} ${label}`
-  return <span className="shrink-0 flex items-center gap-1 text-[11px] text-accent" role="status" title={label} aria-label={ariaLabel}>
+  return <span className="shrink-0 flex items-center gap-1 text-[11px] text-accent" role="status" title={label} aria-label={name}>
     {/* Size and spacing are main's. A 12px glyph was tried here to make the mark
         identify its own count at a glance, and a reader of the rendered frames
         still could not tell what it depicted -- so it bought nothing and cost the
@@ -129,6 +128,21 @@ function RunStateIndicator({ state, collapsed, label }: { state: AppRunState | u
 }
 
 /**
+ * Mark on an enabled app's rail row while permissions wait for the owner's
+ * approval. It says so and nothing else: they are approved, or left as they
+ * are, on the app's detail page, so it is not a count and stays out of the tab
+ * title. Collapsed, a dot in the icon's free top-left corner (the count and the
+ * run state hold the right-hand ones); expanded, in flow with them.
+ */
+function PermissionsWaitingIndicator({ waiting, collapsed }: { waiting: boolean; collapsed: boolean }) {
+  if (!waiting) return null
+  const label = i18nT('app.app_permissions_waiting')
+  return collapsed
+    ? <span className="absolute top-1 left-1 w-2 h-2 rounded-full bg-warn z-10" role="status" aria-label={label} title={label} />
+    : <span className="shrink-0 flex items-center text-warn" role="status" aria-label={label} title={label}><ShieldAlert size={11} aria-hidden /></span>
+}
+
+/**
  * Badge slot for a nav item. Resolves the count from the surface registry
  * (built-in surfaces) and falls back to the `mc:app:badge`-driven `appBadges`
  * map (dynamic apps + bridges from non-Redux sources like global approvals)
@@ -136,7 +150,7 @@ function RunStateIndicator({ state, collapsed, label }: { state: AppRunState | u
  * prior two-pipeline behavior without leaving per-id branches in the
  * renderer.
  */
-export function NavBadge({ navId, collapsed, appBadges, runState }: { navId: string; collapsed: boolean; appBadges: Record<string, number>; runState?: AppRunState }) {
+export function NavBadge({ navId, collapsed, appBadges, runState, permissionsWaiting = false }: { navId: string; collapsed: boolean; appBadges: Record<string, number>; runState?: AppRunState; permissionsWaiting?: boolean }) {
   const surface = getBuiltinSurface(navId)
   // selectSurfaceBadgeCount caches per-navId so this stays referentially
   // stable across renders inside a `.map()`.
@@ -149,15 +163,24 @@ export function NavBadge({ navId, collapsed, appBadges, runState }: { navId: str
   const surfaceHasBadgeSource = surface !== undefined && (surface.unreadSelector !== undefined || surface.slotMode !== undefined)
   const appName = navId.startsWith('app-') ? navId.slice(4) : navId
   const dynamicCount = surfaceHasBadgeSource ? 0 : (appBadges[appName] || 0)
-  const builtinLabel = surface?.badgeLabel ?? i18nT('app.updates')
+  const builtinLabel = surface?.badgeLabelKey ? i18nT(surface.badgeLabelKey) : surface?.badgeLabel ?? i18nT('app.updates')
+  // The count goes inside a plural catalog string so each language picks its own
+  // form; a surface's own plain label has no forms, so it keeps the number glued.
+  const badgeName = (count: number) => {
+    if (surface?.badgeCountKey) return i18nT(surface.badgeCountKey, { count })
+    if (surface?.badgeLabelKey || surface?.badgeLabel) return `${count} ${builtinLabel}`
+    return i18nT('app.updates_count', { count })
+  }
   const activityCount = useAppSelector(selectSurfaceActivityCount(navId))
   const activityLabel = surface?.activityLabel ?? i18nT('app.subagents_in_flight_fallback')
+  const activityName = surface?.activityLabel ? `${activityCount} ${activityLabel}` : i18nT('app.subagents_in_flight_count', { count: activityCount })
   return (
     <>
-      <ActivityIndicator count={activityCount} collapsed={collapsed} label={activityLabel} />
+      <ActivityIndicator count={activityCount} collapsed={collapsed} label={activityLabel} name={activityName} />
+      <PermissionsWaitingIndicator waiting={permissionsWaiting} collapsed={collapsed} />
       <RunStateIndicator state={runState} collapsed={collapsed} label={runStateLabel(runState)} />
-      <BadgeIndicator count={builtinCount} collapsed={collapsed} label={builtinLabel} />
-      <BadgeIndicator count={dynamicCount} collapsed={collapsed} label={builtinLabel} />
+      <BadgeIndicator count={builtinCount} collapsed={collapsed} label={builtinLabel} name={badgeName(builtinCount)} />
+      <BadgeIndicator count={dynamicCount} collapsed={collapsed} label={builtinLabel} name={badgeName(dynamicCount)} />
     </>
   )
 }
@@ -166,6 +189,13 @@ export function NavBadge({ navId, collapsed, appBadges, runState }: { navId: str
  *  right-edge geometry in a real browser — the one check that can see the
  *  badge-over-chord overlap this row's unit tests can only pin structurally
  *  (happy-dom computes no layout). Same seam `UpdateOverlay` is exported on. */
+/** What can move the rail's rows (their order and the rail's width), as one
+ *  string. A row's layout glide measures the row only when this changes, not on
+ *  every render: the shell re-renders the rail many times while a page opens,
+ *  and each measurement forced a layout of the whole page inside that task.
+ *  Undefined outside the rail, which keeps Framer's measure-every-render. */
+export const NavRowLayoutKey = createContext<string | undefined>(undefined)
+
 export const NavItem = forwardRef(function NavItem({ path, label, icon, active, collapsed, badge, onClickOverride, onClick, navId, pressed, touch, replace, caption, 'data-ui-location': uiLocationId }: {
   path: string; label: string; icon: React.ReactNode; active: boolean; collapsed: boolean; badge?: React.ReactNode; onClickOverride?: () => void; onClick?: () => void; navId?: string
   /** Set on rows that TOGGLE a surface rather than navigate (e.g. the docked
@@ -198,6 +228,7 @@ export const NavItem = forwardRef(function NavItem({ path, label, icon, active, 
   // >4,000px of it). The desktop rail is framer-free motion-wise, so it keeps
   // the row-reorder glide that `layout` buys there.
   const isMobileRow = useIsMobile()
+  const layoutKey = useContext(NavRowLayoutKey)
   const iconEl = <span className={`app-icon-nav w-5 h-5 [&>*]:!w-5 [&>*]:!h-5 flex items-center justify-center shrink-0 transition-opacity ${active ? 'opacity-100 text-accent is-lit' : 'opacity-70'}`}>{icon}</span>
   const { tip, tipOn, rowRef, showTip, hideTip, pointerProps: tipPointerProps } = useNavTip<HTMLDivElement>(collapsed)
   // Derived from the shortcut registry by route, so a row with a bound panel
@@ -207,7 +238,11 @@ export const NavItem = forwardRef(function NavItem({ path, label, icon, active, 
   const shortcut = useNavShortcutHint(path)
   const mayLeave = useMayLeaveForNavigation()
   const isCurrentUrl = useIsCurrentUrl()
+  const dispatch = useAppDispatch()
+  // The rail stays on screen over a relay tab; what a row opens is in the local Crew.
+  const relayCovered = useAppSelector(s => s.instances?.relayActive != null)
   const activate = () => {
+    if (relayCovered) dispatch(setActiveId(null))
     // Navigating swaps the whole page, and the page leaving may hold a draft the
     // user typed — `beforeunload` cannot defend it, because a client-side route
     // change never unloads the document. Ask its guard first.
@@ -229,7 +264,7 @@ export const NavItem = forwardRef(function NavItem({ path, label, icon, active, 
     onClick?.(); (onClickOverride || (() => navigate(path, { replace, state: asked ? { leaveGranted: true } : undefined })))()
   }
   return (
-    <motion.div layout={isMobileRow ? undefined : 'position'}
+    <motion.div layout={isMobileRow ? undefined : 'position'} layoutDependency={layoutKey}
       data-onboarding-nav={navId}
       // Forwarded, not a render site of its own: the site is the spread on <NavItem>.
       {...forwardUiLocation(uiLocationId, rowRef, forwardedRef)}
@@ -320,17 +355,38 @@ export const NavItem = forwardRef(function NavItem({ path, label, icon, active, 
           // pseudolocale failure with no clue why.
           data-i18n-opaque=""
           data-testid={navId ? `nav-shortcut-${navId}` : undefined}
-          className="shrink-0 text-[11px] leading-none text-muted opacity-0 transition-opacity duration-150 group-hover/nav:opacity-100 group-focus-visible/nav:opacity-100"
+          // IN FLOW, but with no width until it can be read. `opacity-0` hides
+          // the chord without removing it from layout, so as a plain `shrink-0`
+          // sibling it reserved its full width permanently — every row WITH a
+          // shortcut handed ~25px to a hint nobody could see, and the label
+          // (`flex-1 min-w-0`) took the whole squeeze. That is why Sessions and
+          // Schedule truncated to initials at the larger content text sizes
+          // while longer chordless labels, Artifacts and Customize, read in
+          // full. `max-w-0 overflow-hidden` gives that width back; the hover and
+          // focus escapes return it only while the chord is actually visible,
+          // so the label pays for it just while the row is hovered.
+          //
+          // NOT `absolute right-2.5`. Taking it out of flow frees the same
+          // width and reintroduces a defect that was already fixed once: the
+          // `{badge}` below is the last in-flow `shrink-0` child and this row's
+          // content edge is `pr-2.5`, so a chord pinned to that edge paints on
+          // top of the unread count and neither the keystroke nor the count can
+          // be read. `src/test/App.test.tsx` pins the badge in flow and after
+          // the chord in document order, but document order survives
+          // `position: absolute`, so it passes against that bug; and the browser
+          // probe that measures the geometry, `scripts/capture-nav-badge-chord
+          // .mjs`, cannot mount at all (its capture entry omits ThemeProvider,
+          // on main too). `src/test/navRailLabelRoom.test.ts` is the fence.
+          className="shrink-0 max-w-0 overflow-hidden text-[11px] leading-none text-muted opacity-0 transition-opacity duration-150 group-hover/nav:max-w-none group-hover/nav:opacity-100 group-focus-visible/nav:max-w-none group-focus-visible/nav:opacity-100"
         >
           {shortcut.chord}
         </span>
       )}
-      {/* LAST in the flex line, so the expanded unread/activity indicators sit to
-          the RIGHT of the chord above rather than over it. Order matters only for
-          the in-flow expanded indicators: every caller-supplied badge (the dev
-          dot, the update dot) and the collapsed dot are absolutely positioned
-          against the row, so they render where they always did regardless of
-          where in the children they appear. */}
+      {/* LAST in the flex line, so the expanded indicators sit to the RIGHT of the
+          chord above and the label truncates before them. An expanded badge must
+          be IN FLOW (`shrink-0`): an absolute one takes no room, so the
+          `flex-1 truncate` label runs under it. Only collapsed and phone-tile
+          badges are absolute, in the icon's corner, where no label is drawn. */}
       {badge}
       {collapsed && tip && <OverlayPortal>
         <div

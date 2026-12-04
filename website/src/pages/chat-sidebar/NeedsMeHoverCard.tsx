@@ -12,29 +12,35 @@
  *  `origin: 'native'`, `request_id` and `request_mid`), which settles exactly the
  *  row shown or answers 404/409, and the reply goes through `sendTurn`, the
  *  composer's own send. There is no approve-all and no standing grant. */
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type RefObject } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type PointerEvent as ReactPointerEvent, type RefObject } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { useImeGuard } from '../../hooks/useImeGuard'
+import { ESCAPE_PRIORITY, useEscapeLayer } from '../../hooks/useEscapeLayer'
 import { ArrowUp, Check, FileText, MessageCircleQuestionMark, Reply, ShieldCheck, X } from 'lucide-react'
 import { store, useAppDispatch, useAppSelector } from '../../store'
-import { capturePendingAskId, resolveByApprovalId } from '../../store/chatSlice'
+import { capturePendingAskId, resolveApprovalRow } from '../../store/chatSlice'
 import { resolveAskAfterSend } from '../../lib/resolveAskAfterSend'
 import { api, ApiError } from '../../api/client'
 import { OverlayPortal, useCloseWhenCrewHidden } from '../../components/overlayRoot'
 import ErrorNotice from '../../components/ErrorNotice'
+import StatusNotice from '../../components/StatusNotice'
 import { Btn } from '../../components/ui'
+import MarkdownRenderer from '../../components/MarkdownRenderer'
 import { mintSendId, sendTurn } from '../../chat-core/transport/sendTurn'
+import { announceSentIn } from '../../hooks/useTranscriptAnnouncement'
 import { adoptSendRaceRevision, baseRevisionFor, isSendRaceConflict, sendIdempotencyKey } from '../../api/sendRace'
 import { baseRevisionForPress } from '../../hooks/sharedCrew/sendRevisionSeed'
 import { ROW_META_CLS, ROW_STATUS_CLS } from '../../components/listShell'
 import { alreadyResolvedDecision, decisionVerdict, mintResponseId } from '../../components/chat-input/sharedDecision'
+import { toApiDecision } from '../../utils/approvalDecision'
 import { sessionDisplayTitle } from '../../utils/sessionDisplayTitle'
 import { isPeerRow, sessionRowIdentity } from './rowIdentity'
 import type { ChatSlot } from '../../types'
 import { crewApprovalDecidableHere } from '../../lib/crewMode'
-import { replyOptions } from '../chat/command-center/model'
+import { offeredReplyOptions } from '../chat/command-center/model'
+import { parseOptions } from '../../app-sdk/protocol'
 import { approvalKey, collectAsks, lastAssistantText, pickRecap, slotNeedsMe, type CardQuestion, type NeedsMeAsk } from './needsMeCard'
 
 /** The pointer must rest this long on a row before the card opens. */
@@ -56,7 +62,10 @@ const NO_QUESTIONS: readonly CardQuestion[] = []
 /** What the quick reply shows. A send in flight resolves to the one it ends in. */
 type ReplyState = { kind: 'idle' | 'sending' | 'sent' | 'queued' | 'unconfirmed' } | { kind: 'error'; reason?: string }
 
-type Outcome = 'pending' | 'approved' | 'denied' | 'expired' | 'elsewhere_approved' | 'elsewhere_denied' | 'error'
+// `refused`: a press the server refused as no longer pending (404). It is
+// status with the refusal sentence, unlike `expired`, which is an ask that
+// ended with no press.
+type Outcome = 'pending' | 'approved' | 'denied' | 'expired' | 'refused' | 'elsewhere_approved' | 'elsewhere_denied' | 'error'
 
 export default function NeedsMeHoverLayer({ rootRef }: { rootRef: RefObject<HTMLElement | null> }) {
   const [target, setTarget] = useState<{ key: string; row: HTMLElement; focusReply: boolean } | null>(null)
@@ -68,6 +77,9 @@ export default function NeedsMeHoverLayer({ rootRef }: { rootRef: RefObject<HTML
   const openTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const cardRef = useRef<HTMLDivElement | null>(null)
+  // The last press inside the card's React tree, which takes in what it portals
+  // elsewhere (a diagram's full-screen viewer): those are not inside `cardRef`.
+  const pressInCard = useRef<Event | null>(null)
   const targetRef = useRef(target)
   targetRef.current = target
   const draftRef = useRef('')
@@ -118,6 +130,9 @@ export default function NeedsMeHoverLayer({ rootRef }: { rootRef: RefObject<HTML
     }
     const onLeave = (e: PointerEvent) => {
       if (e.pointerType === 'touch') return
+      // Leaving the sidebar straight onto the card: React has already run the card's
+      // own pointer-enter for this move, so a close scheduled here would never be cancelled.
+      if (e.relatedTarget instanceof Node && cardRef.current?.contains(e.relatedTarget)) return
       scheduleClose()
     }
     // A click opens the session: the card has done its job.
@@ -148,11 +163,29 @@ export default function NeedsMeHoverLayer({ rootRef }: { rootRef: RefObject<HTML
 
   // Stand down when the local Crew is hidden, as every overlay layer does.
   useCloseWhenCrewHidden(!!target, close)
+  // Escape answers through the Escape stack (issue #25202), ranked with the
+  // flyouts: the card opens from a sidebar row, often inside the sidebar
+  // flyout, so as the newer layer it closes first and the flyout stays. From
+  // inside the card, Escape also hands focus back to its row.
+  useEscapeLayer(!!target, e => {
+    if (e.isComposing) return 'yield'
+    const inCard = !!cardRef.current?.contains(document.activeElement)
+    // A row that needs nothing renders no card: close quietly, and let the
+    // press reach the layer below.
+    if (!cardRef.current) { close(); return 'pass' }
+    close(inCard)
+    return 'take'
+  }, ESCAPE_PRIORITY.flyout)
   useEffect(() => {
     if (!target) return
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !cardRef.current?.contains(document.activeElement)) close() }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    // A press anywhere outside the card closes it, even with a draft (the draft is kept
+    // per row). A press on non-focusable space blurs to nothing, so `onBlur` never sees it.
+    // Bubble phase: the card's capture handler has marked a press inside it by then.
+    const onDown = (e: PointerEvent) => { if (e !== pressInCard.current) close() }
+    window.addEventListener('pointerdown', onDown)
+    return () => {
+      window.removeEventListener('pointerdown', onDown)
+    }
   }, [target, close])
 
   return (
@@ -169,8 +202,10 @@ export default function NeedsMeHoverLayer({ rootRef }: { rootRef: RefObject<HTML
             focusReply={target.focusReply}
             cardRef={cardRef}
             draftRef={draftRef}
-            onPointerEnter={() => { if (closeTimer.current) { clearTimeout(closeTimer.current); closeTimer.current = null } }}
+            // Resting on the card also cancels a swap armed by a row the pointer crossed on the way.
+            onPointerEnter={clearTimers}
             onPointerLeave={scheduleClose}
+            onPointerDownCapture={e => { pressInCard.current = e.nativeEvent }}
             onClose={close}
           />
         )}
@@ -179,7 +214,7 @@ export default function NeedsMeHoverLayer({ rootRef }: { rootRef: RefObject<HTML
   )
 }
 
-function NeedsMeCard({ identity, drafts, inFlight, row, focusReply, cardRef, draftRef, onPointerEnter, onPointerLeave, onClose }: {
+function NeedsMeCard({ identity, drafts, inFlight, row, focusReply, cardRef, draftRef, onPointerEnter, onPointerLeave, onPointerDownCapture, onClose }: {
   identity: string
   drafts: Map<string, string>
   inFlight: Map<string, Promise<ReplyState>>
@@ -189,6 +224,7 @@ function NeedsMeCard({ identity, drafts, inFlight, row, focusReply, cardRef, dra
   draftRef: { current: string }
   onPointerEnter: () => void
   onPointerLeave: () => void
+  onPointerDownCapture: (e: ReactPointerEvent) => void
   onClose: (refocus?: boolean) => void
 }) {
   const { t } = useTranslation()
@@ -199,7 +235,7 @@ function NeedsMeCard({ identity, drafts, inFlight, row, focusReply, cardRef, dra
   const slotKey = slot?.key ?? ''
   const questions = useAppSelector(s => (slotKey ? s.chat.pendingQuestions?.[slotKey]?.questions : undefined)) ?? NO_QUESTIONS
   const needsMe = !!slot && slotNeedsMe(slot, questions.length > 0)
-  const options = useMemo(() => (slot ? replyOptions(slot) : []), [slot])
+  const options = useMemo(() => (slot ? offeredReplyOptions(slot) : []), [slot])
 
   const summary = useQuery({
     queryKey: ['session-summary', slotKey],
@@ -215,7 +251,8 @@ function NeedsMeCard({ identity, drafts, inFlight, row, focusReply, cardRef, dra
 
   const [outcomes, setOutcomes] = useState<Record<string, Outcome>>({})
   const settled = useMemo(() => new Set(Object.keys(outcomes)), [outcomes])
-  const reply = useMemo(() => options.length ? { text: lastAssistantText(detail.data?.messages ?? []), options } : undefined, [options, detail.data])
+  // The options list is drawn under the text, so the marker line is stripped as the chat bubble strips it.
+  const reply = useMemo(() => options.length ? { text: parseOptions(lastAssistantText(detail.data?.messages ?? [])).text, options } : undefined, [options, detail.data])
   // The one crew rule: a Crew Mode worker's approval is decided on its conductor's card only.
   const decidable = crewApprovalDecidableHere(slot, 'sidebar_hover_card')
   const asks = useMemo(
@@ -227,23 +264,22 @@ function NeedsMeCard({ identity, drafts, inFlight, row, focusReply, cardRef, dra
 
   const decide = useCallback((a: Extract<NeedsMeAsk, { kind: 'approval' }>, approve: boolean) => {
     if (!a.requestMid) return
+    const rowTarget = { origin: 'native' as const, id: a.requestId, slot: slotKey, mid: a.requestMid }
     const k = approvalKey(a.requestId, a.requestMid)
     setOutcomes(o => ({ ...o, [k]: 'pending' }))
     const set = (v: Outcome) => setOutcomes(o => ({ ...o, [k]: v }))
     const decision = approve ? 'approved' : 'rejected_once'
-    api.approveChatSlot(slotKey, decision, {
-      request_id: a.requestId, request_mid: a.requestMid, origin: 'native', response_id: mintResponseId(),
-    }).then(() => {
+    api.decideApproval(rowTarget, toApiDecision(decision), mintResponseId()).then(() => {
       set(approve ? 'approved' : 'denied')
-      dispatch(resolveByApprovalId({ id: a.requestId, slot: slotKey, decision, mid: a.requestMid }))
+      dispatch(resolveApprovalRow({ target: rowTarget, decision }))
     }).catch((err: unknown) => {
       const elsewhere = alreadyResolvedDecision(err)
       if (elsewhere) {
         set(decisionVerdict(elsewhere) === 'approved' ? 'elsewhere_approved' : 'elsewhere_denied')
-        dispatch(resolveByApprovalId({ id: a.requestId, slot: slotKey, decision: decisionVerdict(elsewhere), mid: a.requestMid }))
+        dispatch(resolveApprovalRow({ target: rowTarget, decision: decisionVerdict(elsewhere) }))
       } else if (err instanceof ApiError && err.status === 404) {
-        set('expired')
-        dispatch(resolveByApprovalId({ id: a.requestId, slot: slotKey, decision: 'stale', mid: a.requestMid }))
+        set('refused')
+        dispatch(resolveApprovalRow({ target: rowTarget, decision: 'stale' }))
       } else {
         set('error')
       }
@@ -294,7 +330,7 @@ function NeedsMeCard({ identity, drafts, inFlight, row, focusReply, cardRef, dra
       transition={{ duration: 0.12 }}
       onPointerEnter={onPointerEnter}
       onPointerLeave={onPointerLeave}
-      onKeyDown={e => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onClose(true) } }}
+      onPointerDownCapture={onPointerDownCapture}
       // Close only when focus lands on a real element elsewhere. A click on the card's
       // own text (no tabIndex) blurs to nothing, and must not throw away a half-typed reply.
       onBlur={e => { const to = e.relatedTarget as Node | null; if (to && !e.currentTarget.contains(to) && to !== row) onClose() }}
@@ -332,6 +368,13 @@ function NeedsMeCard({ identity, drafts, inFlight, row, focusReply, cardRef, dra
   )
 }
 
+/** An agent-written ask body, drawn by the chat's own markdown renderer so a
+ *  table, bold text or a link reads as it does in the session. `softBreaks`
+ *  keeps a single line break, as the plain text this replaced did. */
+function AskMarkdown({ text, className = '' }: { text: string; className?: string }) {
+  return <div className={`text-text-strong break-words min-w-0 ${className}`} data-testid="needs-me-ask-body"><MarkdownRenderer content={text} softBreaks /></div>
+}
+
 const PILL_CLS = 'inline-flex items-center gap-1 shrink-0 rounded-full px-1.5 text-[10px] leading-[14px] font-semibold'
 
 function KindPill({ kind, muted = false }: { kind: NeedsMeAsk['kind']; muted?: boolean }) {
@@ -363,6 +406,8 @@ function AskRow({ ask, outcome, decidable, onDecide }: {
           {done === 'approved' && <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-ok-text"><Check size={12} aria-hidden />{t('pages.chatSidebar.needsMeCard.approved')}</span>}
           {done === 'denied' && <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-danger-text"><X size={12} aria-hidden />{t('pages.chatSidebar.needsMeCard.denied')}</span>}
           {done === 'expired' && <span className="text-[11px] font-semibold text-muted">{t('pages.chatSidebar.needsMeCard.expired')}</span>}
+          {/* A gone approval is status: nothing the user did failed. */}
+          {done === 'refused' && <StatusNotice tone="info" message={t('components.approvalCard.approval_no_longer_pending')} className="basis-full min-w-0" />}
           {done === 'elsewhere_approved' && <span className="text-[11px] font-semibold text-muted">{t('pages.chatSidebar.needsMeCard.approved_elsewhere')}</span>}
           {done === 'elsewhere_denied' && <span className="text-[11px] font-semibold text-muted">{t('pages.chatSidebar.needsMeCard.denied_elsewhere')}</span>}
           {!done && ask.requestMid && decidable && (
@@ -388,7 +433,7 @@ function AskRow({ ask, outcome, decidable, onDecide }: {
         <KindPill kind="question" />
         {ask.questions.map((q, i) => (
           <div key={i} className="mt-1.5">
-            <div className="text-text-strong whitespace-pre-wrap break-words">{q.question}</div>
+            <AskMarkdown text={q.question} />
             {q.options.length > 0 && (
               <ul className="mt-1 mb-0 pl-4 text-[11px] text-muted list-disc">
                 {q.options.map((o, j) => <li key={j}>{o.label}{o.description ? ` · ${o.description}` : ''}</li>)}
@@ -404,7 +449,7 @@ function AskRow({ ask, outcome, decidable, onDecide }: {
     return (
       <li className={box} data-testid="needs-me-ask" data-kind="form">
         <div className="flex items-center gap-2 min-w-0"><KindPill kind="form" />{ask.asker && <span className="font-medium text-text-strong truncate">{ask.asker}</span>}</div>
-        {ask.message && <div className="mt-1.5 text-text-strong whitespace-pre-wrap break-words">{ask.message}</div>}
+        {ask.message && <AskMarkdown text={ask.message} className="mt-1.5" />}
         {ask.fields.length > 0 && (
           <ul className="mt-1 mb-0 pl-4 text-[11px] text-muted list-disc">
             {ask.fields.map(f => (
@@ -424,7 +469,7 @@ function AskRow({ ask, outcome, decidable, onDecide }: {
   return (
     <li className={box} data-testid="needs-me-ask" data-kind="reply">
       <KindPill kind="reply" />
-      {ask.text && <div className="mt-1.5 text-text-strong whitespace-pre-wrap break-words">{ask.text}</div>}
+      {ask.text && <AskMarkdown text={ask.text} className="mt-1.5" />}
       {ask.options.length > 0 && (
         <ul className="mt-1 mb-0 pl-4 text-[11px] text-muted list-disc">
           {ask.options.map((o, j) => <li key={j}>{o}</li>)}
@@ -483,6 +528,8 @@ function QuickReply({ slotKey, title, replyRef, draftRef, drafts, inFlight, iden
     // First submit wins, as in the composer: the revision is read at the press.
     const baseAtPress = baseRevisionFor(slotKey)
     const baseRevision = await baseRevisionForPress(slotKey, baseAtPress)
+    // Spoken at the send, as the composer's own send is.
+    announceSentIn(slotKey, message)
     const receipt = await sendTurn({ message, slot: slotKey, race: { baseRevision, idempotencyKey: sendIdempotencyKey(mintSendId()) } })
       .then(r => {
         // An accepted send clears its own text from the shared draft before a

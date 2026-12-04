@@ -35,8 +35,10 @@ inferred (``test/test_codex_session_mcp.py::test_real_codex_acp_accepts_the_crew
    constant, so a version that gains or loses a transport needs no edit here.
    Stdio is exempt because ACP states every agent MUST support it.
 2. **The child MCP process inherits almost nothing**, so Crew's control plane
-   carries its identity on the element -- and ONLY the control plane does, because
-   an element the spec describes is one whose command, args and env the spec chose.
+   carries its identity on the element -- and only elements Crew builds from its
+   managed launch do (the control plane, and a granted dashboard or work ledger),
+   because an element the spec describes is one whose command, args and env the
+   spec chose.
    ``codex-rs``'s stdio launcher runs ``Command::env_clear()`` and then re-adds an
    ALLOWLIST
    (``rmcp-client/src/stdio_server_launcher.rs``, ``utils.rs::DEFAULT_ENV_VARS``:
@@ -59,6 +61,7 @@ costs the session outright.
 
 from __future__ import annotations
 
+import functools
 import logging
 import re
 from collections.abc import Collection
@@ -66,9 +69,13 @@ from typing import Any, Mapping
 
 from kiro_crew.acp import session_mcp
 from kiro_crew.acp.session_mcp import CONTROL_PLANE_SERVERS, session_mcp_projection
-from kiro_crew.acp_backends import ACP_BACKEND_CODEX
+from kiro_crew.acp_backends import (
+    ACP_BACKEND_CODEX,
+    ACP_BACKENDS_DEFAULT_CREW_SERVERS_IN_ARRAY,
+    ACP_BACKENDS_MATE_WORKER_KIT,
+)
+from kiro_crew.mcp_cleanup import KIROCREW_BIN_MCP_SERVERS
 from kiro_crew.mcp_gateway import STUB_MODULE
-from kiro_crew.mcp_gateway.claim import STUB_SESSION_TOKEN_ENV
 from kiro_crew.mcp_gateway.hashing import expand_stub_flags
 from kiro_crew.members import MEMBER_DISPATCH_SERVER
 from kiro_crew.providers.mirrors.base import (
@@ -82,6 +89,7 @@ from kiro_crew.providers.mirrors.base import (
 )
 from kiro_crew.providers.mirrors.identity import (
     control_plane_identity_env,
+    control_plane_instance_env,
     identity_bound_crew_servers,
     with_env,
     withheld_servers,
@@ -95,6 +103,18 @@ _D = Disposition
 #: element with no ``type`` at all is this one: ACP v1 spells ``McpServer`` as
 #: ``serde(tag = "type")`` with the stdio variant as the untagged fallback.
 _ACP_BASELINE_TRANSPORT = "stdio"
+
+
+@functools.cache
+def _managed_session_mounts() -> frozenset[str]:
+    """The identity-bound Crew servers whose granted entry is rebuilt from the gateway's
+    managed launch and bound to this session: dispatch and the work ledger, the two
+    halves of conductor mode. Each name comes from the module that owns it.
+    """
+    # Imported at call time: the work-ledger server module loads its gateway client.
+    from kiro_crew.mcp_work import SERVER_NAME as WORK_LEDGER_SERVER
+
+    return frozenset({MEMBER_DISPATCH_SERVER, WORK_LEDGER_SERVER})
 
 
 def _stub_registered_servers(args: Any) -> list[str] | None:
@@ -145,9 +165,9 @@ def is_session_bound_crew_stub(stub: Mapping[str, Any], session_token: str) -> b
       session from a pooled backend, so it is not admitted;
     * it is a stdio element whose argv runs the broker stub module and registers
       under exactly one ``--server``, that same name;
-    * its ``env`` is exactly one pair: :data:`STUB_SESSION_TOKEN_ENV` carrying
-      *session_token*, which must be nonempty. The gateway clears a stub's env and
-      the client adds only that token, so any other pair, a second token, or a
+    * its ``env`` is one ``STUB_SESSION_TOKEN_ENV`` pair carrying *session_token*,
+      which must be nonempty, plus only ``PER_CHAT_ENV=1`` for a confined session
+      (``session_servers.stub_env_binds``). Any other pair, a second token, or a
       token naming another session means the element is not this session's stub.
 
     Fails closed: anything unreadable answers ``False``. Grants and restrictions
@@ -178,16 +198,10 @@ def _is_stub_for(stub: Mapping[str, Any], server: str, session_token: str) -> bo
         return False
     if _stub_registered_servers(stub.get("args")) != [server]:
         return False
-    env = stub.get("env")
-    if not isinstance(env, list) or len(env) != 1:
-        return False
-    pair = env[0]
-    return (
-        isinstance(pair, Mapping)
-        and set(pair) == {"name", "value"}
-        and pair.get("name") == STUB_SESSION_TOKEN_ENV
-        and pair.get("value") == session_token
-    )
+    from kiro_crew.mcp_gateway.session_servers import stub_env_binds
+
+    # The token, and for a confined session exactly the per-chat mark after it.
+    return stub_env_binds(stub.get("env"), session_token)
 
 
 def drop_unadvertised_transports(
@@ -361,11 +375,12 @@ def codex_elements(
     Other identity-bound servers therefore do not appear at all rather than
     appearing unusable -- :func:`codex_withheld_servers` drops them upstream of
     this function. The projection additionally reconstructs an explicitly granted
-    dashboard entry before attaching identity; its broker stub may carry verified
-    per-call identity instead. Every other identity-bound server is admitted only
-    as the gateway's broker stub bound to this session's token
-    (:func:`is_session_bound_crew_stub`); a spec-described entry for one stays
-    withheld and is never handed a credential.
+    dashboard or work-ledger entry from the managed launch before attaching
+    identity; a dashboard broker stub may carry verified per-call identity
+    instead. Every other identity-bound server is admitted only as the gateway's
+    broker stub bound to this session's token (:func:`is_session_bound_crew_stub`),
+    as is a work-ledger stub; a spec-described entry for one stays withheld, and no
+    spec-described entry is ever handed a credential.
 
     A folded name is still claimed only once, first writer keeping it: two spec
     entries CAN legitimately fold together (``"my server"`` and ``"my_server"``),
@@ -417,6 +432,7 @@ def codex_projection(
     session_key: str = "",
     channel_id: str = "",
     session_token: str = "",
+    session_control_mounted: bool | None = None,
 ) -> SessionProjection:
     """The whole codex array -- spec translation AND pooled stubs -- plus the deny set.
 
@@ -434,10 +450,14 @@ def codex_projection(
     the stub NAMES the translation already yields to, lets the withhold rule run
     over both halves in one place instead of being re-spelled at the call site.
 
-    Stubs are appended as given rather than run through :func:`codex_elements`: they
-    are gateway-authored, their env is the broker's own, and none of them is Crew's
-    control plane (a session-strict server is never pooled), so there is no identity
-    to add and no name the fold could collide with. They ARE held to the spec's
+    Stubs are not run through :func:`codex_elements`: they are gateway-authored and
+    carry their session as a token, so there is no session identity to add and no
+    name the fold could collide with. A stub for one of Crew's OWN servers is the
+    exception on one axis: ``kirocrew-core`` can be pooled (it is the stub leader),
+    and when the broker is unreachable its stub execs the real server with the
+    environment codex gave it, so it carries the instance env
+    (:func:`~kiro_crew.providers.mirrors.identity.control_plane_instance_env`) that
+    names the gateway this session belongs to. They ARE held to the spec's
     ``tools`` allowlist, from the same parse that filtered the translated half: the
     overlay is written per agent from the global settings file too, so it can carry
     a stub for a server this agent never references, and a stub is that server.
@@ -454,17 +474,30 @@ def codex_projection(
         agent,
         stub_server_names=stub_server_names,
         work_dir=work_dir,  # type: ignore[arg-type]
-        # A crewmate's worker reads its own spec by its session's record.
+        # A crewmate's worker reads its own spec by its session's record, and its
+        # conducting kit follows what the runtime decided this start mounts.
         session_key=session_key,
+        default_crew_servers=ACP_BACKEND_CODEX in ACP_BACKENDS_DEFAULT_CREW_SERVERS_IN_ARRAY,
+        session_control_mounted=session_control_mounted,
+        bot_app_tools_carried=ACP_BACKEND_CODEX in ACP_BACKENDS_MATE_WORKER_KIT,
     )
     withheld = codex_withheld_servers(projection.restricted)
     kept: list[dict[str, Any]] = []
     for element in projection.servers:
         name = element.get("name")
-        if name == MEMBER_DISPATCH_SERVER:
+        if name in _managed_session_mounts():
             # The grant and restrictions come from the same parsed spec as the
             # rest of this array. Only the gateway's managed launch gets identity.
             if name in projection.restricted or name in projection.disabled_servers:
+                continue
+            # Imported at call time, as session_mcp does: it loads dashboard code.
+            from kiro_crew.acp.default_crew_servers import narrowed_per_tool
+
+            if name != MEMBER_DISPATCH_SERVER and narrowed_per_tool(
+                projection.agent_spec or {}, name
+            ):
+                # This array cannot apply an ``excludedTools`` entry, so a narrowed
+                # work ledger stays withheld whole rather than mounting un-narrowed.
                 continue
             managed = session_mcp.managed_mcp_spec_entry(name, include_opt_in=True)
             owned = session_mcp.acp_server_element(name, managed) if managed else None
@@ -484,6 +517,7 @@ def codex_projection(
     out: list[dict[str, Any]] = codex_elements(
         kept, session_key=session_key, channel_id=channel_id, session_token=session_token
     )
+    instance_env: dict[str, str] | None = None
     for stub in stub_elements:
         if not isinstance(stub, Mapping):
             continue
@@ -518,6 +552,19 @@ def codex_projection(
                 "half applies to a stub of the same name",
                 name,
             )
+            continue
+        if name in KIROCREW_BIN_MCP_SERVERS:
+            # A stub for one of Crew's own servers is the one stub whose fallback
+            # runs Crew's code. codex clears the child environment, so without the
+            # instance env here that fallback starts with no bound port and no home
+            # override and finds its gateway by guess (control_plane_instance_env).
+            # Instance only: the stub already carries the session token, and the
+            # session-bound shape check above ran on the stub as given. The added
+            # pairs name the gateway, never the session, so the token stays the
+            # only credential a session-bound stub carries.
+            if instance_env is None:
+                instance_env = control_plane_instance_env(label="codex")
+            out.append(with_env(dict(stub), instance_env))
             continue
         out.append(dict(stub))
     denied = frozenset((codex_name(server), tool) for server, tool in projection.disabled_tools)
@@ -558,10 +605,12 @@ class CodexMirror(AgentConfigMirror):
                 "DENIED_TOOLS. (3) Crew's own control "
                 "plane carries KIROCREW_SESSION_KEY on the element, because codex-rs "
                 "launches a stdio server with env_clear() plus an allowlist and "
-                "inherits nothing; that credential rides ONLY kirocrew-core and "
-                "kirocrew-cron, the two entries the translation replaces from the "
-                "managed source, so no part of a hand-editable spec reaches a child "
-                "holding it. Every OTHER managed Crew server is withheld rather than "
+                "inherits nothing; that credential rides ONLY entries built from the "
+                "managed source: kirocrew-core and kirocrew-cron, which the "
+                "translation replaces, and a granted dashboard or work-ledger entry, "
+                "which this module rebuilds from the managed launch, so no part of a "
+                "hand-editable spec reaches a child holding it. "
+                "Every OTHER managed Crew server is withheld rather than "
                 "mounted credential-less, since it would answer not_bound to every "
                 "call, and that set is DERIVED as the managed servers minus the "
                 "control plane -- see _identity_bound_crew_servers. Gateway "
@@ -672,13 +721,24 @@ class CodexMirror(AgentConfigMirror):
             ),
             Concern.HOOKS: Ruling(
                 _D.NO_CHANNEL,
-                "codex runs hooks natively (codex-rs app-server-protocol ships "
-                "HookEventName, ConfiguredHookMatcherGroup and hooks/list), and "
-                "codex-acp's build_session_config carries no hooks field -- so a "
-                "user's per-agent hooks block reaches kiro-cli and no other "
-                "backend, exactly the gap claude records. Crew's OWN hooks "
-                "(hooks.py, fired on ACP tool events) are unaffected and work on "
-                "this backend already; this gap is only the spec block",
+                "codex-acp's build_session_config carries no hooks field, so the "
+                "harness never sees the spec's hooks block; Crew's turn loop fires "
+                "its postToolUse, userPromptSubmit, agentSpawn and stop hooks "
+                "instead (agent_sdk/spec_hooks.py, "
+                "ACP_BACKENDS_CREW_FIRES_SPEC_OBSERVER_HOOKS). Their matchers meet a "
+                "call through codex's row in acp/harness_tool_names.py "
+                "(CODEX_TOOL_IDS_BY_KIRO_TOOL), read off what codex-acp writes and "
+                "never off the title, so a command is execute_bash and a file change "
+                "fs_write; a postToolUse matcher for a built-in outside that row "
+                "(grep, glob, web_fetch, use_subagent, code) meets no codex call and "
+                "a new session gets a notice naming it. preToolUse is the gap: under "
+                "read-only, codex runs reads and sandboxed commands without a "
+                "permission request, so a Crew-fired gating hook would be skipped on "
+                "those, and a new session whose spec has one gets a notice. codex "
+                "runs hooks natively (codex-rs app-server-protocol ships "
+                "HookEventName, ConfiguredHookMatcherGroup and hooks/list) from its "
+                "own config layers only. Crew's OWN hooks (hooks.py, fired on ACP "
+                "tool events) are unaffected",
                 channel="a hooks field on the codex-acp session/new element set, or "
                 "a Crew-owned CODEX_HOME overlay under create-or-decline -- Crew "
                 "writes no codex file today, which is why this needs a decision "
@@ -727,7 +787,7 @@ class CodexMirror(AgentConfigMirror):
         cannot discover them, and they are not decoration: a codex stdio child
         starts from ``env_clear()`` plus an allowlist, so without them Crew's own
         control plane comes up with no session to act on, and the out-of-band
-        session-directive path (``dashboard/directive_queue``) -- the one that
+        session-directive path (``directive_queue``) -- the one that
         carries ``monitor_start`` and friends on a backend emitting no
         ``_meta.kiro`` -- has nothing to claim against.
 
@@ -768,6 +828,7 @@ class CodexMirror(AgentConfigMirror):
         session_key: str = "",
         channel_id: str = "",
         session_token: str = "",
+        session_control_mounted: bool | None = None,
         **kwargs: object,
     ) -> SessionProjection:
         """The structured face: :func:`codex_projection`, with ``kwargs`` ignored as
@@ -781,4 +842,5 @@ class CodexMirror(AgentConfigMirror):
             session_key=session_key,
             channel_id=channel_id,
             session_token=session_token,
+            session_control_mounted=session_control_mounted,
         )

@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 from aiohttp import web
 
+from kiro_crew.atomic_write import on_event_loop
 from kiro_crew.dashboard.slot_ownership import slot_ownership_middleware
 from kiro_crew.dashboard.state import DashboardState
 from kiro_crew.history import ConversationLog
@@ -74,7 +75,11 @@ def close_before_resume(log: ConversationLog, key: str) -> None:
 
     A resume clears ``closed`` only when ``closed_at`` is strictly earlier; a tie answers
     ``resume_conflict``. ``time.time()`` ticks every ~15.6 ms on Windows, so it ties there.
+    The write's rename gets no Windows retry on the event loop, so a coroutine awaits
+    ``asyncio.to_thread(close_before_resume, log, key)``.
     """
+    if on_event_loop():
+        raise RuntimeError("close_before_resume called on the event loop: use asyncio.to_thread")
     meta = log.get_metadata(key)
     assert meta.get("closed"), f"{key} is not closed"
     assert meta.get("closed_at") is not None, f"{key} is closed but carries no closed_at stamp"
@@ -183,6 +188,9 @@ def _make_state(tmp_path, **kwargs):
     # awaited for the second. Tests that want a live provider set it explicitly.
     sessions.get_provider = MagicMock(return_value=None)
     sessions.destroy = AsyncMock()
+    # A free turn lease: a live effort or model push takes it without waiting and
+    # awaits the take. Tests of a held lease answer False.
+    sessions.try_acquire = AsyncMock(return_value=True)
     # Real in-memory Slack-link store rather than bare MagicMocks. The unlink
     # path unpacks get_slack_link into (thread_ts, channel_id) and branches on
     # whether a link is PRESENT, and a MagicMock satisfies neither: it iterates
@@ -355,7 +363,9 @@ def _make_app(state: DashboardState) -> web.Application:
         api_chat_slot_color,
         api_chat_slot_delete,
         api_chat_slot_detail,
+        api_chat_slot_discard,
         api_chat_slot_fork,
+        api_chat_slot_promote,
         api_chat_slot_regenerate,
         api_chat_slot_rename,
         api_chat_slot_resume,
@@ -401,11 +411,13 @@ def _make_app(state: DashboardState) -> web.Application:
     app.router.add_post("/api/chat/slots/{slot}/approve", api_chat_slot_approve)
     app.router.add_post("/api/chat/slots/{slot}/stop", api_chat_slot_stop)
     app.router.add_delete("/api/chat/slots/{slot}", api_chat_slot_delete)
+    app.router.add_post("/api/chat/slots/{slot}/discard", api_chat_slot_discard)
     app.router.add_post("/api/chat/slots/{slot}/resume", api_chat_slot_resume)
     app.router.add_patch("/api/chat/slots/{slot}/title", api_chat_slot_rename)
     app.router.add_patch("/api/chat/slots/{slot}/color", api_chat_slot_color)
     app.router.add_post("/api/chat/slots/{slot}/regenerate", api_chat_slot_regenerate)
     app.router.add_post("/api/chat/slots/{slot}/fork", api_chat_slot_fork)
+    app.router.add_post("/api/chat/slots/{slot}/promote", api_chat_slot_promote)
     app.router.add_post("/api/chat/slots/{slot}/rewind", api_chat_slot_rewind)
     app.router.add_post("/api/chat/slots/{slot}/switch-variant", api_chat_slot_switch_variant)
     app.router.add_post("/api/chat/mode", api_chat_mode)

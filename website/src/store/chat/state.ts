@@ -1,7 +1,7 @@
 /** The chat state's shape: `ChatState`, the entity types it is built from, the
  *  initial value, and the one persisted key family it seeds from
  *  (`mc-activity-open:<slot>`). */
-import { safeSetItem } from '../../utils/safeStorage'
+import { safeGetItem, safeSetItem } from '../../utils/safeStorage'
 import type { PhaseDetail, ToolPhaseDetail } from '../../utils/toolStatusLabel'
 import type { ChatMessage, SessionInfo, SubagentActivity, ToolActivity } from '../../types'
 import type { SubagentQueuedReason } from '../../pages/chat/subagentQueuedReason'
@@ -23,8 +23,8 @@ const ACTIVITY_OPEN_PREFIX = 'mc-activity-open:'          // one key per slot
 /** Read every persisted per-slot activityOpen flag (mc-activity-open:<slot>). */
 const loadActivityOpenMap = (): Record<string, boolean> => {
   const out: Record<string, boolean> = {}
-  if (typeof localStorage === 'undefined') return out
   try {
+    if (typeof localStorage === 'undefined') return out
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i)
       if (!k || !k.startsWith(ACTIVITY_OPEN_PREFIX)) continue
@@ -38,13 +38,23 @@ export const persistActivityOpen = (slot: string | null, open: boolean): void =>
   if (!slot) return
   safeSetItem(ACTIVITY_OPEN_PREFIX + slot, String(open))
 }
+/** Whether `slot` has a saved panel open/closed choice: the panel was opened or
+ *  closed in that chat at least once. */
+export const hasSavedActivityOpen = (slot: string): boolean => safeGetItem(ACTIVITY_OPEN_PREFIX + slot) !== null
+/** The page draws its phone form: `data-layout-form`, which `useIsMobile` keeps
+ *  on <html>. An embed frame is never in it. */
+const phoneForm = (): boolean => typeof document !== 'undefined' && document.documentElement.dataset.layoutForm === 'phone'
 /** The panel state a chat is entered with: its own saved choice (closed when it
  *  has none), or open while Keep side panel open is on and the entry CHANGES the
  *  chat. Re-entering the chat already shown (a return to the chat page, a switch
  *  that fell back to it) keeps that state, so a panel the user closed stays
- *  closed until a chat switch. */
+ *  closed until a chat switch. On a phone an entry that changes the chat lands
+ *  on the chat: the panel is a sheet over it there, so an open sheet is a
+ *  per-visit choice (as the Members page keeps its phone overlay), and a chat
+ *  left with its sheet up does not come back covered. A press that opens the
+ *  panel after the switch still opens it. */
 export const entryActivityOpen = (state: ChatState, changesChat: boolean, cached: { activityOpen?: boolean } | undefined): boolean =>
-  (state.sidePanelAlwaysOpen && changesChat) || (cached?.activityOpen ?? false)
+  (state.sidePanelAlwaysOpen && changesChat) || (!(changesChat && phoneForm()) && (cached?.activityOpen ?? false))
 /** Put every chat's panel back on its own saved choice. Keep side panel open
  *  saves no choice, but a chat entered while it was on holds `true` in its
  *  in-memory bucket, and would reopen with it until the next reload. */
@@ -92,6 +102,13 @@ export interface SideMessage {
   is_error?: boolean
   /** Injected into a turn that was already running, not asked from idle. */
   steer?: boolean
+  /** A finished answer's blocked-link records, raw from its final frame or the
+   *  restore read (`link_blocks`): the links its bubble draws as a Blocked link
+   *  card. Validated where they are drawn. */
+  link_blocks?: unknown
+  /** A stored answer's credential records, raw from its final frame or the read
+   *  (`redactions`): what its lock tags draw from. Validated where they are drawn. */
+  redactions?: unknown
   /** Shown before the server confirmed it, so it can be found again by identity.
    *  Position is not usable: an in-flight turn's frames interleave, and both the
    *  reconcile and the rollback used to guess this row was simply the last one. */
@@ -221,6 +238,12 @@ export interface ChatState {
    *  answered. Also kept apart from `activeSlotMoves`: such a move is a
    *  request the user made earlier, so it does not undo a later click. */
   activeSlotRequestMoves?: number
+  /** Counts the opens the person asked for that no move count records when
+   *  they start: a switch marked `pick` (see `SwitchSlotArg`), a session asked
+   *  for by a link or from another window, the active one included; and a
+   *  foreground create they started, whatever it settles to. The chat page's
+   *  own create (`automatic`) does not count. `noLaterPick` reads it. */
+  pickedOpens?: number
   /** Counts the creates, forks and resumes started in this window, so each
    *  request's origin (`captureForkOrigin`) records how many started before
    *  it. */
@@ -238,14 +261,17 @@ export interface ChatState {
    *  the tab that resume replaced. `leaveSplit` marks a resume whose caller
    *  asked the chat page to leave Split View once it takes the view. */
   lastResumeActivation?: { requestId: string; replaced: string | null; leaveSplit?: boolean } | null
-  /** The last session the user OPENED by a gesture, set when that open's
-   *  transcript load lands (`switchSlot.fulfilled` for a switch marked
-   *  `gesture`, which only user-initiated opens set; see `SwitchSlotArg`). `seq` counts the opens,
-   *  so opening the same session again is a new value. A restore, an
-   *  automatic move or a failed load never sets it. Read by
-   *  `useAckCronNotesInView`: opening a cron run's chat is what marks its bell
-   *  note read (#23564). */
-  userOpen?: { key: string; seq: number }
+  /** The last session the user OPENED by a gesture, set when that open starts
+   *  (`switchSlot.pending` for a switch marked `gesture`, which only
+   *  user-initiated opens set; see `SwitchSlotArg`). `landed` turns true when
+   *  its transcript load lands (`switchSlot.fulfilled`); a failed or
+   *  superseded load never sets it. `seq` counts the opens, so opening the
+   *  same session again is a new value. A restore or an automatic move never
+   *  sets it. Read by `useAckCronNotesInView`: opening a cron run's chat is
+   *  what marks its bell note read (#23564). */
+  userOpen?: { key: string; seq: number; landed: boolean }
+  /** Bumped when a slot switch asks the chat page to leave Split View. */
+  leaveSplitSeq?: number
   /** Forks started in this window that will open their child when they
    *  succeed and `forkMayOpen` allows it. Creates are tracked by
    *  `foregroundCreateId`. While either is pending, the chat page does not
@@ -322,8 +348,18 @@ export interface ChatState {
    *  the API endpoint, status, and backend code available to Ask the agent
    *  while the displayed sentence stays localized. `closed` is a Back/Forward
    *  onto a session this tab saw closed (#14762). Cleared by the next
-   *  `switchSlot.pending` or the notice's dismiss. */
-  switchSlotGone: { name: string; kind: 'gone' | 'failed' | 'closed'; report?: ErrorReport } | null
+   *  announced (user-gesture) `switchSlot.pending` or the notice's dismiss;
+   *  a programmatic switch leaves it. A `failed` record carries the `key` it
+   *  is about: the pane shows it, with a Retry, only while that chat is the
+   *  active one, and a load of that chat (`switchSlot` or `refreshSlot`)
+   *  clears it. Its `reason` is the failure's own message (the host's `error`
+   *  text, or the client's status line), shown under the sentence. */
+  switchSlotGone: { name: string; kind: 'gone' | 'failed' | 'closed'; key?: string; reason?: string; report?: ErrorReport } | null
+  /** The key whose last open failed transiently and stayed selected with an
+   *  empty pane (`switchSlot.rejected`), until a load of it lands. Unlike
+   *  `switchSlotGone` a notice dismiss does not clear it: the sidebar row reads
+   *  it so a click on that open chat retries instead of toggling the panel. */
+  slotOpenFailed: string | null
   loadingOlder: boolean
   /** Last older-history fetch was rejected; surfaced on the top-of-transcript bar. */
   slotOlderError: boolean
@@ -462,6 +498,8 @@ export interface ChatState {
   voicePlaying: boolean
   /** A speech request for the active slot is waiting for its first audio. */
   voicePreparing: boolean
+  /** The listener paused the reading; the position is held until they resume or stop. */
+  voicePaused: boolean
   voiceAudio: string | null  // base64 stitched MP3 for replay
   subagents: Record<string, SubagentActivity>
   /** Aggregate "waiting to start" count per slot — agents accepted but queued
@@ -475,6 +513,11 @@ export interface ChatState {
    *  gateway, or nothing labelled), and the chips then keep their default
    *  "queued behind the concurrency limit" text. Cleared with the count. */
   subagentQueuedReason: Record<string, SubagentQueuedReason>
+  /** What the gateway's durable replay left out of a slot's finished runs, from
+   *  `subagent_replay_truncated`: `n` runs past its row cap, and `atLeast` when
+   *  the log's own retain limit makes `n` a floor. Absent when nothing was cut.
+   *  Cleared on a new subscription and by "Dismiss done". */
+  subagentReplayCut?: Record<string, { n: number; atLeast: boolean }>
   /** Ids of the cards held when a subagent replay began that the replay has
    *  not named yet. `subagentReplayDone` drops what is left. Null outside a
    *  replay. No surface reads it. */
@@ -660,8 +703,9 @@ export interface ChatState {
    *  consumed the tick would make a NEWER snapshot read as stale. Warm
    *  against warm is ordered by `runWarmSeq`, the `warmSeq` of the newest
    *  warm whose run-state verdict was applied; an older warm landing after
-   *  it declines. */
-  slotRun: Record<string, { state: SlotState; lastChunkSeq?: number; lastChunkGen?: string; tick?: number; runWarmSeq?: number }>
+   *  it declines. `pendingTurn` is `pendingTurnSlot` for a slot that is not
+   *  on screen: a local send still awaiting server confirmation. */
+  slotRun: Record<string, { state: SlotState; lastChunkSeq?: number; lastChunkGen?: string; tick?: number; runWarmSeq?: number; pendingTurn?: true }>
   /** Path B: per-slot one-time hydration guard so the server history is
    *  prepended exactly once even if a WS frame seeds slotMessages first. */
   slotHydrated: Record<string, boolean>
@@ -747,10 +791,15 @@ export interface ChatState {
   // rest of the session (see FOLDER_SUGGESTION_MAX_TURNS). Ignoring a suggestion
   // IS an answer — the user who keeps typing has declined by conduct — and the
   // backend needs no telling because it never re-offers this slot anyway.
-  folderSuggestions: Record<string, { folderId: string; folderName: string; breadcrumb: string; ts: number; turns: number }>
-  // Slot with a locally-started turn awaiting server confirmation. While set,
-  // the slots-sync ignores a server running=false for it (the snapshot may
-  // predate the send). Cleared on server confirmation or turn end.
+  // `applied`: the backend already filed the session (auto-apply), so the card
+  // reports the move and offers an undo instead of asking.
+  folderSuggestions: Record<string, { folderId: string; folderName: string; breadcrumb: string; ts: number; turns: number; applied?: boolean }>
+  // The active slot, while it has a locally-started turn awaiting server
+  // confirmation. While set, the slots-sync ignores a server running=false for
+  // it (the snapshot may predate the send). Cleared on server confirmation or
+  // turn end. Leaving the slot parks the mark on its `slotRun` entry
+  // (`pendingTurn`) and entering it brings the mark back (`enterActiveSlot`),
+  // so each slot keeps its own; `selectPendingTurn` reads either place.
   pendingTurnSlot: string | null
   // The last close the server refused, so the row that came back is explained.
   // Set by `deleteSlot` itself, so every close path (sidebar X, any session
@@ -765,6 +814,7 @@ export const initialState: ChatState = {
   activeSlotMoves: 0,
   activeSlotAutoMoves: 0,
   activeSlotRequestMoves: 0,
+  pickedOpens: 0,
   requestSeq: 0,
   requestBurst: 0,
   activatedRequestSeq: 0,
@@ -782,6 +832,7 @@ export const initialState: ChatState = {
   slotSwitchLatestRequestId: null,
   slotSwitchOrigin: null,
   switchSlotGone: null,
+  slotOpenFailed: null,
   loadingOlder: false,
   slotOlderError: false,
   lastChunkSeq: undefined,
@@ -809,10 +860,12 @@ export const initialState: ChatState = {
   slotContextTokens: {},
   voicePlaying: false,
   voicePreparing: false,
+  voicePaused: false,
   voiceAudio: null,
   subagents: {},
   subagentQueued: {},
   subagentQueuedReason: {},
+  subagentReplayCut: {},
   subagentReplayUnconfirmed: null,
   automations: {},
   selectedSubagentId: null,

@@ -15,6 +15,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { act, screen, fireEvent, waitFor, within } from '@testing-library/react'
 import { renderWithProviders } from './helpers'
 import { namedCeiling } from './namedCeiling'
+import { LAZY_ROUTE_CHUNK } from './lazyRouteChunk'
 import { setUpdateProgress, sseConnected, sseDisconnected } from '../store/dashboardSlice'
 
 vi.mock('../pages/ChatPage', () => ({ default: () => <div data-testid="chat-page">ChatPage</div> }))
@@ -26,7 +27,20 @@ vi.mock('../pages/KiroCrewAgentsPage', () => ({ default: () => null }))
 vi.mock('../pages/CapabilitiesPage', () => ({ default: () => null }))
 vi.mock('../pages/NotificationsPage', () => ({ default: () => null }))
 vi.mock('../pages/SchedulePage', () => ({ default: () => null }))
-vi.mock('../hooks/useWebSocket', () => ({ useWebSocket: () => ({ subscribeLogs: () => {} }) }))
+// The real hook marks the gateway connected when its socket opens; this stub's
+// socket opens on mount, since a status reply alone never reads as online.
+vi.mock('../hooks/useWebSocket', async () => {
+  const { useEffect } = await import('react')
+  const { useDispatch } = await import('react-redux')
+  const { sseConnected } = await import('../store/dashboardSlice')
+  return {
+    useWebSocket: () => {
+      const dispatch = useDispatch()
+      useEffect(() => { dispatch(sseConnected()) }, [dispatch])
+      return { subscribeLogs: () => {} }
+    },
+  }
+})
 vi.mock('../hooks/useAgents', () => ({ useAgents: vi.fn(() => ({ agents: [{ name: 'kirocrew' }], defaultAgent: 'kirocrew' })) }))
 vi.mock('../providers/context', () => ({ useProvider: () => ({ id: 'acp' }) }))
 vi.mock('../components/MarkdownRenderer', () => ({
@@ -208,7 +222,7 @@ describe('App — version-change changelog gate', () => {
     const dialog = await changelogDialog()
     expect(within(dialog).getByText(/adds the resource capsule/)).toBeInTheDocument()
     expect(within(dialog).getByText("You're on the latest version")).toBeInTheDocument()
-    expect(within(dialog).queryByRole('button', { name: 'Update Now' })).toBeNull()
+    expect(within(dialog).queryByRole('button', { name: 'Update when I restart' })).toBeNull()
   })
 })
 
@@ -229,24 +243,28 @@ describe('App — changelog modal controls', () => {
   })
 })
 
-/** Open the changelog and take the "Update Now" path into the progress overlay. */
+/** Open the changelog and click Update when I restart (it arms; nothing installs now). */
 async function startUpdate(route = '/chat') {
   const rendered = renderShell(route)
   const dialog = await changelogDialog()
   // applyUpdate's failure lands in App a few microtasks after the click: keep it inside the act.
-  await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: 'Update Now' })) })
+  await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: 'Update when I restart' })) })
   return rendered
 }
 
+/** Open the overlay the way a running apply does: the click's POST stays pending. */
+async function startProgress(route = '/chat') {
+  vi.mocked(api.applyUpdate).mockReturnValueOnce(new Promise(() => {}) as never)
+  return startUpdate(route)
+}
+
 describe('App — applying an update', () => {
-  it('replaces the changelog with the progress overlay', async () => {
+  it('arms the update, closes the changelog and shows no progress overlay', async () => {
     await startUpdate()
     await waitFor(() => expect(api.applyUpdate).toHaveBeenCalled())
-    expect(await screen.findByText('Updating Kiro Crew…')).toBeInTheDocument()
-    expect(screen.queryByRole('dialog', { name: 'Changelog' })).toBeNull()
-    // No step reported yet: the overlay shows its neutral waiting copy.
-    expect(screen.getByText('Starting update…')).toBeInTheDocument()
-    expect(screen.getByText('Page will reconnect when ready…')).toBeInTheDocument()
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Changelog' })).toBeNull())
+    // Nothing installs or restarts now, so there is no overlay to wait behind.
+    expect(screen.queryByText('Updating Kiro Crew…')).toBeNull()
   })
 
   it('surfaces the server-supplied reason when applying fails', async () => {
@@ -303,7 +321,7 @@ describe('App — applying an update', () => {
 
 describe('App — update progress overlay', () => {
   it('marks earlier steps done and times the active one', async () => {
-    const { store } = await startUpdate()
+    const { store } = await startProgress()
     await screen.findByText('Updating Kiro Crew…')
 
     act(() => { store.dispatch(setUpdateProgress({ step: 'building', detail: 'compiling the wheel' })) })
@@ -322,7 +340,7 @@ describe('App — update progress overlay', () => {
     // froze on the last step with its idle waiting copy — indistinguishable
     // from a hang. Disconnected-while-updating must say the gateway is
     // restarting and that reconnection is in progress.
-    const { store } = await startUpdate()
+    const { store } = await startProgress()
     await screen.findByText('Updating Kiro Crew…')
 
     await act(async () => { store.dispatch(setUpdateProgress({ step: 'restarting', detail: 'Restarting server…' })) })
@@ -342,20 +360,133 @@ describe('App — update progress overlay', () => {
     expect(screen.getByText('Page will reconnect when ready…')).toBeInTheDocument()
   })
 
+  it('is a modal: focus stays inside and keys do not reach the page shortcuts behind it', async () => {
+    await startProgress()
+    const overlay = await screen.findByRole('dialog', { name: 'Updating Kiro Crew…' })
+    expect(overlay).toHaveAttribute('aria-modal', 'true')
+    expect(overlay.contains(document.activeElement)).toBe(true)
+    const pageKeys = vi.fn()
+    window.addEventListener('keydown', pageKeys)
+    act(() => { document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: ',', metaKey: true, bubbles: true, cancelable: true })) })
+    window.removeEventListener('keydown', pageKeys)
+    expect(pageKeys).not.toHaveBeenCalled()
+    // With no focus stop inside it yet, Tab stays put rather than walking onto the shell.
+    const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })
+    act(() => { document.activeElement!.dispatchEvent(tab) })
+    expect(tab.defaultPrevented).toBe(true)
+  })
+
+  it('swallows Escape too: the overlay has no Escape action, so Escape must not reach the page behind it', async () => {
+    await startProgress()
+    await screen.findByRole('dialog', { name: 'Updating Kiro Crew…' })
+    const pageKeys = vi.fn()
+    window.addEventListener('keydown', pageKeys)
+    try {
+      act(() => { document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })) })
+      expect(pageKeys).not.toHaveBeenCalled()
+    } finally {
+      window.removeEventListener('keydown', pageKeys)
+    }
+  })
+
+  it('pin: once the overlay has a focus stop, Tab is left to the focus trap', async () => {
+    const { store } = await startProgress()
+    const overlay = await screen.findByRole('dialog', { name: 'Updating Kiro Crew…' })
+    act(() => { store.dispatch(setUpdateProgress({ step: 'failed', detail: 'boom' })) })
+    const [first] = within(overlay).getAllByRole('button')
+    first.focus()
+    const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })
+    act(() => { first.dispatchEvent(tab) })
+    expect(tab.defaultPrevented).toBe(false)
+  })
+
+  it('holds the update-found prompt while the overlay is up, so focus returns to the prompt, not the page behind', async () => {
+    vi.mocked(api.status).mockResolvedValue({ ...STATUS, update_latest_version: '0.4.1' } as never)
+    let finish!: () => void
+    vi.mocked(api.applyUpdate).mockReturnValueOnce(new Promise<never>(r => { finish = r as () => void }) as never)
+    const behind = document.createElement('button')
+    behind.textContent = 'behind'
+    document.body.appendChild(behind)
+    try {
+      behind.focus()
+      await startUpdate()
+      const overlay = await screen.findByRole('dialog', { name: 'Updating Kiro Crew…' })
+      await waitFor(() => expect(overlay.contains(document.activeElement)).toBe(true))
+      await act(async () => { finish() })
+      await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Updating Kiro Crew…' })).toBeNull())
+      // Chain: the lazy UpdateFoundModal import resolves, then its mc-config-update-nudge query answers and it opens.
+      const prompt = await screen.findByRole('dialog', {}, namedCeiling('UPDATE_PROMPT_READY', 5000))
+      await waitFor(() => expect(prompt.contains(document.activeElement)).toBe(true))
+    } finally {
+      behind.remove()
+    }
+  })
+
+  it('a container below the minimum version gets its prompt, though it reports no update', async () => {
+    // The lazy prompt mounted on `update_available` alone, which a container
+    // never sets, so its prompt never reached the page of a real dashboard.
+    const pull = 'docker pull ghcr.io/kirodotdev/kirocrew:0.4.1'
+    vi.mocked(api.status).mockResolvedValue({
+      ...STATUS, update_available: null, update_can_apply: false, update_managed_by: 'container',
+      update_required: true, update_min_version: '0.4.1', update_required_by_policy: true,
+      update_image_version: '0.4.1', update_image_command: pull,
+    } as never)
+    localStorage.setItem('mc-last-version', '0.4.0')
+    renderWithProviders(<App />, { route: '/chat' })
+    // Chain: the status answers, the lazy UpdateFoundModal import resolves, and it opens without a verdict record.
+    const prompt = await screen.findByRole('dialog', { name: 'Update required' }, namedCeiling('IMAGE_PROMPT_READY', 5000))
+    expect(within(prompt).getByText(pull)).toBeInTheDocument()
+  })
+
+  it('keeps the required container prompt exclusive when a desktop download finishes', async () => {
+    const pull = 'docker pull ghcr.io/kirodotdev/kirocrew:0.4.1'
+    vi.mocked(api.status).mockResolvedValue({
+      ...STATUS, update_available: null, update_can_apply: false, update_managed_by: 'container',
+      update_required: true, update_min_version: '0.4.1', update_required_by_policy: true,
+      update_image_version: '0.4.1', update_image_command: pull,
+    } as never)
+    const onState = vi.fn<(cb: (state: UpdateState) => void) => () => void>(() => () => {})
+    const previousBridge = window.updateAPI
+    ;(window as unknown as { updateAPI?: unknown }).updateAPI = {
+      onState, getInfo: async () => ({ channel: 'stable', autoDownload: true }),
+      armsOnQuit: true, install: vi.fn(),
+    }
+    localStorage.setItem('mc-last-version', '0.4.0')
+    const { unmount, queryClient } = renderWithProviders(<App />, { route: '/chat' })
+    try {
+      // Chain: status arrives, then the lazy container prompt mounts.
+      const prompt = await screen.findByRole('dialog', { name: 'Update required' }, namedCeiling('IMAGE_PROMPT_READY', 5000))
+      // The desktop feed can finish a build still below the connected container's floor.
+      await act(async () => { onState.mock.calls[0][0]({ state: 'downloaded', version: '0.4.0' }) })
+      await waitFor(() => expect(queryClient.isFetching()).toBe(0), namedCeiling('SHELL_QUERIES_SETTLED', 5000))
+      expect(queryClient.getQueryData(['update-state'])).toEqual({ state: 'downloaded', version: '0.4.0' })
+      expect(screen.getAllByRole('dialog', { hidden: true })).toEqual([prompt])
+      expect(within(prompt).getByText(pull)).toBeInTheDocument()
+      expect(screen.queryByRole('dialog', { name: 'Update ready', hidden: true })).toBeNull()
+      expect(prompt.contains(document.activeElement)).toBe(true)
+    } finally {
+      unmount()
+      window.updateAPI = previousBridge
+    }
+  })
+
   it.each(['failed', 'error'] as const)('treats the %s step as terminal', async (step) => {
     // The apply worker pushes `failed` from its outer handler and `error` from
     // its per-step handlers (a fast-forward that will not apply, pip refusing
     // the merged revision). Both must end the overlay with the failure card:
     // an unrecognised step rendered as a stall until the five-minute stuck
     // timer, with the spinner still pulsing above the reason.
-    const { store } = await startUpdate()
+    const { store } = await startProgress()
     await screen.findByText('Updating Kiro Crew…')
 
     act(() => { store.dispatch(setUpdateProgress({ step, detail: 'Fast-forward to 9f8202496fcf failed (git merge --ff-only)' })) })
 
     const card = screen.getByTestId('update-overlay-error')
     expect(card.textContent).toContain('Fast-forward to 9f8202496fcf failed')
-    expect(screen.getByRole('button', { name: 'Dismiss' })).toBeInTheDocument()
+    // Scoped to the overlay: app-level notices (the Kiro sign-in notice on a
+    // failed settings read in this env) carry their own Dismiss.
+    const overlay = screen.getByTestId('update-overlay-step-icon').parentElement!
+    expect(within(overlay).getByRole('button', { name: 'Dismiss' })).toBeInTheDocument()
     // No step is "active", and the header glyph is the terminal one, not the
     // in-progress spinner.
     expect(screen.queryByText('Page will reconnect when ready…')).toBeNull()
@@ -452,7 +583,7 @@ describe('App — Kiro credits modal', () => {
     vi.mocked(api.sessionsUsage).mockResolvedValue(usageWithBonus('https://example.awsapps.com/start') as never)
     renderWithProviders(<App />, { route: '/chat' })
 
-    fireEvent.click(await screen.findByTitle(/Kiro account & credits/))
+    fireEvent.click(await screen.findByRole('button', { description: /Kiro account & credits/ }))
     const dialog = await screen.findByRole('dialog')
     // Plan pool: the progressbar tracks the plan only, not bonus grants.
     expect(within(dialog).getByText('KIRO POWER')).toBeInTheDocument()
@@ -472,7 +603,7 @@ describe('App — Kiro credits modal', () => {
     vi.mocked(api.sessionsUsage).mockResolvedValue(usageWithBonus('not-a-url', 'IamIdentityCenter') as never)
     renderWithProviders(<App />, { route: '/chat' })
 
-    fireEvent.click(await screen.findByTitle(/Kiro account & credits/))
+    fireEvent.click(await screen.findByRole('button', { description: /Kiro account & credits/ }))
     const dialog = await screen.findByRole('dialog')
     expect(within(dialog).getByText('Signed in with IAM Identity Center')).toBeInTheDocument()
   })
@@ -579,6 +710,6 @@ describe('App — Developer page route', () => {
 
   it('still serves the old /developer route', async () => {
     renderWithProviders(<App />, { route: '/developer' })
-    expect(await screen.findByTestId('developer-page')).toBeInTheDocument()
+    expect(await screen.findByTestId('developer-page', undefined, LAZY_ROUTE_CHUNK)).toBeInTheDocument()
   })
 })

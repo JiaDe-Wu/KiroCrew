@@ -4,8 +4,7 @@ Decomposing a spec, YAML or free text into steps, starting a saved workflow defi
 editing a planned project's steps, and the plan views the dashboard and chat read. A new
 way to build or edit a plan goes here.
 
-Instance fields written: ``_agent``, ``_run_session_keys``, ``_runs``,
-``_start_ids_in_flight``.
+Instance fields written: ``_run_session_keys``, ``_runs``, ``_start_ids_in_flight``.
 
 Instance fields read: ``_ctx``, ``_plan_task``, ``_sessions``, ``_start_lock``, ``_tasks``,
 ``_work_dir``, ``_workspace_dir``.
@@ -19,10 +18,12 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from kiro_crew.execution_context import ExecutionContext
+from kiro_crew.execution_context import ExecutionContext, read_session_execution
+from kiro_crew.sandbox import SandboxCeilingUnsealable, SandboxUnavailableError
 from kiro_crew.start_priority import StartPriority
 from kiro_crew.task_models import Project, Task, TaskStatus
 from kiro_crew.task_planner import (
+    PlanSandboxRefused,
     auto_name,
     decompose,
     group_parallel_tasks,
@@ -40,10 +41,14 @@ from kiro_crew.taskrunner_parts.run_inputs import (
     _resolve_workspace_dir,
 )
 from kiro_crew.taskrunner_parts.run_scope import _SESSION_PREFIX
-from kiro_crew.workflow_memory import capture_admission_execution
+from kiro_crew.terminal_safe import safe_terminal_line
+from kiro_crew.workflow_memory import capture_admission_execution, inherited_step_agent
 
 if TYPE_CHECKING:
     from kiro_crew.taskrunner import TaskRunner
+
+#: What a plan the spec could not be decomposed into fails with.
+_NO_PLAN = "Could not generate a plan. Try rephrasing."
 
 
 # The facade's logger: records keep the name ``kiro_crew.taskrunner``.
@@ -99,7 +104,6 @@ async def plan(
         capture_fn=self._capture_execution,
     )
     self._require_workflow_ready()
-    self._agent = agent
     if source == "file":
         p = Path(spec_path)
         if not await asyncio.to_thread(p.exists):
@@ -120,7 +124,9 @@ async def plan(
         decompose_input = original_input = input_text
         spec_content = ""
 
-    self._refresh_from_config()
+    sized = await self._live_config_with_cap()
+    if sized is not None:
+        self._refresh_from_config(*sized)
     _override = _resolve_workspace_dir(workspace_dir)
     async with self._start_lock:
         self._require_workflow_ready()
@@ -162,6 +168,7 @@ async def plan(
             workflow_id=workflow_id,
             workflow_slug=workflow_slug,
             workflow_revision=workflow_revision,
+            agent=agent,
             execution_context=execution,
         )
         await self._bind_run_execution(run, f"{_SESSION_PREFIX}:{task_id}:runtime")
@@ -172,11 +179,16 @@ async def plan(
                 source=source,
                 spec_name=Path(spec_path).name if spec_path else "",
             )
+            run.name = workflow_name or auto_name(spec_content, spec_path, run.tasks[0].title)
         else:
             try:
                 run.tasks = await asyncio.wait_for(
                     self._decompose(
-                        decompose_input, run.work_dir, task_id, start_priority=start_priority
+                        decompose_input,
+                        run.work_dir,
+                        task_id,
+                        start_priority=start_priority,
+                        agent=run.agent,
                     ),
                     timeout=180,
                 )
@@ -184,8 +196,12 @@ async def plan(
                 raise ValueError("Planning timed out. Try simplifying.")
             except asyncio.CancelledError:
                 raise ValueError("Planning was cancelled.")
+            except (SandboxCeilingUnsealable, SandboxUnavailableError) as exc:
+                # The host cannot sandbox the planning session: the same failed plan as
+                # any other, carrying the refusal's own text for the machine owner.
+                raise PlanSandboxRefused(_NO_PLAN, safe_terminal_line(str(exc))) from exc
         if not run.tasks:
-            raise ValueError("Could not generate a plan. Try rephrasing.")
+            raise ValueError(_NO_PLAN)
     except BaseException:
         # Only the default plan directory belongs to this attempt. A caller's
         # workspace is an input and must survive a rejected plan unchanged.
@@ -321,9 +337,10 @@ async def update_task(self: TaskRunner, task_id: str, index: int, updates: dict)
         t = updates["title"]
         if not isinstance(t, str) or not t.strip():
             raise ValueError("title must be a non-empty string")
+        t = t.strip()
         if len(t) > 500:
             raise ValueError("title too long")
-        changes["title"] = t.strip()
+        changes["title"] = t
     if "description" in updates:
         d = updates["description"]
         if not isinstance(d, str):
@@ -380,13 +397,32 @@ async def _decompose(
     task_id: str = "",
     *,
     start_priority: StartPriority = StartPriority.BACKGROUND,
+    agent: str = "",
+    context_groups: frozenset[str] | None = None,
+    memory_shadow: bool = False,
 ) -> list[Task]:
+    """Decompose *spec* on a session of *agent*, the run's own (``""`` = the default).
+
+    A run with no agent of its own decomposes as the agent its caller's carrier
+    names (``inherited_step_agent``), like its steps and reviews. *context_groups*
+    and *memory_shadow* are the run's memory scope (``inclusion.run_scope``).
+    """
+    if not agent and task_id:
+        # The decompose session opens on the run's runtime key, and every caller
+        # binds the run's carrier there first (``plan`` before it registers the
+        # run), so the agent the run inherits is read from that run's own carrier.
+        execution = await asyncio.to_thread(
+            read_session_execution, f"{_SESSION_PREFIX}:{task_id}:runtime"
+        )
+        agent = await asyncio.to_thread(inherited_step_agent, execution)
     return await decompose(
         spec,
         self._sessions,
         self._ctx,
         work_dir=work_dir or str(self._work_dir),
         task_id=task_id,
-        agent=self._agent,
+        agent=agent,
         start_priority=start_priority,
+        context_groups=context_groups,
+        memory_shadow=memory_shadow,
     )

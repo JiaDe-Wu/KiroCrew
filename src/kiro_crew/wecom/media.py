@@ -12,11 +12,11 @@ connection encrypts each media object with **AES-256-CBC**, PKCS#7-padded to a
 32-byte multiple, using the first 16 bytes of the object's own key as the IV.
 
 That is deliberately NOT the same scheme as Weixin's (`weixin/media.py`, AES-128-
-**ECB** with a shared key), and the two must not be merged: the mode differs, the
-key length differs, and WeCom's key is **per object** rather than per app. A
-per-object key is the safer shape — one leaked key exposes one object — but it
-also means there is no long-lived secret to cache, so the key travels with the
-item and is used once.
+**ECB**, no IV), and the two must not be merged: the mode, the key length and the
+IV all differ. What they share is that each object carries its **own** key. That
+is the safer shape — one leaked key exposes one object — but it also means there
+is no long-lived secret to cache, so the key travels with the item and is used
+once.
 
 The URL is valid for about five minutes, which is why a download failure is
 reported rather than retried indefinitely: by the time a long retry would
@@ -35,6 +35,7 @@ from urllib.parse import urlsplit
 import aiohttp
 
 from kiro_crew import link_unfurl
+from kiro_crew.http_proxy import proxy_for_url
 
 logger = logging.getLogger(__name__)
 
@@ -238,11 +239,15 @@ async def download_media(
     pinned to the address the vet approved, so a second DNS answer cannot move the
     socket to an internal address. ``session`` is still the transport for the
     proxied case, so the signature and every caller stay unchanged.
+
+    A host the operator lists in ``NO_PROXY`` is fetched directly, on the pinned
+    session, as the client's own reply and WebSocket requests are.
     """
     if not url:
         raise WeComMediaError("media item carries no url")
     # Off the loop: the vet performs one `getaddrinfo`, which blocks.
     vetted = await asyncio.to_thread(_vet_media_url, url)
+    proxy = proxy_for_url(proxy, vetted.url)
     key = decode_aes_key(aeskey)
 
     async def _read(resp: Any) -> bytes:

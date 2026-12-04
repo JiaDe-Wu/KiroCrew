@@ -19,14 +19,15 @@ import { disintegrate } from '../../lib/disintegrate'
 import type { Notification } from '../../types'
 import {
   parseTs, dateGroup, KIND_META, DEFAULT_META, fmtTime, stripMd, notePriority, noteText, safeInternalUrl,
-  MAC_ACTION_BTN_CLASS, decisionFailedCopy, decidedClearFailedCopy,
+  MAC_ACTION_BTN_CLASS, decisionFailedCopy, decidedClearFailedCopy, noteActionLabel,
 } from './notifMeta'
 import NotificationPermissionHint from './NotificationPermissionHint'
 import NotificationCard, { CARD_RADIUS, type NotificationCardAction } from './NotificationCard'
-import { CrewmateNoteFace, CrewmateNoteName, CrewmateRosterError, noteMember } from './CrewmateNoteFace'
+import { CrewmateNoteFace, CrewmateNoteLabel, CrewmateNoteName, CrewmateRosterError, noteMember } from './CrewmateNoteFace'
 import NotificationClearButton, { NOTIF_CONTROL_HEIGHT } from './NotificationClearButton'
 import { keepsOutOfDayClear, stackKeyOf, stackLabelOf } from './notificationStacks'
 
+import { Trans } from 'react-i18next'
 import { i18nT } from '../../i18n/t'
 import { useLanguageGeneration } from '../../i18n/useLanguageGeneration'
 import { uiLocation } from '../../uiLocations/uiLocation'
@@ -510,7 +511,15 @@ export default function NotificationFeed({ selectedTs, onSelect, variant = 'pane
   const promptBody = (pc: { channel: string; label: string }) => (
     <>
       <Bell className="lucide-inline shrink-0 text-accent" />
-      <div className="flex-1 min-w-0 text-[12px] text-text">{i18nT('components.notifications.notificationFeed.first_notification_from')} <span className="font-semibold">{pc.label}</span>{i18nT('components.notifications.notificationFeed.keep_receiving_these')}</div>
+      {/* One sentence with the channel inside it, so a language can put the
+          channel where its grammar needs it. The label is a child, never a
+          value: Trans would parse a stored value as markup. */}
+      <div className="flex-1 min-w-0 text-[12px] text-text">
+        <Trans
+          i18nKey="components.notifications.notificationFeed.first_notification_prompt"
+          components={{ name: <span className="font-semibold">{pc.label}</span> }}
+        />
+      </div>
       <button
         type="button"
         className="px-2.5 py-1 rounded-md text-[12px] font-semibold cursor-pointer border-none bg-accent text-card hover:opacity-90 transition-opacity font-body whitespace-nowrap disabled:opacity-50 disabled:cursor-default"
@@ -654,7 +663,7 @@ export default function NotificationFeed({ selectedTs, onSelect, variant = 'pane
                 // (a non-string label would crash React).
                 const urlActions = (Array.isArray(n.actions) ? n.actions : [])
                   .filter(a => typeof a?.id === 'string' && typeof a?.label === 'string' && typeof a?.url === 'string')
-                  .map(a => ({ ...a, safeUrl: safeInternalUrl(a.url) }))
+                  .map(a => ({ ...a, label: noteActionLabel(n, a), safeUrl: safeInternalUrl(a.url) }))
                   .filter(a => a.safeUrl)
                 const approveLabel = i18nT('components.notifications.notificationFeed.approve')
                 const rejectLabel = i18nT('components.notifications.notificationFeed.reject')
@@ -686,9 +695,9 @@ export default function NotificationFeed({ selectedTs, onSelect, variant = 'pane
                 ) : undefined
                 // Outside the row's Clickable in both variants: that control is
                 // role="button", whose descendants are presentational, so a
-                // notice inside it would never reach a screen reader. A refused
-                // decide or a failed decision renders an error, on the row it
-                // failed for. Below the row's
+                // notice inside it would never reach a screen reader. A failed
+                // decide renders an error and a gone one a status, on the row
+                // it was pressed on. Below the row's
                 // controls, as in the detail panel and the chat card, so a
                 // retry finds Approve/Reject where they were. No hand-off on
                 // any of the row's notices: the feed also renders in the topbar
@@ -711,15 +720,15 @@ export default function NotificationFeed({ selectedTs, onSelect, variant = 'pane
                       variant="inline"
                       className="mt-1"
                       testId="notif-approval-notice"
-                      message={decideReason !== null ? decisionFailedCopy(decideReason.reason, { targeted: !!n.approval_instance })
+                      message={decideReason !== null ? decisionFailedCopy(decideReason.reason)
                         : endedFailure !== null ? decisionFailedCopy(endedFailure, { ended: true }) : null}
                     />
-                    {/* A decide this tab sent was refused as no longer pending: that request
-                        failed, so it renders through the shared ErrorNotice.
-                        The open row's detail panel already says it, so the
-                        row does not repeat it. */}
-                    <ErrorNotice
-                      variant="inline"
+                    {/* A decide this tab sent found the approval gone: status,
+                        not an error, since nothing the user did failed. The
+                        open row's detail panel already says it, so the row
+                        does not repeat it. */}
+                    <StatusNotice
+                      tone="info"
                       className="mt-1"
                       testId="notif-approval-retired"
                       message={retired && !active ? i18nT('components.approvalCard.approval_no_longer_pending') : null}
@@ -735,11 +744,10 @@ export default function NotificationFeed({ selectedTs, onSelect, variant = 'pane
                       testId="notif-decision-recorded"
                       message={rowDecided ? i18nT('components.notifications.notificationFeed.decision_recorded') : null}
                     />
-                    {/* Boxed beside the boxed StatusNotice above it, so the
-                        two read as one pair; under a retired row's inline
-                        notice it stays inline. */}
+                    {/* Boxed beside the boxed StatusNotice above it (decision
+                        recorded, or no longer pending), so the two read as one
+                        pair. */}
                     <ErrorNotice
-                      variant={rowDecided ? 'block' : 'inline'}
                       className="mt-1"
                       testId="notif-dismiss-failed"
                       message={rowDismissFailed ? decidedClearFailedCopy() : null}
@@ -752,6 +760,15 @@ export default function NotificationFeed({ selectedTs, onSelect, variant = 'pane
                 // row's close X, its only way out.
                 const rowDim = (n.acked || settled || prio === 'passive') && !active && !silenced ? 'opacity-50' : ''
                 const collapsedStack = !!(stackKey && stackCount && stackCount > 1 && !stackExpanded)
+                // A keyed note that took an earlier note's place says so, so a
+                // reader who saw the old row does not take it for a new note.
+                const edited = !!n.replaced && !silenced
+                const editedLabel = edited ? (
+                  <span className="text-[10px] text-muted italic">{i18nT('components.notifications.notificationFeed.edited')}</span>
+                ) : null
+                const openRowLabel = edited
+                  ? i18nT('components.notifications.notificationFeed.open_edited_notification', { title })
+                  : i18nT('components.notifications.notificationFeed.open_notification', { title })
                 const actionBtn = MAC_ACTION_BTN_CLASS
                 // The mac row IS the shared card (one rendering with the
                 // banner); the feed adds only what it owns — the reveal anchor,
@@ -769,15 +786,14 @@ export default function NotificationFeed({ selectedTs, onSelect, variant = 'pane
                 // Show less and the stack's clear on the right. The head card
                 // stays the same element, so expanding never swaps it out.
                 const expandedHead = !!(stackKey && stackCount && stackCount > 1 && stackExpanded)
-                const stackLabel = expandedHead ? stackLabelOf(n) : ''
-                const stackHeader = expandedHead && stackKey ? (
+                const namedStackHeader = (label: string) => stackKey ? (
                   <motion.div
                     initial={reduceMotion ? false : { opacity: 0, y: -4 }}
                     animate={{ opacity: 1, y: 0 }}
                     transition={{ duration: 0.18 }}
                     className={`flex items-center gap-1.5 px-1.5 ${mac ? 'mb-2 mt-0.5' : 'mb-1.5'}`}
                   >
-                    <div className={`flex-1 min-w-0 truncate font-semibold text-text-strong ${mac ? 'text-[13px] drop-shadow-xs' : 'text-[12px]'}`}>{stackLabel}</div>
+                    <div className={`flex-1 min-w-0 truncate font-semibold text-text-strong ${mac ? 'text-[13px] drop-shadow-xs' : 'text-[12px]'}`}>{label}</div>
                     <button
                       type="button"
                       aria-expanded
@@ -789,7 +805,7 @@ export default function NotificationFeed({ selectedTs, onSelect, variant = 'pane
                         Armed, it names its scope so it never reads as the
                         inbox-wide "Clear all". */}
                     <NotificationClearButton
-                      aria-label={i18nT('components.notifications.notificationFeed.clear_group', { group: stackLabel })}
+                      aria-label={i18nT('components.notifications.notificationFeed.clear_group', { group: label })}
                       icon="none"
                       confirmText={i18nT('components.notifications.notificationFeed.clear_this_group')}
                       alwaysVisible
@@ -797,6 +813,12 @@ export default function NotificationFeed({ selectedTs, onSelect, variant = 'pane
                     >{i18nT('components.notifications.notificationFeed.clear')}</NotificationClearButton>
                   </motion.div>
                 ) : null
+                // A crewmate's stack is named as its face is, by the roster's
+                // display label, so a renamed Bot's header matches its cards.
+                const stackLabel = expandedHead ? stackLabelOf(n) : ''
+                const stackHeader = !expandedHead ? null
+                  : member ? <CrewmateNoteLabel member={member} fallback={stackLabel}>{namedStackHeader}</CrewmateNoteLabel>
+                  : namedStackHeader(stackLabel)
                 // Every row's ⓧ, a collapsed deck's head included, dismisses only
                 // that one note; clearing a whole stack is the expanded header's
                 // two-press Clear, so one ⓧ press never deletes more than it shows.
@@ -845,12 +867,13 @@ export default function NotificationFeed({ selectedTs, onSelect, variant = 'pane
                         onOpen={() => { if (collapsedStack && stackKey) toggleStack(stackKey); else onSelect(n) }}
                         openLabel={collapsedStack
                           ? i18nT('components.notifications.notificationFeed.expand_grouped_notifications', { count: stackCount, title })
-                          : i18nT('components.notifications.notificationFeed.open_notification', { title })}
+                          : openRowLabel}
                         onDismiss={dismissRow}
                         dismissLabel={dismissLabel}
                         actions={macActions}
                         body={approvalBody}
                         footer={rowNotice ?? undefined}
+                        timeNote={editedLabel ?? undefined}
                         trailing={silenced ? (
                           <span className="text-[10px] text-muted italic flex items-center gap-1"><BellOff className="lucide-inline" /> {i18nT('components.notifications.notificationFeed.muted_2')}</span>
                         ) : collapsedStack ? (
@@ -864,19 +887,26 @@ export default function NotificationFeed({ selectedTs, onSelect, variant = 'pane
                       <div className="flex items-center gap-2.5">
                       <Clickable
                         onClick={() => onSelect(n)}
-                        aria-label={i18nT('components.notifications.notificationFeed.open_notification', { title })}
+                        aria-label={openRowLabel}
                         className={`flex items-center gap-2 flex-1 min-w-0 text-left cursor-pointer ${rowDim}`}
                       >
                         {member ? <CrewmateNoteFace member={member} size={18} fallback={kindIcon} /> : kindIcon}
                         <div className="flex-1 min-w-0">
-                          {member && <CrewmateNoteName member={member} className="block text-[11px] text-muted truncate leading-tight" />}
+                          {member && <CrewmateNoteName member={member} title={title} className="block text-[11px] text-muted truncate leading-tight" />}
                           <div className={`text-[13px] font-semibold truncate leading-tight ${silenced ? 'text-muted font-normal' : 'text-text-strong'}`}>{title}</div>
                           {approvalBody ?? (
                             <div className="text-[12px] text-muted mt-0.5 truncate">{stripMd(bodyText).slice(0, 80)}</div>
                           )}
                         </div>
                         <div className="flex flex-col items-end gap-0.5 shrink-0">
-                          <span className="text-[11px] text-muted font-mono">{fmtTime(n.ts)}</span>
+                          {editedLabel ? (
+                            <div className="flex items-center gap-1">
+                              {editedLabel}
+                              <span className="text-[11px] text-muted font-mono">{fmtTime(n.ts)}</span>
+                            </div>
+                          ) : (
+                            <span className="text-[11px] text-muted font-mono">{fmtTime(n.ts)}</span>
+                          )}
                           {silenced ? (
                             <span className="text-[10px] text-muted italic flex items-center gap-1"><BellOff className="lucide-inline" /> {i18nT('components.notifications.notificationFeed.muted_2')}</span>
                           ) : !n.acked && !settled ? (

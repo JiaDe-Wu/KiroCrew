@@ -160,7 +160,7 @@ def _kick_crewmate_prune(state: DashboardState) -> None:
 
     Each removed crewmate then gets the teardown ``DELETE /api/agents/{name}``
     runs (``_remove_member_leftovers``), before the event is set: a staged
-    avatar and the goal check-ins switched on from its Goals tab go with the
+    avatar and the goal check-ins switched on from its Schedules tab go with the
     row. A removed row is exactly what the sync wrote -- its name is its
     ``kiro_agent`` and every other field sits at its default -- so that record
     is put back into the config the teardown resolves its slug from.
@@ -177,8 +177,9 @@ def _kick_crewmate_prune(state: DashboardState) -> None:
         for name in gone:
             cfg.agents[name] = KiroCrewAgentConfig(kiro_agent=name)
         crons = getattr(state, "crons", None)
+        sessions = getattr(state, "sessions", None)
         for name in gone:
-            leftovers = await _remove_member_leftovers(name, cfg, name, crons, "startup")
+            leftovers = await _remove_member_leftovers(name, cfg, name, crons, "startup", sessions)
             for outcome, kind, _detail in leftovers:
                 if outcome == "failed":
                     logger.warning("crewmate prune: could not remove the %s of %r", kind, name)

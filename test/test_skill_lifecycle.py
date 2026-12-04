@@ -3,6 +3,7 @@ grace floor, max-N backstop) and archive dir pruning from discovery."""
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -72,6 +73,27 @@ def test_pinned_skill_is_exempt(loader):
     counts = _run(loader)
     assert counts["archived"] == 0
     assert [s["key"] for s in loader.list_auto_skills()] == ["auto/pinned-old"]
+
+
+@pytest.mark.parametrize("value", [b"yes", b"1", b"True"])
+def test_hand_written_pinned_value_is_exempt(loader, value):
+    """Every value the skill review carries forward as a pin keeps the skill live."""
+    name = _mk(loader, "hand-pinned", created_days_ago=200)
+    _edit_skill_bytes(
+        loader, name, lambda raw: raw.replace(b"---\n", b"---\npinned: " + value + b"\n", 1)
+    )
+
+    counts = _run(loader)
+
+    assert counts["archived"] == 0
+    assert [s["key"] for s in loader.list_auto_skills()] == ["auto/hand-pinned"]
+
+
+def test_unpinned_value_is_still_archived(loader):
+    name = _mk(loader, "not-pinned", created_days_ago=200)
+    _edit_skill_bytes(loader, name, lambda raw: raw.replace(b"---\n", b"---\npinned: no\n", 1))
+
+    assert _run(loader)["archived"] == 1
 
 
 def test_cron_referenced_skill_is_exempt(loader):
@@ -161,6 +183,30 @@ def test_update_skill_routes_windows_dacl_preservation_through_atomic_write(load
 def test_archive_refuses_non_auto(loader):
     loader.create_skill("hand/authored", "---\nname: hand/authored\n---\nbody")
     assert loader.archive_auto_skill("hand/authored") is False
+
+
+def test_refused_rename_leaves_the_skill_in_one_place(loader, monkeypatch):
+    """A refused archive or restore rename moves nothing: no copy lands in the other place."""
+    _mk(loader, "held", created_days_ago=1)
+    live = loader._dir / "auto" / "held"
+    archived = loader._archive_root() / "held"
+    refused: set[Path] = {live}
+    rename = os.rename
+
+    def held(src, dst, *a, **k):
+        if Path(src) in refused:
+            raise PermissionError(13, "a file in the skill is held open", str(src))
+        return rename(src, dst, *a, **k)
+
+    monkeypatch.setattr(os, "rename", held)
+    assert loader.archive_auto_skill("auto/held") is False
+    assert (live / "SKILL.md").exists() and not archived.exists()
+
+    refused.clear()
+    assert loader.archive_auto_skill("auto/held") is True
+    refused.add(archived)
+    assert loader.restore_auto_skill("held") is None
+    assert (archived / "SKILL.md").exists() and not live.exists()
 
 
 def test_archive_collision_preserves_prior_archive(loader):

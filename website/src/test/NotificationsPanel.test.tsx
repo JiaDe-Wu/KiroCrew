@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest'
+import { describe, it, expect, beforeEach, onTestFinished, vi } from 'vitest'
+vi.mock('@radix-ui/react-select', async () => await import('./__mocks__/@radix-ui/react-select'))
 import { render as rtlRender, fireEvent, screen, act } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -82,6 +83,88 @@ describe('NotificationsPanel', () => {
     expect(saved.enabled).toBe(false)
   })
 
+  it('mutes sounds until a chosen time, reads Off once the mute runs out, and Off ends one early', () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    onTestFinished(() => { vi.useRealTimers() })
+    const start = new Date(2026, 10, 6, 21, 0).getTime()
+    vi.setSystemTime(start)
+    render(<NotificationsPanel />)
+    const mute = () => screen.getByRole('combobox', { name: 'Mute sounds' })
+    const choose = (name: RegExp) => { fireEvent.click(mute()); fireEvent.click(screen.getByRole('option', { name })) }
+    expect(mute().textContent).toBe('Off')
+
+    choose(/^For 1 hour$/)
+    expect(loadSoundSettings().mutedUntil).toBe(start + 3_600_000)
+    expect(mute().textContent).toMatch(/^Muted until /)
+    act(() => { vi.advanceTimersByTime(3_600_000) })
+    expect(mute().textContent).toBe('Off')
+
+    choose(/^Until /)
+    expect(loadSoundSettings().mutedUntil).toBe(new Date(2026, 10, 7, 8, 0).getTime())
+    choose(/^Off$/)
+    expect(loadSoundSettings().mutedUntil).toBeUndefined()
+    expect(mute().textContent).toBe('Off')
+  })
+
+  it('sets weekly sound hours per day, keeps a day\'s end after its start, and keeps the days when switched off', () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    onTestFinished(() => { vi.useRealTimers() })
+    vi.setSystemTime(new Date(2026, 10, 28, 10, 0)) // a Saturday, outside the default hours
+    render(<NotificationsPanel />)
+    const hoursSwitch = () => screen.getByRole('switch', { name: 'Play sounds only during set hours' })
+    const choose = (combobox: string, option: RegExp) => {
+      fireEvent.click(screen.getByRole('combobox', { name: combobox }))
+      fireEvent.click(screen.getByRole('option', { name: option }))
+    }
+    expect(hoursSwitch().getAttribute('aria-checked')).toBe('false')
+    expect(screen.queryByRole('switch', { name: 'Sound on Monday' })).toBeNull()
+
+    fireEvent.click(hoursSwitch())
+    const workday = { from: 8 * 60, to: 18 * 60 }
+    expect(loadSoundSettings().schedule).toEqual({ on: true, days: [workday, workday, workday, workday, workday, null, null] })
+    expect(screen.getByRole('combobox', { name: 'Monday: sound from' }).textContent).toMatch(/^8:00\sAM$/)
+    expect(screen.getByRole('switch', { name: 'Sound on Saturday' }).getAttribute('aria-checked')).toBe('false')
+    // Outside the hours is not a timed mute, so that select still reads Off.
+    expect(screen.getByRole('combobox', { name: 'Mute sounds' }).textContent).toBe('Off')
+
+    choose('Monday: sound from', /^7:00\sPM$/)
+    expect(loadSoundSettings().schedule?.days[0]).toEqual({ from: 19 * 60, to: 19 * 60 + 30 })
+    fireEvent.click(screen.getByRole('switch', { name: 'Sound on Saturday' }))
+    choose('Saturday: sound until', /^1:00\sPM$/)
+    expect(loadSoundSettings().schedule?.days[5]).toEqual({ from: 8 * 60, to: 13 * 60 })
+    fireEvent.click(screen.getByRole('switch', { name: 'Sound on Tuesday' }))
+    expect(loadSoundSettings().schedule?.days[1]).toBeNull()
+
+    const days = loadSoundSettings().schedule?.days
+    fireEvent.click(hoursSwitch())
+    expect(loadSoundSettings().schedule).toEqual({ on: false, days })
+    expect(screen.queryByRole('switch', { name: 'Sound on Monday' })).toBeNull()
+  })
+
+  it('chooses the shortest turn that earns a desktop toast, stays locked until the toast is on, and keeps a saved odd value visible', () => {
+    render(<NotificationsPanel />, 'alerts')
+    const minTurn = () => screen.getByRole('combobox', { name: 'Only notify for longer turns' })
+    expect(minTurn().textContent).toBe('Every turn')
+    expect(minTurn().hasAttribute('data-disabled')).toBe(true)
+
+    fireEvent.click(screen.getByRole('switch', { name: /Notify when a background chat finishes/i }))
+    expect(minTurn().hasAttribute('data-disabled')).toBe(false)
+    fireEvent.click(minTurn())
+    fireEvent.click(screen.getByRole('option', { name: /1\s+minute/ }))
+    expect(localStorage.getItem('mc-notify-min-turn-seconds')).toBe('60')
+    expect(minTurn().textContent).toMatch(/1\s+minute/)
+
+    fireEvent.click(minTurn())
+    fireEvent.click(screen.getByRole('option', { name: /^Every turn$/ }))
+    expect(localStorage.getItem('mc-notify-min-turn-seconds')).toBe('0')
+  })
+
+  it('shows a saved length that is not one of the presets', () => {
+    localStorage.setItem('mc-notify-min-turn-seconds', '45')
+    render(<NotificationsPanel />, 'alerts')
+    expect(screen.getByRole('combobox', { name: 'Only notify for longer turns' }).textContent).toMatch(/45\s+seconds/)
+  })
+
   it('changing volume persists the new value (0.5) to localStorage', () => {
     const { container } = render(<NotificationsPanel />)
     const slider = container.querySelector('input[type="range"]') as HTMLInputElement
@@ -117,13 +200,13 @@ describe('NotificationsPanel', () => {
   it('describes the turn sound as a conversation handoff, not an every-turn chime', () => {
     const { container } = render(<NotificationsPanel />, 'percategory')
     // The chime fires when a conversation hands control back to the user, so
-    // the row must not promise audio on every turn. An explicit question plays the approval sound instead, and
-    // the tip says so. The sentence is the row's info tip (its `title` while
-    // closed).
+    // the row must not promise audio on every turn. A turn that stops on a
+    // question or an error plays the approval sound instead, and the tip says
+    // so. The sentence is the row's info tip (its `title` while closed).
     expect(screen.getByText('Conversation handoffs')).toBeTruthy()
     expect(
       screen.getByTitle(
-        'When a conversation finishes and hands control back to you. Agent questions use the “Approvals and questions” sound instead.',
+        'When a conversation finishes and hands control back to you. A turn that stops on a question or an error uses the “Approvals and questions” sound instead.',
       ),
     ).toBeTruthy()
     expect(container.textContent).not.toContain('pauses for your input')
@@ -133,10 +216,11 @@ describe('NotificationsPanel', () => {
 
   it('describes the approval sound as covering questions too', () => {
     const { container } = render(<NotificationsPanel />, 'percategory')
-    // A question card plays the same attention sound as a tool approval, so
-    // the row names both instead of reading as tool-approval-only.
+    // A question card, and a turn that stops on an error, play the same
+    // attention sound as a tool approval, so the row names them instead of
+    // reading as tool-approval-only.
     expect(screen.getByText('Approvals and questions')).toBeTruthy()
-    expect(screen.getByTitle('When the agent needs a tool approval or an answer')).toBeTruthy()
+    expect(screen.getByTitle('When the agent needs a tool approval or an answer, or a turn stops on an error')).toBeTruthy()
     expect(container.textContent).not.toContain('Tool approval requests')
   })
 
@@ -383,7 +467,8 @@ describe('NotificationsPanel', () => {
       expect(toggle.getAttribute('aria-disabled')).toBe('true')
       const describedBy = toggle.getAttribute('aria-describedby')
       expect(describedBy).toBeTruthy()
-      const hint = document.getElementById(describedBy!)
+      // The row's own text is described first; the blocked hint is the last id.
+      const hint = document.getElementById(describedBy!.split(' ').pop()!)
       // The hint is a SHORT back-reference to the System notifications row above
       // (#23984), not a second copy of that row's full "blocked" sentence: the
       // same page already shows the full sentence once, and repeating it read

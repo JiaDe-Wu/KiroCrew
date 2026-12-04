@@ -53,6 +53,8 @@ def _request(
     req.transport.get_extra_info = lambda key, default=None: default
     state = MagicMock()
     state._background_tasks = set()
+    # DashboardState starts with no committed ``restart --when-idle`` hold.
+    state._restart_commit_hold = None
     req.app = {"state": state}
     return req
 
@@ -562,5 +564,5 @@ class TestCliApprove:
 
         assert exc.value.code == 1
         assert tcp_calls == [], "a stale socket must not fall back to TCP with the nonce+secret"
-        out = capsys.readouterr().out
-        assert "not running" in out
+        err = capsys.readouterr().err
+        assert "not running" in err

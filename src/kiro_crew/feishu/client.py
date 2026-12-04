@@ -5,9 +5,10 @@ normalized ``LarkInbound`` frames into the async event loop via
 ``asyncio.run_coroutine_threadsafe``.
 
 Outbound: ``send_reply`` (an answer to an inbound message), ``send_image_reply``
-(an image answering one) and ``send_new`` (a new message to a person or group)
-wrap the sync lark-oapi REST API in ``run_in_executor`` so they never block the
-event loop.
+(an image answering one), ``send_new`` (a new message to a person or group) and
+``upload_new_file`` + ``send_uploaded_file`` (a new image or file message, for
+``file_send``) wrap the sync lark-oapi REST API in ``run_in_executor`` so they
+never block the event loop.
 
 ``lark-oapi`` is an OPTIONAL dependency: it ships in the ``feishu`` extra, and
 is installed on its own with ``pip install 'lark-oapi>=1.4,<2'`` (this project
@@ -94,6 +95,11 @@ _RESOURCE_KINDS = {
 }
 # A download that stalls this long between bytes raises and frees its thread.
 _RESOURCE_TIMEOUT_SECS = 60.0
+
+# Feishu's answer when the app lacks a scope the call needs. On an upload that
+# scope is ``im:resource``, which the error names when Feishu's own text does not.
+_SCOPE_DENIED_CODE = 99991672
+_UPLOAD_SCOPE = "im:resource"
 
 # Bounded dedup window for redelivered WS frames: keep the most recent N
 # message_ids and evict in arrival order (see ``FeishuTransport.receive`` in
@@ -219,6 +225,15 @@ def _post_body(content: dict[str, Any]) -> tuple[str, list[tuple[Attachment, str
     ``@_user_N`` placeholder, so mentions and commands read as in a plain
     message. ``img`` and ``media`` nodes become resource references; emoji and
     rules carry nothing to read.
+
+    A file attached alongside the text does NOT ride in ``content`` -- Feishu
+    puts it in a top-level ``files`` array that the published content reference
+    omits. Each entry that is a dict with a key becomes the same ``file``
+    resource a single-file message does, so it runs the identical gates, limits
+    and download path; a folder entry has no key the resource API can fetch, so
+    it is named as unreadable in the same ``[Attachment <name> — <reason>]``
+    line ``ingest_attachments`` uses for a rejection rather than dropped in
+    silence.
     """
     lines = [str(content.get("title") or "")]
     files: list[tuple[Attachment, str]] = []
@@ -241,6 +256,14 @@ def _post_body(content: dict[str, Any]) -> tuple[str, list[tuple[Attachment, str
             elif tag == "media":
                 files += _resource("media", node)
         lines.append("".join(parts))
+    for entry in content.get("files") or ():
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("is_folder"):
+            name = str(entry.get("file_name") or "folder")
+            lines.append(f"[Attachment {name} — a folder cannot be fetched here]")
+        else:
+            files += _resource("file", entry)
     return "\n".join(lines).strip(), files
 
 
@@ -286,6 +309,18 @@ def _parse_bot_open_id(content: Any) -> str:
     return open_id.strip()
 
 
+def _upload_refused(kind: str, resp: Any) -> RuntimeError:
+    """The error a refused *kind* upload raises, naming the grant it lacked.
+
+    For the missing-scope code, the scope is named here whenever Feishu's own
+    message does not already name it, so the person learns which grant to add.
+    """
+    detail = f"Feishu {kind} upload error: code={resp.code} msg={resp.msg}"
+    if resp.code == _SCOPE_DENIED_CODE and _UPLOAD_SCOPE not in str(resp.msg or ""):
+        detail += f" (the app needs the {_UPLOAD_SCOPE} permission)"
+    return RuntimeError(detail)
+
+
 class LarkClient:
     """Feishu WebSocket + REST client.
 
@@ -295,7 +330,8 @@ class LarkClient:
     ``send_reply`` uses ``run_in_executor`` so it never blocks the loop.
 
     The official SDK stores its WebSocket event loop in a module global. The
-    gateway imports the SDK on its own running loop, so the receiver thread must
+    global is bound to whichever loop was current when the SDK was imported,
+    which is not the receiver's, so the receiver thread must
     replace that global with a dedicated loop and construct ``ws.Client`` there
     before calling ``start``. ``close()`` prefers a future public ``stop()``
     method and otherwise shuts down the current 1.x SDK through its async
@@ -340,8 +376,9 @@ class LarkClient:
                 .log_level(lark.LogLevel.WARNING)
                 .build()
             )
-            # Downloads get a client with a timeout (the reply client has none),
-            # so a stalled one frees its worker like the bot-info probe.
+            # Downloads and file_send uploads get a client with a timeout (the
+            # reply client has none), so a stalled one frees its worker like the
+            # bot-info probe.
             self._lark_files = (
                 lark.Client.builder()
                 .app_id(app_id)
@@ -362,9 +399,9 @@ class LarkClient:
         # ``run_in_executor`` caller in the gateway, so a burst of Feishu
         # replies would steal its threads.
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="feishu-rest")
-        # Downloads get their own two workers, so large files cannot hold up
-        # replies, and at most two SDK responses (each read whole into memory)
-        # exist at once.
+        # Downloads and file_send uploads get their own two workers, so large
+        # files cannot hold up replies, and at most two SDK responses (each read
+        # whole into memory) exist at once.
         self._download_executor = ThreadPoolExecutor(
             max_workers=2, thread_name_prefix="feishu-download"
         )
@@ -426,20 +463,29 @@ class LarkClient:
 
     def _sync_create(self, receive_id_type: str, receive_id: str, text: str) -> None:
         """Blocking REST create; call only from a worker thread."""
+        # ensure_ascii=False for the payload-size reason given in ``_sync_reply``.
+        content = json.dumps({"text": text}, ensure_ascii=False)
+        self._sync_post_create(receive_id_type, receive_id, "text", content)
+
+    def _sync_post_create(
+        self, receive_id_type: str, receive_id: str, msg_type: str, content: str
+    ) -> str:
+        """Blocking REST create of one *msg_type* message; returns its id ("" if unread).
+
+        Call only from a worker thread.
+        """
         from lark_oapi.api.im.v1 import (  # noqa: PLC0415
             CreateMessageRequest,
             CreateMessageRequestBody,
         )
 
-        # ensure_ascii=False for the payload-size reason given in ``_sync_reply``.
-        content = json.dumps({"text": text}, ensure_ascii=False)
         req = (
             CreateMessageRequest.builder()
             .receive_id_type(receive_id_type)
             .request_body(
                 CreateMessageRequestBody.builder()
                 .receive_id(receive_id)
-                .msg_type("text")
+                .msg_type(msg_type)
                 .content(content)
                 .build()
             )
@@ -448,6 +494,7 @@ class LarkClient:
         resp = self._lark.im.v1.message.create(req)
         if not resp.success():
             raise RuntimeError(f"Feishu send error: code={resp.code} msg={resp.msg}")
+        return str(getattr(getattr(resp, "data", None), "message_id", "") or "")
 
     def _sync_reply(self, message_id: str, text: str) -> None:
         """Blocking REST reply; call only from a worker thread."""
@@ -530,8 +577,87 @@ class LarkClient:
             return False
         return True
 
+    async def send_new_image(self, receive_id_type: str, receive_id: str, data: bytes) -> bool:
+        """Send *data* as a NEW image message to *receive_id*.  True on success.
+
+        The unprompted counterpart of :meth:`send_image_reply`, as
+        :meth:`send_new` is of :meth:`send_reply`: the same upload, then
+        ``im.v1.message.create`` with ``msg_type=image``. A refusal at either step
+        is logged and returned as False, never raised.
+        """
+        loop = asyncio.get_running_loop()
+        try:
+            await loop.run_in_executor(
+                self._executor, self._sync_image_create, receive_id_type, receive_id, data
+            )
+        except Exception as exc:
+            logger.error("Feishu image send failed (%s): %s", receive_id_type, exc)
+            return False
+        return True
+
+    def _sync_image_create(self, receive_id_type: str, receive_id: str, data: bytes) -> None:
+        """Blocking upload + new image message; call only from a worker thread."""
+        image_key = self._sync_upload_image(data)
+        self._sync_post_create(
+            receive_id_type, receive_id, "image", json.dumps({"image_key": image_key})
+        )
+
+    async def upload_new_file(
+        self, data: bytes, *, as_image: bool, file_name: str = "", file_type: str = "stream"
+    ) -> tuple[str, str]:
+        """Upload *data* for a NEW image or file message.  Returns ``(msg_type, content)``.
+
+        ``as_image`` uploads it the way :meth:`send_new_image` does
+        (``im.v1.image.create``, for ``msg_type=image``); otherwise through
+        ``im.v1.file.create`` under *file_name* and *file_type*, for
+        ``msg_type=file``. Nothing is sent: :meth:`send_uploaded_file` sends the
+        pair, so the caller can re-decide its recipient in between. Unlike
+        :meth:`send_new_image` a refusal RAISES, carrying Feishu's code and
+        message, so the caller can tell the person why the file did not arrive.
+        It runs on the file workers through the client with a timeout, so a
+        stalled file of up to 30 MB never holds a reply worker.
+        """
+        return await asyncio.get_running_loop().run_in_executor(
+            self._download_executor,
+            functools.partial(
+                self._sync_upload_new_file,
+                data,
+                as_image=as_image,
+                file_name=file_name,
+                file_type=file_type,
+            ),
+        )
+
+    def _sync_upload_new_file(
+        self, data: bytes, *, as_image: bool, file_name: str, file_type: str
+    ) -> tuple[str, str]:
+        """Blocking upload of an image or file message's resource; call only from a worker."""
+        if as_image:
+            image_key = self._sync_upload_image(data, self._lark_files)
+            return "image", json.dumps({"image_key": image_key})
+        return "file", json.dumps({"file_key": self._sync_upload_file(data, file_name, file_type)})
+
+    async def send_uploaded_file(
+        self, receive_id_type: str, receive_id: str, msg_type: str, content: str
+    ) -> str:
+        """Send what :meth:`upload_new_file` returned as a NEW message.  Returns its id.
+
+        A refusal RAISES; the id is "" when Feishu's answer carried none.
+        """
+        return await asyncio.get_running_loop().run_in_executor(
+            self._executor, self._sync_post_create, receive_id_type, receive_id, msg_type, content
+        )
+
     def _sync_image_reply(self, message_id: str, data: bytes) -> None:
         """Blocking upload + image reply; call only from a worker thread."""
+        image_key = self._sync_upload_image(data)
+        self._sync_post_reply(message_id, "image", json.dumps({"image_key": image_key}))
+
+    def _sync_upload_image(self, data: bytes, client: Any = None) -> str:
+        """Blocking ``im.v1.image.create``; returns the image_key or raises.
+
+        *client* is the reply client unless the caller passes another.
+        """
         from lark_oapi.api.im.v1 import (  # noqa: PLC0415
             CreateImageRequest,
             CreateImageRequestBody,
@@ -547,11 +673,35 @@ class LarkClient:
             )
             .build()
         )
-        resp = self._lark.im.v1.image.create(req)
+        resp = (client or self._lark).im.v1.image.create(req)
         image_key = getattr(resp.data, "image_key", "") if resp.success() else ""
         if not image_key:
-            raise RuntimeError(f"Feishu image upload error: code={resp.code} msg={resp.msg}")
-        self._sync_post_reply(message_id, "image", json.dumps({"image_key": image_key}))
+            raise _upload_refused("image", resp)
+        return str(image_key)
+
+    def _sync_upload_file(self, data: bytes, file_name: str, file_type: str) -> str:
+        """Blocking ``im.v1.file.create``; returns the file_key or raises."""
+        from lark_oapi.api.im.v1 import (  # noqa: PLC0415
+            CreateFileRequest,
+            CreateFileRequestBody,
+        )
+
+        req = (
+            CreateFileRequest.builder()
+            .request_body(
+                CreateFileRequestBody.builder()
+                .file_type(file_type)
+                .file_name(file_name)
+                .file(io.BytesIO(data))
+                .build()
+            )
+            .build()
+        )
+        resp = self._lark_files.im.v1.file.create(req)
+        file_key = getattr(resp.data, "file_key", "") if resp.success() else ""
+        if not file_key:
+            raise _upload_refused("file", resp)
+        return str(file_key)
 
     # -- Bot identity --------------------------------------------------------
 
@@ -765,8 +915,20 @@ class LarkClient:
         """
         loop = self._loop
         handler = self._on_message
+        # A closed client delivers nothing: an SDK receiver that outlived its
+        # close() (a reconnect it finished on its own) must not reach the
+        # dispatcher of a channel that was disabled or replaced.
+        if self._closed:
+            return
         if loop is not None and not loop.is_closed() and handler is not None:
-            asyncio.run_coroutine_threadsafe(handler(inbound), loop)
+
+            async def _run_if_open() -> None:
+                # Checked again on the loop: a delivery queued just before
+                # close() started must not run once the client is closed.
+                if not self._closed:
+                    await handler(inbound)
+
+            asyncio.run_coroutine_threadsafe(_run_if_open(), loop)
 
     # -- Lifecycle ----------------------------------------------------------
 
@@ -896,41 +1058,54 @@ class LarkClient:
         if identity_task is not None and not identity_task.done():
             identity_task.cancel()
         ws = self._ws_client
-        if ws is not None:
-            stop = getattr(ws, "stop", None)
-            if callable(stop):
-                # A future SDK may expose a synchronous stop. Keep it off the
-                # gateway loop because a wedged peer would otherwise freeze all
-                # tasks and make the caller's timeout ineffective.
+        try:
+            if ws is not None:
+                await self._stop_receiver(ws)
+        finally:
+            # Also when the caller's timeout cancels the wait above: the
+            # executors and the badge must still be released.
+            # Do not wait: an in-flight REST reply must not hold up shutdown.
+            self._executor.shutdown(wait=False)
+            self._download_executor.shutdown(wait=False)
+            # An intentional shutdown is still "not connected" — with no reason,
+            # because nothing failed.
+            self._notify_state(False, "")
+            logger.info("Feishu client closed")
+
+    async def _stop_receiver(self, ws: Any) -> None:
+        """Stop the SDK's receiver: its own ``stop`` when it has one, else its loop."""
+        stop = getattr(ws, "stop", None)
+        if callable(stop):
+            # A future SDK may expose a synchronous stop. Keep it off the
+            # gateway loop because a wedged peer would otherwise freeze all
+            # tasks and make the caller's timeout ineffective.
+            try:
+                await asyncio.get_running_loop().run_in_executor(self._executor, stop)
+            except Exception:
+                logger.debug("Feishu WS stop failed", exc_info=True)
+            return
+        ws_loop = self._ws_loop
+        if ws_loop is None or ws_loop.is_closed():
+            return
+        # lark-oapi 1.x exposes only the private async disconnect used by its own
+        # reconnect path. Disable reconnect before closing, then stop the loop that
+        # blocks in start().
+        if hasattr(ws, "_auto_reconnect"):
+            ws._auto_reconnect = False
+        disconnect = getattr(ws, "_disconnect", None)
+        try:
+            if callable(disconnect) and ws_loop.is_running():
+                future = asyncio.run_coroutine_threadsafe(disconnect(), ws_loop)
                 try:
-                    await asyncio.get_running_loop().run_in_executor(self._executor, stop)
+                    await asyncio.wrap_future(future)
                 except Exception:
-                    logger.debug("Feishu WS stop failed", exc_info=True)
-            else:
-                ws_loop = self._ws_loop
-                if ws_loop is not None and not ws_loop.is_closed():
-                    # lark-oapi 1.x exposes only the private async disconnect
-                    # used by its own reconnect path. Disable reconnect before
-                    # closing, then stop the loop that blocks in start().
-                    if hasattr(ws, "_auto_reconnect"):
-                        ws._auto_reconnect = False
-                    disconnect = getattr(ws, "_disconnect", None)
-                    if callable(disconnect) and ws_loop.is_running():
-                        future = asyncio.run_coroutine_threadsafe(disconnect(), ws_loop)
-                        try:
-                            await asyncio.wrap_future(future)
-                        except Exception:
-                            logger.debug("Feishu WS disconnect failed", exc_info=True)
-                    try:
-                        ws_loop.call_soon_threadsafe(ws_loop.stop)
-                    except RuntimeError:
-                        # The disconnect may make a future SDK return from
-                        # start() and close the loop before this signal lands.
-                        pass
-        # Do not wait: an in-flight REST reply must not hold up shutdown.
-        self._executor.shutdown(wait=False)
-        self._download_executor.shutdown(wait=False)
-        # An intentional shutdown is still "not connected" — with no reason,
-        # because nothing failed.
-        self._notify_state(False, "")
-        logger.info("Feishu client closed")
+                    logger.debug("Feishu WS disconnect failed", exc_info=True)
+        finally:
+            # Also when the wait is cancelled: a loop left running reconnects
+            # on its own once the network is back.
+            try:
+                ws_loop.call_soon_threadsafe(ws_loop.stop)
+            except RuntimeError:
+                # The disconnect may make a future SDK return from start() and
+                # close the loop before this signal lands.
+                pass

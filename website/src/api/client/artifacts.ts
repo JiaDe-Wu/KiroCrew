@@ -27,7 +27,9 @@ export interface AppPublishProvider {
 /** What `GET /api/deploy/list` answers: every public-web site, read live from the
  *  AWS accounts' resource tags. `configured: false` means no AWS profile is
  *  registered, so there is nothing to list; `profile_errors` names the profiles
- *  whose account could not be read. `error` is set when the listing could not
+ *  whose account could not be read, at most ten `<profile>: <reason>` entries,
+ *  and when more failed a last entry saying how many more failing profiles are
+ *  not listed. `error` is set when the listing could not
  *  run on this host at all (deploy is unsupported on native Windows): the
  *  answer is still HTTP 200, with no sites and `configured: false`. */
 export interface DeploySitesResponse {
@@ -35,6 +37,11 @@ export interface DeploySitesResponse {
   configured: boolean
   profile_errors?: string[]
   error?: string
+}
+
+/** Where a markdown or text artifact downloads as a Word file: the live text, or the numbered `version`. */
+export function artifactDocxUrl(slug: string, version?: number | null): string {
+  return `/api/artifacts/${encodeURIComponent(slug)}/docx${version ? `?version=${version}` : ''}`
 }
 
 export function createArtifactsEndpoints({ get, post, del, patch, j, jfetch: fetch, checkSessionExpired, removeAuthBanner }: ClientTransport) {
@@ -66,6 +73,12 @@ export function createArtifactsEndpoints({ get, post, del, patch, j, jfetch: fet
       get(`/api/artifacts/${encodeURIComponent(slug)}/versions/${version}`).then(j),
     artifactVersions: (slug: string) =>
       get(`/api/artifacts/${encodeURIComponent(slug)}/versions`).then(j),
+    artifactDocx: async (slug: string, version?: number | null) => {
+      const r = await get(artifactDocxUrl(slug, version))
+      checkSessionExpired(r)
+      if (r.ok) { removeAuthBanner(); return r.blob() }
+      throw await toApiError(r)
+    },
     artifactEvents: (slug: string) =>
       get(`/api/artifacts/${encodeURIComponent(slug)}/events`).then(j),
     /** Record a `referenced` breadcrumb so a chat session that merely OPENED an
@@ -223,8 +236,10 @@ export function createArtifactsEndpoints({ get, post, del, patch, j, jfetch: fet
     overwriteRemote: (slug: string) =>
       post(`/api/artifacts/${encodeURIComponent(slug)}/overwrite-remote`, {}).then(j),
     // Artifact comments (durable, local per-slug store)
+    // include_app_comments: this client labels a comment an app wrote (from_app)
+    // and never submits it to a chat; without the flag the gateway leaves them out.
     artifactComments: (slug: string) =>
-      get(`/api/artifacts/${encodeURIComponent(slug)}/comments`).then(j),
+      get(`/api/artifacts/${encodeURIComponent(slug)}/comments?include_app_comments=1`).then(j),
     postArtifactComment: (slug: string, body: { text: string; scope?: string; anchor?: object; is_agent?: boolean; author?: string }) =>
       post(`/api/artifacts/${encodeURIComponent(slug)}/comments`, body).then(j),
     replyArtifactComment: (slug: string, commentId: string, body: { text: string; is_agent?: boolean; author?: string }) =>
@@ -253,11 +268,15 @@ export function createArtifactsEndpoints({ get, post, del, patch, j, jfetch: fet
       providerName: string,
       visibility: 'PRIVATE' | 'SHARED' | 'PUBLIC' = 'PUBLIC',
       sharedWith: string[] = [],
+      // Days, `null` for no expiry, or `undefined` to leave the key out so the
+      // destination applies its own default.
+      expiresInDays?: number | null,
     ) => {
       const r = await post(`/api/artifacts/${encodeURIComponent(slug)}/publish`, {
         visibility,
         shared_with: sharedWith,
         provider: providerName,
+        ...(expiresInDays === undefined ? {} : { expires_in_days: expiresInDays }),
       })
       checkSessionExpired(r)
       if (r.ok) { removeAuthBanner(); return r.json() }

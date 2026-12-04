@@ -666,7 +666,7 @@ class TestPolicySignatureTrustRoot:
         assert adm._DEFAULT_POLICY_BODY["require_policy_signature"] is False
 
     def test_non_string_trust_keys_are_dropped_not_stringified(self):
-        # GPT finding: a blanket str(v) turned a malformed entry into a PREDICTABLE
+        # A blanket str(v) turned a malformed entry into a PREDICTABLE
         # signing secret — {"fleet": null} became the literal key "None", so anyone
         # guessing that a fleet left a null could forge a signature that verifies
         # for that issuer (mutation-confirmed). An empty string is the same hazard.
@@ -926,7 +926,7 @@ class TestStrictBooleanFlagCoercion:
             AdmissionPolicy.from_dict(
                 {"require_signature": True, "require_policy_signature": False}
             )
-        assert not caplog.records
+        assert not [r for r in caplog.records if r.name == "kiro_crew.platform.admission"]
 
 
 class TestNonAsciiSignature:

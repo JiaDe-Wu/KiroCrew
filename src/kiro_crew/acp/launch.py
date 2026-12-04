@@ -24,9 +24,9 @@ that rebinds ``kiro_crew.acp.client.wrap_argv`` (or the runtime's) reaching the
 launch it drives, and it is the seam a test of this module fills with fakes.
 
 The rest of this module is what several per-process hosts share before the tail:
-the Node-adapter resolution ladder (claude-agent-acp, codex-acp, pi-acp), the
-self-served binary ladder (opencode, goose, DeepSeek Harness), the per-gateway
-resolution caches' generation fence, the enforced-host credential-mask preflight,
+the Node-adapter resolution ladder (claude-agent-acp, codex-acp, pi-acp) and the
+reader of such an adapter's npm manifest version, the self-served binary ladder
+(opencode, goose, DeepSeek Harness), the per-gateway resolution caches' generation fence, the enforced-host credential-mask preflight,
 and the plumbing of a host's read-back child. A host's own knowledge lives in its
 adapter module under :mod:`kiro_crew.acp.harness`; nothing here names one host.
 """
@@ -34,7 +34,9 @@ adapter module under :mod:`kiro_crew.acp.harness`; nothing here names one host.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import functools
+import json
 import logging
 import os
 import re
@@ -46,12 +48,33 @@ from types import ModuleType
 from typing import Any, Awaitable, Callable, Iterator, Mapping, Protocol, Sequence
 
 from kiro_crew import acp_tool_gate, platform_compat
+from kiro_crew.acp.spawn_blocked import SPAWN_BLOCKED_BINARY_ATTR, is_windows_spawn_blocked
 from kiro_crew.acp.transport_errors import AcpError, AcpToolGateUnroutable
 from kiro_crew.acp.transport_framing import _STDOUT_BUFFER_LIMIT
 from kiro_crew.agent_sdk.backends import launch_for
 from kiro_crew.constants import KIROCREW_SPAWNED_ENV, KIROCREW_SPAWNED_VALUE
-from kiro_crew.env import append_mcp_path_dirs, describe_search_path, mise_data_dir
-from kiro_crew.sandbox import RLIMIT_PROFILE_SESSION_HOST, ssh_auth_sock_consent_notice
+from kiro_crew.env import (
+    _validated_bin_dir,
+    append_mcp_path_dirs,
+    describe_search_path,
+    mise_data_dir,
+)
+from kiro_crew.mcp_gateway.runtime_confinement import stricter_tier
+from kiro_crew.platform.interfaces import SpawnIdentity
+
+# Re-exported: the launcher was these helpers' first home, and their callers and
+# tests still import them from here (``acp.kas_app_identity`` reads the port gate).
+# They live in port_resolution now so the MCP gateway daemon can apply them
+# without importing the launcher.
+from kiro_crew.port_resolution import _well_formed_port, drop_foreign_inherited_port  # noqa: F401
+from kiro_crew.sandbox import (
+    RLIMIT_PROFILE_SESSION_HOST,
+    RLIMIT_PROFILE_UNBOUNDED_SESSION_HOST,
+    RLIMIT_PROFILE_UNWEIGHTED_SESSION_HOST,
+    kiro_internal_sandbox_enabled,
+    shielded_prepare_off_loop,
+    ssh_auth_sock_consent_notice,
+)
 
 # The client's logger name, because the helpers below were the client's and every
 # log line they emit has always been filed there. The launch tail itself logs under
@@ -423,6 +446,67 @@ def _vendored_adapter_entry(
     return None
 
 
+def _volta_package_manifests(shim: str, package: str) -> list[Path]:
+    """Where *package*'s ``package.json`` sits when *shim* is a Volta shim for it.
+
+    Volta keeps its shims in its own ``bin`` folder and installs a global package
+    into an npm prefix beside it, ``tools/image/packages/<package>``, in npm's
+    Windows (``node_modules``) or POSIX (``lib/node_modules``) layout. Taken from
+    the shim's own folder, unresolved: a POSIX shim links to Volta's ``volta-shim``,
+    which need not live in the Volta home. Empty when *shim* is not in a ``bin``
+    folder. Pure (no file is read).
+    """
+    shims = Path(shim).parent
+    if shims.name != "bin":
+        return []
+    image = shims.parent / "tools" / "image" / "packages" / package
+    return [
+        image / "node_modules" / package / "package.json",
+        image / "lib" / "node_modules" / package / "package.json",
+    ]
+
+
+def _node_adapter_manifest_version(argv: list[str], package: str) -> str:
+    """The ``version`` in the npm manifest of *package* that *argv* runs, or ``""``.
+
+    One reader for the Node adapters whose version is read off disk, never by
+    running the adapter, which enters stdio-server mode on any argv. Each argv
+    element that is a file is followed to its real path. The manifest is looked for
+    in a Windows ``.cmd`` shim's ``node_modules`` (the npm prefix, or beside the
+    package from ``node_modules/.bin``), in the Volta package image when the last
+    element (the adapter's entry) is a Volta shim, and in the four directories above
+    the element. Only a manifest named *package* counts, so a wrapper script or an
+    override that names some other file answers ``""``. Blocking (small file reads).
+    """
+    for element in argv:
+        try:
+            here = Path(os.path.realpath(element))
+        except (OSError, ValueError):
+            continue
+        if not here.is_file():
+            continue
+        shim_roots = [here.parent / "node_modules"]
+        if here.parent.name == ".bin":
+            shim_roots.append(here.parent.parent)
+        candidates = [root / package / "package.json" for root in shim_roots]
+        # Not for a ``node`` before the entry: a Volta ``node`` shim sits in Volta's
+        # ``bin`` too, and that image can hold a copy other than the entry argv runs.
+        if element == argv[-1]:
+            candidates += _volta_package_manifests(element, package)
+        candidates += [d / "package.json" for d in list(here.parents)[:4]]
+        for manifest in candidates:
+            try:
+                if manifest.stat().st_size > 1 << 20:
+                    continue
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+            except (OSError, ValueError, RecursionError):
+                continue
+            if isinstance(data, dict) and data.get("name") == package:
+                version = data.get("version")
+                return version.strip() if isinstance(version, str) else ""
+    return ""
+
+
 # ── The per-gateway resolution caches' generation fence, and the self-served ladder ──
 
 
@@ -470,9 +554,11 @@ def _resolve_self_served_bin(backend: str) -> tuple[str | None, str]:
     """Find *backend*'s own executable and the PATH searched for it.
 
     Three rungs, the plain-binary ladder: explicit override, then mise, then the
-    augmented PATH. No ``node_modules`` rung and no node resolution, because every
-    harness this serves is a binary that speaks ACP itself rather than a Node entry
-    script -- which is exactly what membership in ``ACP_BACKEND_LAUNCH`` asserts.
+    augmented PATH with the record's ``install_dirs`` behind it, so an install made
+    while the gateway runs resolves on the next probe. No ``node_modules`` rung and no
+    node resolution, because every harness this serves is a binary that speaks ACP
+    itself rather than a Node entry script -- which is exactly what membership in
+    ``ACP_BACKEND_LAUNCH`` asserts.
 
     The binary name and the override variable come from that record, so a harness is
     resolved by its row rather than by a function of its own.
@@ -487,7 +573,14 @@ def _resolve_self_served_bin(backend: str) -> tuple[str | None, str]:
     from kiro_crew.acp.client import _mise_which, augmented_path
 
     launch = launch_for(backend)
-    search_path = augmented_path(os.environ.get("PATH", ""))
+    home = os.path.expanduser("~")
+    # Absolute-only, so a home that does not expand adds no cwd-relative entry.
+    install_dirs = [
+        _validated_bin_dir(os.path.normpath(d.format(home=home))) for d in launch.install_dirs
+    ]
+    search_path = os.pathsep.join(
+        p for p in (augmented_path(os.environ.get("PATH", "")), *install_dirs) if p
+    )
 
     override = os.environ.get(launch.bin_env_var)
     if override and platform_compat.is_executable_file(override):
@@ -573,6 +666,131 @@ async def _run_preflight_bounded(
             "slow filesystem). The adapter is not started without its mask; retry "
             "once the disk responds."
         ) from None
+
+
+# ── The Windows harness mask ──
+
+
+def _windows_mask_argv(
+    backend: str,
+    argv: list[str],
+    mode: str,
+    hidden: tuple[str, ...],
+    expose: tuple[str, ...],
+    write: tuple[str, ...],
+    grant: tuple[str, ...],
+    project: str,
+) -> tuple[list[str], str | None] | None:
+    """The Windows-mask launcher argv for one child of *backend*, or ``None``.
+
+    ``None`` whenever the Windows harness mask is not what masks this harness here
+    (``tool_gate.windows_mask_state``): off Windows, an unlisted harness, or a host
+    where a sandbox backend applies the mask itself. Blocking.
+    """
+    from kiro_crew import sandbox_windows
+    from kiro_crew.agent_sdk import tool_gate
+
+    state = tool_gate.windows_mask_state(backend, mode)
+    if state is None:
+        return None
+    return sandbox_windows.mask_argv(
+        argv,
+        mode=mode,
+        hidden=tool_gate.windows_mask_hidden(hidden),
+        expose=tool_gate.windows_mask_expose_files(backend, hidden, expose),
+        state=state,
+        other_state=tool_gate.windows_mask_other_state(backend),
+        write=write,
+        grant=grant,
+        project=project,
+    )
+
+
+async def wrap_harness_child(
+    wrap: Callable[..., Awaitable[tuple[list[str], str | None]]],
+    backend: str,
+    argv: list[str],
+    *,
+    mode: str,
+    write: tuple[str, ...] = (),
+    grant: tuple[str, ...] = (),
+    project: str = "",
+    **options: Any,
+) -> tuple[list[str], str | None]:
+    """Wrap one child of a harness the Windows harness mask covers.
+
+    Called by that harness's own adapter for every child it starts: the session host
+    (:func:`wrap_harness_session`, its ``SpawnPlan.wrap_child``), and the version and
+    read-back children it starts before it. On native Windows the child is started
+    through the mask's launcher (``sandbox_windows.mask_argv``), with *write* and
+    *grant* naming the session's own folders and *project* the folder it works in.
+    Everywhere else this is exactly ``wrap(argv, mode=mode, **options)``.
+
+    One function decides, so an adapter cannot mask its session and leave the child
+    it starts first unmasked. A caller that hands over no hidden path does not reach
+    the plain wrap either: the launcher refuses a plan that hides nothing. No other
+    host's spawn comes through here.
+    """
+    hidden = tuple(options.get("extra_hidden_dirs", ()))
+    if platform_compat.IS_WINDOWS:
+
+        def prepare() -> tuple[list[str], dict[str, str], str | None]:
+            masked = _windows_mask_argv(
+                backend,
+                list(argv),
+                mode,
+                hidden,
+                tuple(options.get("extra_expose_files", ())),
+                write,
+                grant,
+                project,
+            )
+            return ([], {}, None) if masked is None else (masked[0], {}, masked[1])
+
+        # Shielded: the worker writes the plan, and a plan left behind by a cancelled
+        # start would keep its exposed files readable to every other masked harness.
+        masked_argv, _env, plan = await shielded_prepare_off_loop(prepare)
+        if plan is not None:
+            return masked_argv, plan
+    return await wrap(argv, mode=mode, **options)
+
+
+def wrap_harness_session(
+    backend: str,
+    wrap: Callable[..., Awaitable[tuple[list[str], str | None]]],
+    argv: list[str],
+    *,
+    mode: str,
+    **options: Any,
+) -> Awaitable[tuple[list[str], str | None]]:
+    """The session child of *backend*, through :func:`wrap_harness_child`.
+
+    An adapter the Windows harness mask covers hands this over, bound to its backend,
+    as its ``SpawnPlan.wrap_child``. The folders the launcher labels are read off what
+    the launch tail hands every wrap: the session's own folder, and the scratch
+    windows made for this process.
+    """
+    project = str(options.get("project_folder") or "")
+    scratch = tuple(options.get("extra_private_dirs", ()))
+    return wrap_harness_child(
+        wrap,
+        backend,
+        argv,
+        mode=mode,
+        # A Low-integrity child writes only where a folder is labelled for it. The
+        # scratch windows are folders Kiro Crew made, which an elevated gateway
+        # creates for administrators only.
+        write=tuple(p for p in (project, *scratch) if p),
+        grant=scratch,
+        project=project,
+        **options,
+    )
+
+
+def _wrap_as_is(
+    wrap: Callable[..., Awaitable[tuple[list[str], str | None]]], argv: list[str], **options: Any
+) -> Awaitable[tuple[list[str], str | None]]:
+    return wrap(argv, **options)
 
 
 # ── A host's read-back child ──
@@ -810,6 +1028,8 @@ class LaunchHost(Protocol):
     _sandbox_cleanup: str | None
     _sandbox_wrapped_by_crew: bool
     _sandbox_hidden_dirs: tuple[str, ...]
+    _spawn_sandbox_tier: str
+    _ssh_auth_sock_forwarded: bool
     _child_env_names: frozenset[str]
     _spawn_work_dir: str
     _bound_workspace_fd: int | None
@@ -852,7 +1072,7 @@ class LaunchTools:
     agent_env_overlay: Callable[[], dict[str, str]] = field(default=dict)
     #: ``sandbox.ssh_auth_sock_consent_notice``; blocking (tier floor + consent
     #: leaf), run off-loop. Diagnostic only: the forward verdict is
-    #: ``forward_ssh_auth_sock``'s.
+    #: ``forward_ssh_auth_sock``'s, as the sandbox wrap re-judged it.
     ssh_auth_sock_consent_notice: Callable[[str, str, tuple[str, ...]], str] = field(
         default=ssh_auth_sock_consent_notice
     )
@@ -860,6 +1080,9 @@ class LaunchTools:
     remember_namespace_launcher: Callable[[int, Sequence[str], str | None], None] = field(
         default_factory=lambda: _remember_namespace_launcher
     )
+    #: The tier ``wrap_argv`` applies for a mode (``_effective_tier``); blocking
+    #: (the governance floor), run off-loop.
+    effective_sandbox_tier: Callable[[str], str] = field(default_factory=lambda: _effective_tier)
 
 
 def _remember_namespace_launcher(
@@ -912,14 +1135,112 @@ class LaunchRequest:
     pod_home_remap: bool = False
     #: The runtime allocates scratch through its guarded hop; the client never has.
     guard_scratch_hops: bool = False
+    #: A frozen SSH_AUTH_SOCK-forward request the caller resolved earlier (the
+    #: chat-sharing placement keys on it before it spawns). ``None`` means resolve
+    #: it here via ``tools.forward_ssh_auth_sock`` like every other launch.
+    forward_ssh_auth_sock_override: bool | None = None
     env_after_scrub: Callable[[dict[str, str]], None] = field(default=_no_env_step)
     env_after_marker: Callable[[dict[str, str]], None] = field(default=_no_env_step)
     env_after_scratch: Callable[[dict[str, str]], None] = field(default=_no_env_step)
     scope_argv: Callable[[list[str]], tuple[list[str], str]] = field(default=_unscoped)
+    #: How the child's argv reaches the sandbox wrap (``SpawnPlan.wrap_child``). The
+    #: default hands the wrap its arguments as they are.
+    wrap_child: Callable[..., Awaitable[tuple[list[str], str | None]]] = field(default=_wrap_as_is)
     #: ``agent.env`` as the driver already read it for this spawn, or ``None`` to
     #: read it here. A driver whose harness verifies its config before the spawn
     #: passes the snapshot that verification used, so both see the same values.
     agent_env: Mapping[str, str] | None = None
+    #: Who this process is spawned for, as the edition's ``SandboxPolicy.session_masks``
+    #: is asked (:func:`resolve_session_masks`). The default names no session.
+    identity: SpawnIdentity = field(default_factory=SpawnIdentity)
+
+
+class SessionMaskRefused(RuntimeError):
+    """The edition asked for session masks this spawn cannot honour, so nothing starts."""
+
+
+def resolve_session_masks(
+    identity: SpawnIdentity, mode: str, harness_hidden: tuple[str, ...] = ()
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The edition's ``(hidden_dirs, readonly_dirs)`` for the process spawned for *identity*.
+
+    Blocking: the edition may read the filesystem, and whether the tier applies a mask
+    is a backend probe. Fails closed. An edition that raises, or names a hidden path
+    that is not absolute or does not exist, refuses the spawn rather than starting it
+    with less hidden than it asked for. The edition creates its folders before spawning:
+    a Linux bind mask cannot hide a name created later. A non-empty answer on a tier
+    that would drop every mask (``off``, or no sandbox backend) is also refused. All
+    paths and containment checks use canonical spellings, so symlinked layouts work
+    on Seatbelt too. A read-only directory outside the session's hidden ones, or
+    overlapping a harness mask, is dropped because it would widen the sandbox, not narrow
+    a mask.
+    A companion that predates the method has asked for nothing.
+    """
+    from kiro_crew.platform.context import PlatformCompositionError, current_context
+    from kiro_crew.sandbox import credential_mask_applies
+
+    ask = getattr(current_context().sandbox, "session_masks", None)
+    if ask is None:
+        return (), ()
+    try:
+        masks = ask(identity)
+        hidden_in, readonly_in = tuple(masks.hidden_dirs), tuple(masks.readonly_dirs)
+    except PlatformCompositionError:
+        raise
+    except Exception as exc:
+        raise SessionMaskRefused(
+            "the sandbox policy could not say what to hide from this session, so it "
+            "was not started"
+        ) from exc
+    if not all(isinstance(p, str) and os.path.isabs(p) for p in hidden_in):
+        raise SessionMaskRefused(
+            "the sandbox policy named a hidden path for this session that is not "
+            "absolute, so it was not started"
+        )
+    if not all(os.path.lexists(p) for p in hidden_in):
+        raise SessionMaskRefused(
+            "the sandbox policy named a hidden path for this session that does not "
+            "exist, so it was not started; create its folders before spawning"
+        )
+    hidden = tuple(dict.fromkeys(os.path.realpath(p) for p in hidden_in))
+    if not all(os.path.lexists(p) for p in hidden):
+        raise SessionMaskRefused(
+            "the sandbox policy named a hidden path for this session whose target does "
+            "not exist, so it was not started; create its folders before spawning"
+        )
+    harness_masks = tuple(os.path.realpath(p) for p in harness_hidden)
+    readonly = []
+    for raw in readonly_in:
+        path = (
+            os.path.realpath(raw)
+            if isinstance(raw, str) and os.path.isabs(raw) and os.path.lexists(raw)
+            else ""
+        )
+        if (
+            path
+            and os.path.lexists(path)
+            and any(path.startswith(h.rstrip(os.sep) + os.sep) for h in hidden)
+            and not any(
+                path == h
+                or path.startswith(h.rstrip(os.sep) + os.sep)
+                or h.startswith(path.rstrip(os.sep) + os.sep)
+                for h in harness_masks
+            )
+        ):
+            readonly.append(path)
+        else:
+            logger.warning(
+                "not re-exposing %r for this session: it is not an existing directory "
+                "inside the session's mask without overlapping a harness mask",
+                raw,
+            )
+    if hidden and not credential_mask_applies(mode):
+        raise SessionMaskRefused(
+            "this session must run with some folders hidden, but its sandbox cannot hide "
+            "them (agent.sandbox is 'off', this host has no sandbox backend, or the "
+            "gateway already runs inside a Kiro Crew sandbox), so it was not started"
+        )
+    return hidden, tuple(dict.fromkeys(readonly))
 
 
 @dataclass(frozen=True)
@@ -973,47 +1294,6 @@ async def _note_ssh_auth_sock_withheld(
     tools.logger.warning("%s", notice)
 
 
-def _well_formed_port(value: str) -> bool:
-    """1-5 ASCII decimal digits naming a port in 1..65535 (the KAS projection's gate)."""
-    return 1 <= len(value) <= 5 and value.isascii() and value.isdecimal() and 0 < int(value) < 65536
-
-
-def drop_foreign_inherited_port(env: dict[str, str]) -> None:
-    """Remove an inherited ``KIROCREW_PORT`` that names a gateway other than this one.
-
-    A gateway started from a shell that already exports ``KIROCREW_PORT`` (an
-    agent shell of ANOTHER gateway carries one) keeps that value in its own
-    environment beside the ``KIROCREW_BOUND_PORT`` its listener exports
-    (``dashboard.server_runtime.listener._export_bound_port``). Every child it
-    spawns -- the agent CLI and the managed MCP servers that CLI starts --
-    inherits both, and ``port_resolution.resolve_client_port_src`` reads
-    ``KIROCREW_PORT`` first. The child then dials the OTHER gateway with THIS
-    gateway's credential and every tool call fails ``internal_auth_mismatch``.
-
-    Dropping the foreign value, rather than overwriting it with the bound port,
-    is deliberate: the listener keeps the two variables apart so the transient
-    bound port is never written under the operator-intent name (which
-    ``service_environment()`` would bake into a unit file), and nothing here is
-    persisted -- it shapes one child's environment at spawn time. With the
-    foreign value gone the child's chain falls to ``KIROCREW_BOUND_PORT``, the
-    gateway that spawned it.
-
-    A no-op when no well-formed bound port is exported (nothing to prove the
-    inherited value foreign) or when the inherited value already equals it (the
-    operator's own ``KIROCREW_PORT`` that this gateway bound). Mutates *env*.
-    """
-    bound = env.get("KIROCREW_BOUND_PORT", "")
-    if not _well_formed_port(bound):
-        return
-    inherited = env.get("KIROCREW_PORT")
-    if inherited is None:
-        return
-    value = inherited.strip()
-    if value.isascii() and value.isdecimal() and int(value) == int(bound):
-        return
-    env.pop("KIROCREW_PORT", None)
-
-
 def process_directory(host: LaunchHost) -> tuple[str, int | None]:
     """The directory the host process is created in, and the descriptor that enters it.
 
@@ -1031,6 +1311,16 @@ def process_directory(host: LaunchHost) -> tuple[str, int | None]:
     if process_cwd and not _launcher_enters_exec_cwd(host):
         return process_cwd, None
     return host._spawn_work_dir, host._bound_workspace_fd
+
+
+def _effective_tier(mode: str) -> str:
+    """The tier ``wrap_argv`` applies for *mode*, or ``"strict"`` when it cannot be read."""
+    from kiro_crew.sandbox_tiers import effective_sandbox_mode
+
+    try:
+        return effective_sandbox_mode(mode)
+    except Exception:  # fail closed: an unreadable floor records the strictest tier
+        return "strict"
 
 
 def exec_cwd_options(host: LaunchHost) -> dict[str, str]:
@@ -1083,6 +1373,34 @@ async def launch(host: LaunchHost, request: LaunchRequest, tools: LaunchTools) -
         )
     )
     spawned_binary = argv[0] if argv else None
+    # The edition's masks for the session this process is spawned for join the
+    # harness's own, so every reader below -- the SSH forward verdict, the wrap, the
+    # recorded mask set a sandbox-refusal diagnosis re-runs -- sees one mask list.
+    # Resolved before anything is allocated: a refusal here leaves nothing to reclaim.
+    session_hidden, session_readonly = await asyncio.to_thread(
+        resolve_session_masks,
+        request.identity,
+        request.sandbox_mode,
+        tuple(request.extra_hidden_dirs),
+    )
+    if (
+        session_hidden
+        and sys.platform == "darwin"
+        and delegate_internal_sandbox
+        and await asyncio.to_thread(kiro_internal_sandbox_enabled)
+    ):
+        # kiro-cli's sandbox cannot initialize inside Crew's Seatbelt.
+        raise SessionMaskRefused(
+            "this session must run with some folders hidden, which needs Kiro Crew's "
+            "sandbox, but kiro-cli's own sandbox is on and the two cannot nest; turn "
+            "kiro-cli's sandbox off so Kiro Crew's sandbox owns isolation, then start "
+            "the session again"
+        )
+    if session_hidden:
+        request = dataclasses.replace(
+            request,
+            extra_hidden_dirs=tuple(dict.fromkeys((*request.extra_hidden_dirs, *session_hidden))),
+        )
     # Per-process scratch containment. Allocated BEFORE the sandbox is built:
     # the scratch ROOT is masked for every sandboxed process
     # (``sandbox._CREW_HIDDEN_LEAVES``), so this child's own directory is
@@ -1126,27 +1444,48 @@ async def launch(host: LaunchHost, request: LaunchRequest, tools: LaunchTools) -
     scratch_window = (*scratch_window, *request.extra_private_dirs)
     # Resolve the SSH_AUTH_SOCK forward OFF the event loop (the governance
     # floor and the consent leaf are filesystem reads) ONCE, then pass the
-    # resolved boolean into both the sandbox wrap below and the parent-side
-    # scrub further down, so neither reads config synchronously on the loop.
-    # The tier and this spawn's credential mask decide whether ~/.ssh is
-    # readable to the child, which is what makes the forward a default rather
-    # than a consent. Scoped to this agent spawn: generic launchers default the
-    # flag off and keep scrubbing the socket.
-    forward_ssh_auth_sock = await asyncio.to_thread(
-        tools.forward_ssh_auth_sock, request.sandbox_mode, tuple(request.extra_hidden_dirs)
-    )
-    argv, host._sandbox_cleanup = await tools.wrap_argv_async(
+    # resolved boolean into the sandbox wrap below, so nothing reads config
+    # synchronously on the loop. The wrap re-judges it on the tier it applies
+    # and appends the verdict it applied, which the parent-side scrub and the
+    # host record further down use. The tier and this spawn's credential mask
+    # decide whether ~/.ssh is readable to the child, which is what makes the
+    # forward a default rather than a consent. Scoped to this agent spawn:
+    # generic launchers default the flag off and keep scrubbing the socket.
+    #
+    # A frozen request (the chat-sharing placement, which read the consent
+    # before it keyed on it) is used as the request; the wrap still judges it on
+    # the tier it applies. Every other caller resolves it here.
+    if request.forward_ssh_auth_sock_override is not None:
+        forward_ssh_auth_sock = request.forward_ssh_auth_sock_override
+    else:
+        forward_ssh_auth_sock = await asyncio.to_thread(
+            tools.forward_ssh_auth_sock, request.sandbox_mode, tuple(request.extra_hidden_dirs)
+        )
+    forward_applied = [forward_ssh_auth_sock]
+    # The tier this process is wrapped at, for the MCP gateway's confinement
+    # check (``runtime_confinement.confinement_mode``). Read on both sides of the
+    # wrap, which reads the governance floor itself, keeping the stricter, so a
+    # floor change racing the wrap cannot record a tier looser than the one it
+    # applied.
+    tier_before = await asyncio.to_thread(tools.effective_sandbox_tier, request.sandbox_mode)
+    argv, host._sandbox_cleanup = await request.wrap_child(
+        tools.wrap_argv_async,
         argv,
         mode=request.sandbox_mode,
         strip_python_env=True,
         forward_ssh_auth_sock=forward_ssh_auth_sock,
+        forward_ssh_auth_sock_out=forward_applied,
         # Credential homes the standard tier exposes for kiro-cli's sake and that
         # an enforced host has no claim on. Empty for every harness this core does
         # not enforce, so their spawn arguments are unchanged.
         extra_hidden_dirs=request.extra_hidden_dirs,
         extra_private_dirs=scratch_window,
+        extra_readonly_windows=session_readonly,
         extra_expose_files=request.extra_expose_files,
         **exec_cwd_options(host),
+        # The session's own folder: its project MCP files are sealed read-only, so
+        # only a ``request_server`` card adds a server there.
+        project_folder=str(getattr(host, "_spawn_work_dir", "") or ""),
         is_kiro_cli=delegate_internal_sandbox,
         _prepare=tools.wrap_argv,
     )
@@ -1157,8 +1496,27 @@ async def launch(host: LaunchHost, request: LaunchRequest, tools: LaunchTools) -
     # refusal has to name the layer to turn off; the cgroup scope below prepends
     # its own tokens, so the read happens before it.
     host._sandbox_wrapped_by_crew = tools.wrapped_by_crew_sandbox(argv)
+    if session_hidden and not host._sandbox_wrapped_by_crew:
+        # The governance floor can move between resolution and the wrap; only the
+        # returned argv proves that this spawn kept the masks it requires.
+        host._discard_sandbox_cleanup()
+        raise SessionMaskRefused(
+            "this session must run with some folders hidden, but its sandbox wrap did "
+            "not apply Kiro Crew's sandbox, so it was not started"
+        )
+    # Guarded: the wrap above allocated the sandbox temp file, so a cancellation
+    # here must not orphan it.
+    tier_after = await host._to_thread_guarding_sandbox(
+        tools.effective_sandbox_tier, request.sandbox_mode
+    )
+    host._spawn_sandbox_tier = stricter_tier(tier_before, tier_after)
     sandbox_wrapped_argv = tuple(argv)
     host._sandbox_hidden_dirs = tuple(request.extra_hidden_dirs)
+    # The verdict this child's environment is built with -- the wrap's own, so a
+    # socket the wrap dropped stays dropped -- so a server the engine starts later
+    # is judged on it, not on a later config or floor.
+    forward_ssh_auth_sock = forward_applied[-1]
+    host._ssh_auth_sock_forwarded = forward_ssh_auth_sock
     # cgroup v2 scope (OUTERMOST): bound this agent + all its MCP-server / tool
     # descendants with pids.max (fork bomb) + memory.max (RSS balloon). No-op +
     # loud warning where cgroup delegation is unavailable. --scope execs into the
@@ -1166,7 +1524,19 @@ async def launch(host: LaunchHost, request: LaunchRequest, tools: LaunchTools) -
     # the first call probes /proc + /sys and the config read touches the config
     # dir. Guarded: the wrap above allocated the sandbox temp file, so a
     # cancellation here must not orphan it.
+    unscoped_argv = argv
     argv = await host._to_thread_guarding_sandbox(tools.cgroup_scope_argv, argv)
+    # No scope means no memory.max over this tree, so the host OOM killer is its
+    # only ceiling: bias the tree so that killer takes an agent, not the gateway.
+    # A scope without CPUWeight (cpu controller not delegated) sets no CPU share,
+    # so that tree is lowered by nice instead, like an unscoped one.
+    scope_prefix = argv[: len(argv) - len(unscoped_argv)]
+    if argv == unscoped_argv:
+        session_host_profile = RLIMIT_PROFILE_UNBOUNDED_SESSION_HOST
+    elif any(arg.startswith("CPUWeight=") for arg in scope_prefix):
+        session_host_profile = RLIMIT_PROFILE_SESSION_HOST
+    else:
+        session_host_profile = RLIMIT_PROFILE_UNWEIGHTED_SESSION_HOST
     argv, scope_unit = request.scope_argv(argv)
 
     env = {**os.environ}
@@ -1210,11 +1580,20 @@ async def launch(host: LaunchHost, request: LaunchRequest, tools: LaunchTools) -
     # Match the OS launchers' sensitive + Python env scrub in the parent. Windows
     # Kiro delegation has no POSIX `env -u` wrapper, so this is the enforcement
     # point there. Kept after the driver's credential repair so no resolver can
-    # reintroduce a denied variable. forward_ssh_auth_sock is the opt-in resolved
-    # off-loop above and reused here.
+    # reintroduce a denied variable. forward_ssh_auth_sock is the verdict the wrap
+    # applied, handed back above.
     env = tools.scrub_agent_subprocess_env(env, forward_ssh_auth_sock=forward_ssh_auth_sock)
     if had_ssh_auth_sock and not forward_ssh_auth_sock:
         await _note_ssh_auth_sock_withheld(host, tools, request)
+    # ACP harnesses can start their own managed MCP children, which boot an
+    # independent platform context. When this gateway installed its ceiling
+    # from central distribution, let those children inherit the verified local
+    # cache without exposing the control-plane URL or headers that the scrub
+    # above deliberately removed. The wrap above already showed this tree the
+    # cache read-only (``sandbox_tiers.enterprise_policy_cache_view``).
+    from kiro_crew.agent import policy_cache_only_env
+
+    env.update(policy_cache_only_env())
     # Bundled skill scripts must not depend on a system ``python`` name. The
     # desktop bundles carry their interpreter outside the user's PATH, while this
     # path is already running under the exact environment that can import
@@ -1242,6 +1621,12 @@ async def launch(host: LaunchHost, request: LaunchRequest, tools: LaunchTools) -
         # mounted: the prompt-visible name still points there.
         env["KIROCREW_SCRATCH"] = str(host._shared_scratch)
     request.env_after_scratch(env)
+    # AWS hand-out wiring (``aws_vend.wiring``): a bearer, and the session's AWS
+    # config in its scratch folder. No AWS variable is set. Off-loop (writes two
+    # small files); guarded: the sandbox temp file is live. It never fails a spawn.
+    from kiro_crew.aws_vend import wiring as aws_wiring
+
+    await host._to_thread_guarding_sandbox(functools.partial(aws_wiring.apply, host, env))
     # Memory-aware cap for pytest-xdist's ``-n auto``: xdist sizes auto to the CPU
     # count, ignoring memory, so a full-suite run in an agent turn can spawn
     # cpu_count workers x ~1 GB each and exhaust the host. xdist honors
@@ -1289,13 +1674,17 @@ async def launch(host: LaunchHost, request: LaunchRequest, tools: LaunchTools) -
         # ``cwd``'s pathname, which a same-UID symlink retarget could aim elsewhere
         # in between; ``cwd`` stays the same directory by name.
         chdir_fd=process_directory(host)[1],
-        profile=RLIMIT_PROFILE_SESSION_HOST,
+        profile=session_host_profile,
     )
     if tools.retrying_spawn_factory is not None:
         factory = functools.partial(tools.retrying_spawn_factory, factory)
     try:
         process = await tools.platform_compat.create_windows_cleanup_owned_process(factory)
-    except BaseException:
+    except BaseException as exc:
+        if is_windows_spawn_blocked(exc):
+            # Marked here, at process creation, so the client reads only this
+            # refusal as a policy block, never a later access denied (a cleanup).
+            setattr(exc, SPAWN_BLOCKED_BINARY_ATTR, getattr(exc, "filename", None) or argv[0])
         await host._discard_bound_workspace()
         host._discard_sandbox_cleanup()
         raise

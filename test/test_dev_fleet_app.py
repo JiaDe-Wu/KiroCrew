@@ -34,7 +34,7 @@ from kiro_crew.apps.builtins.dev_fleet import worktree_ops as worktree_ops_mod
 
 def _make_hmac_app():
     app = web.Application(middlewares=[mod.hmac_proxy_middleware])
-    app.router.add_get("/health", mod.api_health)
+    app.router.add_get("/health", mod.api_liveness)
     app.router.add_get("/api/fleet", mod.api_health)  # reuse for HMAC testing
     return app
 
@@ -234,8 +234,12 @@ async def test_discover_worktrees_git_failure_is_bounded(tmp_path):
     ):
         with pytest.raises(RuntimeError) as exc:
             await mod._discover_worktrees()
-    # bounded: the git portion is clipped to _GIT_ERR_MAX plus the fixed prefix
-    assert len(str(exc.value)) <= mod._GIT_ERR_MAX + 200
+    msg = str(exc.value)
+    # Only git's stderr is clipped. The checkout path is named whole so the
+    # operator can find it, so its length belongs to the host, not the bound.
+    prefix = f"git worktree discovery failed in {repo}: "
+    assert msg.startswith(prefix)
+    assert len(msg) - len(prefix) == mod._GIT_ERR_MAX
 
 
 @pytest.mark.asyncio
@@ -1138,13 +1142,15 @@ def test_backend_spawn_env_passes_project_dir(monkeypatch):
 
 
 def test_app_secret_loader_does_not_cache_empty(monkeypatch, tmp_path):
-    """A missing secret must NOT be cached: it may be provisioned after the
-    backend starts (install race). Empty-cache would 401 forever."""
+    """A missing secret must NOT be cached, and the secret comes only from the
+    spawn env the gateway sets, never from a file in the app's folder."""
     monkeypatch.setattr(http_api_mod, "_APP_SECRET", None)
     monkeypatch.setenv("KIROCREW_HOME", str(tmp_path))
-    assert mod._load_app_secret() == ""
-    assert mod._APP_SECRET is None  # emptiness NOT latched
+    monkeypatch.delenv("KIROCREW_PROXY_SECRET", raising=False)
     sdir = tmp_path / "apps" / mod.APP_NAME
     sdir.mkdir(parents=True)
-    (sdir / ".app_secret").write_text("s3cr3t\n")
+    (sdir / ".app_secret").write_text("planted\n")
+    assert mod._load_app_secret() == ""
+    assert mod._APP_SECRET is None  # emptiness NOT latched
+    monkeypatch.setenv("KIROCREW_PROXY_SECRET", "s3cr3t")
     assert mod._load_app_secret() == "s3cr3t"  # picked up on retry

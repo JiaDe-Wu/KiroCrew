@@ -1,8 +1,13 @@
-import { describe, it, expect, vi } from 'vitest'
-import { screen, fireEvent } from '@testing-library/react'
+import { describe, it, expect, vi, afterEach } from 'vitest'
+import { screen, fireEvent, act, within } from '@testing-library/react'
+import { i18next } from '../i18n/all'
 import { renderWithProviders, createTestStore } from './helpers'
-import OverviewPage from '../pages/OverviewPage'
-import { KIRO_SIGN_IN_BACKEND } from '../pages/developer/kiroSignInLink'
+import { namedCeiling } from './namedCeiling'
+import OverviewPage, { kasAgentsSignedOut } from '../pages/OverviewPage'
+import { api } from '../api/client'
+import type { KasBundleStatus, KasLoginStatus } from '../api/client'
+import { KIRO_SIGN_IN_BACKEND, KIRO_SIGN_IN_PATH } from '../pages/developer/kiroSignInLink'
+import { sseDisconnected } from '../store/dashboardSlice'
 import type { RootState } from '../store'
 
 // Mock the two drill-in surfaces to isolate the mission-control shell.
@@ -26,23 +31,32 @@ vi.mock('../api/client', () => ({
       range: 'last_7_days',
       stats: { total_seconds: 1800, total_seconds_including_other_language: 7200 },
     }),
-    // Present only to be asserted NEVER called: the landing page must not read
-    // the Kiro sign-in status, let alone render its chooser.
+    // Read only on KAS, where the health line asks whether the agents can sign in.
     kasLoginStatus: vi.fn().mockResolvedValue({ authenticated: false }),
-    // The selected backend decides whether the sign-in signpost renders.
+    // Whether the gateway says a new chat needs Kiro Crew's own sign-in, read
+    // with an empty sign-in store.
+    kasBundleStatus: vi.fn().mockResolvedValue({ chat_needs_sign_in: false }),
+    // The selected backend decides whether the sign-in status is read.
     kirocrewConfig: vi.fn().mockResolvedValue({ agent: { acp_backend: 'kiro' } }),
   },
 }))
 
 // The Today line's counts, which one test sets to the singular.
 const usageToday = vi.hoisted(() => ({ sessions: 3, messages: 42, toolCalls: 5 }))
+// The gateway's local day, the key of the token history bucket the Today line
+// reads; the report names it, so the browser's own clock and zone play no part.
+const todayKey = vi.hoisted(() => '2026-11-11')
+// Whether the provider reports usage; one test turns it off.
+const usageCaps = vi.hoisted(() => ({ usageBilling: true }))
+// The plan's used share; one test sets a nearly-full plan.
+const billingShare = vi.hoisted(() => ({ pct: 42 }))
 
 // Usage summary card goes through the provider seam.
 vi.mock('../providers', () => ({
   useProvider: () => ({
     id: 'test',
     displayName: 'Test Provider',
-    capabilities: { usageBilling: true },
+    capabilities: usageCaps,
     fetchUsage: vi.fn().mockResolvedValue({
       sessions: {
         total: 10,
@@ -52,9 +66,15 @@ vi.mock('../providers', () => ({
         avgMsgsPerSession: 12,
         dailyHistory: [],
       },
-      billing: { plan: 'Pro', percentUsed: 42, unit: 'tokens' },
-      tokens: { total: 63_300 },
-      costUsd: 4.12,
+      billing: { plan: 'Pro', percentUsed: billingShare.pct, unit: 'tokens' },
+      // 30-day totals; the Today line reads today's bucket below instead.
+      tokens: { total: 900_000 },
+      costUsd: 99,
+      tokenDailyHistory: [
+        { date: '2000-01-01', input: 5, output: 5, cacheCreate: 0, cacheRead: 0, costUsd: 1 },
+        { date: todayKey, input: 60_000, output: 3_000, cacheCreate: 200, cacheRead: 100, costUsd: 4.12 },
+      ],
+      localDay: todayKey,
     }),
   }),
 }))
@@ -96,20 +116,36 @@ describe('OverviewPage — mission control', () => {
     expect(screen.queryByText('All systems running')).not.toBeInTheDocument()
   })
 
-  it('renders usage and memory summary cards', async () => {
+  it('renders the usage summary card, and no Memory card: Memory is its own Settings entry', async () => {
     renderWithProviders(<OverviewPage />, { store: statusStore() })
     expect(screen.getByText('Usage')).toBeInTheDocument()
-    expect(screen.getByText('Memory')).toBeInTheDocument()
-    expect(await screen.findByText(/Summarizes chats into memory after 3h idle/)).toBeInTheDocument()
     expect(await screen.findByText(/Today:/)).toBeInTheDocument()
+    expect(screen.queryByText('Memory')).toBeNull()
+    expect(screen.getAllByRole('button', { name: /View details/ })).toHaveLength(2)
   })
 
   it('reads the Today line as one phrase with plural counts and a formatted cost', async () => {
+    vi.mocked(api.kirocrewConfig).mockResolvedValueOnce({ agent: { acp_backend: 'claude' } })
     renderWithProviders(<OverviewPage />, { store: statusStore() })
     expect(await screen.findByText('Today: 3 sessions · 42 messages · 63.3K tokens · $4.12')).toBeInTheDocument()
   })
 
+  it('leaves tokens and cost off the Today line on a credit-billed harness', async () => {
+    renderWithProviders(<OverviewPage />, { store: statusStore() })
+    expect(await screen.findByText('Today: 3 sessions · 42 messages')).toBeInTheDocument()
+  })
+
+  it('says so when the config read fails, and keeps the sessions on the Today line', async () => {
+    vi.mocked(api.kirocrewConfig).mockRejectedValueOnce(new Error('config unavailable'))
+    renderWithProviders(<OverviewPage />, { store: statusStore() })
+    // The notice waits on the config read failing and the usage read landing.
+    const notice = await screen.findByTestId('overview-usage-harness-unread', {}, namedCeiling('CONFIG_FAIL_THEN_NOTICE', 5000))
+    expect(notice).toHaveTextContent('so today’s tokens and cost can’t be shown')
+    expect(await screen.findByText('Today: 3 sessions · 42 messages')).toBeInTheDocument()
+  })
+
   it('uses the singular for a count of one on the Today line', async () => {
+    vi.mocked(api.kirocrewConfig).mockResolvedValueOnce({ agent: { acp_backend: 'claude' } })
     usageToday.sessions = 1
     usageToday.messages = 1
     try {
@@ -119,25 +155,6 @@ describe('OverviewPage — mission control', () => {
       usageToday.sessions = 3
       usageToday.messages = 42
     }
-  })
-
-  it('drills into Memory and back', async () => {
-    renderWithProviders(<OverviewPage />, { store: statusStore() })
-    // Summary cards share the verb, in render order: Usage (0), WakaTime (1),
-    // Memory (2).
-    fireEvent.click(screen.getAllByRole('button', { name: /View details/ })[2])
-    expect(await screen.findByTestId('memory-tab')).toBeInTheDocument()
-    expect(screen.queryByText('All systems running')).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: /Overview/ }))
-    expect(screen.getByText('All systems running')).toBeInTheDocument()
-    expect(screen.queryByTestId('memory-tab')).not.toBeInTheDocument()
-  })
-
-  it('lets a member drill-in own its title while keeping one back action', async () => {
-    renderWithProviders(<OverviewPage />, { store: statusStore(), route: '/settings/overview?view=memory&store=member-alice' })
-    expect(await screen.findByTestId('memory-tab')).toBeInTheDocument()
-    expect(screen.queryByText('Memory')).toBeNull()
-    expect(screen.getAllByRole('button', { name: /Overview/ })).toHaveLength(1)
   })
 
   it('drills into Usage and back', () => {
@@ -191,15 +208,19 @@ describe('OverviewPage — mission control', () => {
     expect(screen.getByTestId('edition-panel')).toBeInTheDocument()
   })
 
-  // The Kiro sign-in card serves the KAS backend only, so it lives under the
-  // switch that picks KAS, on Settings > Agent Harness. On the landing page
-  // its provider chooser read as a required step to every user, first-run
-  // installs included. Asserted so it is not re-added: neither the card nor a
-  // read of its status belongs here.
-  it('hosts no Kiro sign-in card and never reads the sign-in status', async () => {
+  // The Kiro sign-in card lives on its own Settings > Kiro account tab. On the
+  // landing page its provider chooser read as a required step to every user,
+  // first-run installs included. Asserted so it is not re-added. Off KAS the
+  // page does not read the sign-in status at all; on KAS only the health line
+  // does.
+  it('hosts no Kiro sign-in card, and off KAS never reads the sign-in status', async () => {
     const { api } = await import('../api/client')
+    vi.mocked(api.kasLoginStatus).mockClear()
+    vi.mocked(api.kirocrewConfig).mockResolvedValueOnce({ agent: { acp_backend: 'claude' } })
     renderWithProviders(<OverviewPage />, { store: statusStore() })
-    expect(await screen.findByText('Memory')).toBeInTheDocument()
+    // Tokens and cost join the Today line only once the config read has landed,
+    // the read that decides whether the health line asks for the sign-in.
+    expect(await screen.findByText('Today: 3 sessions · 42 messages · 63.3K tokens · $4.12')).toBeInTheDocument()
     expect(screen.queryByTestId('kiro-sign-in-card')).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Continue with/ })).not.toBeInTheDocument()
     expect(api.kasLoginStatus).not.toHaveBeenCalled()
@@ -207,18 +228,179 @@ describe('OverviewPage — mission control', () => {
 
   it('carries no "sign-in moved" signpost either, whichever backend is selected', async () => {
     const { api } = await import('../api/client')
-    // The time-boxed pointer to Settings > Agent Harness is retired: the page
-    // neither renders it nor reads the backend to decide whether to.
+    // The time-boxed pointer to the sign-in card is retired, on every
+    // backend.
     const first = renderWithProviders(<OverviewPage />, { store: statusStore() })
-    expect(await screen.findByText('Memory')).toBeInTheDocument()
+    expect(await screen.findByText(/Today:/)).toBeInTheDocument()
     expect(screen.queryByTestId('kiro-sign-in-moved')).not.toBeInTheDocument()
     first.unmount()
 
     vi.mocked(api.kirocrewConfig).mockResolvedValueOnce({ agent: { acp_backend: KIRO_SIGN_IN_BACKEND } })
     renderWithProviders(<OverviewPage />, { store: statusStore() })
-    expect(await screen.findByText('Memory')).toBeInTheDocument()
+    expect(await screen.findByText(/Today:/)).toBeInTheDocument()
     expect(screen.queryByTestId('kiro-sign-in-moved')).not.toBeInTheDocument()
     expect(screen.queryByText(/sign-in moved/i)).not.toBeInTheDocument()
-    expect(api.kasLoginStatus).not.toHaveBeenCalled()
+  })
+})
+
+// On KAS with no working Kiro sign-in every reply fails asking for one, so the
+// health line must not read "All systems running" there.
+describe('OverviewPage — health line and the Kiro sign-in', () => {
+  const signedOut: KasLoginStatus = {
+    authenticated: false, provider: '', identity: '', transport: 'loopback', expires_at: null,
+    expired: false, has_refresh_token: false, refresh_rejected: false, usable: false,
+  }
+  const signedIn: KasLoginStatus = {
+    ...signedOut, authenticated: true, provider: 'Github', identity: 'social',
+    expires_at: '2026-11-15T00:00:00+00:00', has_refresh_token: true, usable: true,
+  }
+  afterEach(() => {
+    vi.mocked(api.kirocrewConfig).mockResolvedValue({ agent: { acp_backend: 'kiro' } })
+    vi.mocked(api.kasLoginStatus).mockResolvedValue({ authenticated: false } as KasLoginStatus)
+    vi.mocked(api.kasBundleStatus).mockResolvedValue({ chat_needs_sign_in: false } as KasBundleStatus)
+  })
+
+  const NEEDED = "Kiro sign-in needed: agents can't reply"
+  // The warning waits on three reads in turn: the config, then the sign-in
+  // status (KAS only), then the gateway's verdict on a new chat (empty store
+  // only).
+  const chain = () => namedCeiling('KAS_SIGN_IN_CHAIN', 5000)
+
+  /** A KAS gateway whose store holds `login` and which says whether a new chat needs Kiro Crew's own sign-in. */
+  function renderOnKas(login: KasLoginStatus, chatNeedsSignIn: boolean, connected = true) {
+    vi.mocked(api.kirocrewConfig).mockResolvedValue({ agent: { acp_backend: KIRO_SIGN_IN_BACKEND } })
+    vi.mocked(api.kasLoginStatus).mockClear().mockResolvedValue(login)
+    vi.mocked(api.kasBundleStatus).mockClear().mockResolvedValue({ chat_needs_sign_in: chatNeedsSignIn } as KasBundleStatus)
+    return renderWithProviders(<OverviewPage />, { store: statusStore(connected) })
+  }
+
+  it('says the agents cannot reply, with a warning dot and the way to sign in', async () => {
+    renderOnKas(signedOut, true)
+    expect(await screen.findByText(NEEDED, {}, chain())).toBeInTheDocument()
+    expect(screen.queryByText('All systems running')).not.toBeInTheDocument()
+    expect(screen.getByTestId('overview-health-dot')).toHaveClass('bg-warn')
+    expect(screen.getByTestId('overview-health-dot')).not.toHaveClass('bg-ok')
+    const link = screen.getByTestId('overview-kiro-sign-in')
+    expect(link).toHaveAttribute('href', KIRO_SIGN_IN_PATH)
+    expect(within(link).getByText('Open sign-in settings')).toBeInTheDocument()
+    // On KAS the page reads the sign-in status once, for this line.
+    expect(api.kasLoginStatus).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    ['a working sign-in lands', ['kas-login'], signedIn],
+    ['the gateway says a new chat runs without it', ['kas-bundle'], { chat_needs_sign_in: false }],
+  ] as const)('turns green again once %s', async (_case, key, data) => {
+    const { queryClient } = renderOnKas(signedOut, true)
+    expect(await screen.findByText(NEEDED, {}, chain())).toBeInTheDocument()
+    act(() => { queryClient.setQueryData([...key], data) })
+    expect(await screen.findByText('All systems running')).toBeInTheDocument()
+    expect(screen.getByTestId('overview-health-dot')).toHaveClass('bg-ok')
+    expect(screen.queryByText(NEEDED)).not.toBeInTheDocument()
+    expect(screen.queryByTestId('overview-kiro-sign-in')).not.toBeInTheDocument()
+  })
+
+  it('lets the connection speak first once the socket drops', async () => {
+    const { store } = renderOnKas(signedOut, true)
+    expect(await screen.findByTestId('overview-kiro-sign-in', {}, chain())).toBeInTheDocument()
+    act(() => { store.dispatch(sseDisconnected(null)) })
+    expect(screen.getByText('Reconnecting…')).toBeInTheDocument()
+    expect(screen.queryByText(NEEDED)).not.toBeInTheDocument()
+    expect(screen.queryByTestId('overview-kiro-sign-in')).not.toBeInTheDocument()
+  })
+
+  it.each([
+    ['nothing stored, the gateway says a new chat needs Kiro Crew\'s own sign-in', true, signedOut, true],
+    ['nothing stored, a new chat runs on kiro-cli\'s relay, whose own login answers', false, signedOut, false],
+    ['nothing stored, a gateway that does not say', false, signedOut, undefined],
+    ['a working sign-in', false, signedIn, true],
+    ['a sign-in expired with nothing to renew it', true, { ...signedIn, expired: true, has_refresh_token: false, usable: false }, false],
+    ['a renewal Kiro refused, now expired', true, { ...signedIn, expired: true, refresh_rejected: true }, false],
+    ['Kiro refused the access token and its renewal before expiry', true, { ...signedIn, refresh_rejected: true }, false],
+  ] as const)('with %s, the agents cannot sign in: %s', (_case, expected, login, chatNeedsSignIn) => {
+    expect(kasAgentsSignedOut(login, chatNeedsSignIn)).toBe(expected)
+  })
+})
+
+describe('OverviewPage — whole-sentence lines', () => {
+  afterEach(async () => {
+    usageCaps.usageBilling = true
+    await act(async () => { await i18next.changeLanguage('en') })
+  })
+
+  /** The element whose own text, children included, is exactly `text`. */
+  const line = (tag: string, text: string) => (_: string, el: Element | null) =>
+    el?.tagName === tag && el.textContent === text
+
+  it('reads the health line as one phrase in English', () => {
+    renderWithProviders(<OverviewPage />, { store: statusStore() })
+    expect(screen.getByText(line('DIV', 'Up 2h 30m · v0.1.0'))).toBeInTheDocument()
+  })
+
+  it('puts the uptime where the language puts it, and says running in German', async () => {
+    // Bengali puts the uptime first. Hindi no longer does: there it would sit
+    // right before the postposition से, which is also its seconds unit (#36385).
+    await act(async () => { await i18next.changeLanguage('bn') })
+    const bengali = renderWithProviders(<OverviewPage />, { store: statusStore() })
+    expect(screen.getByText(line('DIV', '2h 30m ধরে চালু · v0.1.0'))).toBeInTheDocument()
+    bengali.unmount()
+
+    await act(async () => { await i18next.changeLanguage('de') })
+    renderWithProviders(<OverviewPage />, { store: statusStore() })
+    expect(screen.getByText(line('DIV', 'Läuft seit 2h 30m · v0.1.0'))).toBeInTheDocument()
+  })
+
+  it('names the provider inside the sentence when usage is not tracked', async () => {
+    usageCaps.usageBilling = false
+    await act(async () => { await i18next.changeLanguage('ja') })
+    renderWithProviders(<OverviewPage />, { store: statusStore() })
+    expect(screen.getByText('Test Provider では使用量のトラッキングを利用できません。')).toBeInTheDocument()
+  })
+
+  it('writes the plan share with the language percent sign', async () => {
+    await act(async () => { await i18next.changeLanguage('de') })
+    renderWithProviders(<OverviewPage />, { store: statusStore() })
+    expect(await screen.findByText(line('SPAN', '42\u00a0%'))).toBeInTheDocument()
+  })
+
+  it('does not round a nearly-full plan up to 100%', async () => {
+    billingShare.pct = 99.96
+    try {
+      renderWithProviders(<OverviewPage />, { store: statusStore() })
+      expect(await screen.findByText(line('SPAN', '99.9%'))).toBeInTheDocument()
+    } finally {
+      billingShare.pct = 42
+    }
+  })
+
+  it('keeps the WakaTime total styled inside its sentence', async () => {
+    renderWithProviders(<OverviewPage />, { store: statusStore() })
+    const total = await screen.findByText('2h')
+    expect(total).toHaveClass('font-mono')
+    expect(total.parentElement).toHaveTextContent(/^Last 7 days 2h$/)
+  })
+})
+
+// The status tiles printed the raw JS number, so Bengali read Latin digits
+// beside translated labels (#33237).
+describe('OverviewPage — status tile counts', () => {
+  afterEach(async () => {
+    await act(async () => { await i18next.changeLanguage('en') })
+  })
+
+  it('writes the counts in the reader\'s digits and keeps an unknown count loading', async () => {
+    await act(async () => { await i18next.changeLanguage('bn') })
+    const store = createTestStore({
+      dashboard: {
+        status: { uptime: '2h', sessions: 3, messages: 42, cron_jobs: 1, subagents: 0, lessons: null, version: '0.1.0' },
+        connected: true,
+        slots: [],
+        refreshTrigger: 0,
+      } as RootState['dashboard'],
+    })
+    renderWithProviders(<OverviewPage />, { store })
+    // Uptime comes from the mocked hook; lessons is unknown, so it stays a skeleton.
+    expect(screen.getAllByTestId('stat-card-value').map(v => v.textContent)).toEqual(['2h 30m', '৩', '৪২', '১', '০'])
+    expect(screen.getAllByTestId('stat-card-skeleton')).toHaveLength(1)
   })
 })

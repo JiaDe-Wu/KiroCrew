@@ -45,14 +45,9 @@ def _ensure_voice_runtime_directory(path: str) -> None:
 
 def _literal_ancestor_guards(paths: tuple[str, ...]) -> tuple[str, ...]:
     """Return every rename-sensitive ancestor below the filesystem root."""
-    guards: dict[str, None] = {}
-    for item in paths:
-        current = os.path.normpath(item)
-        # A guard already held brought every ancestor of its own along.
-        while current not in guards and os.path.dirname(current) != current:
-            guards[current] = None
-            current = os.path.dirname(current)
-    return tuple(guards)
+    from kiro_crew.sandbox_plan import path_ancestor_guards
+
+    return tuple(path_ancestor_guards(paths))
 
 
 #: Bounds a link loop or an endlessly growing chain: Linux's own limit, above macOS's 32.
@@ -604,8 +599,20 @@ def _lexical_runtime_overlap(
     return None
 
 
-def voice_runtime_workspace_conflict(workspace: str | os.PathLike[str]) -> str | None:
+def voice_runtime_workspace_conflict(
+    workspace: str | os.PathLike[str], *, backend: str | None = None
+) -> str | None:
     """Pre-flight: describe why *workspace* would be rejected, or ``None``.
+
+    *backend* is the runtime id the session will launch on, when the caller
+    knows it. The spawn-time guards run only for a backend whose isolation is
+    delegated to kiro-cli's internal sandbox (``ACP_BACKENDS_INTERNAL_SANDBOX``,
+    or a relay in ``ACP_BACKENDS_RELAY_INTERNAL_SANDBOX`` whose plan may say
+    so), so for any other backend this pre-flight answers ``None`` too: refusing
+    there would turn away a workspace the launch accepts (``~`` for a Claude
+    chat). ``None`` (unknown, e.g. a folder that any slot may use) keeps the
+    strict answer. A later switch onto a delegating backend is still refused at
+    spawn, which stays authoritative.
 
     A non-raising lexical version of
     :func:`assert_voice_runtime_outside_agent_workspace` for validation
@@ -625,6 +632,13 @@ def voice_runtime_workspace_conflict(workspace: str | os.PathLike[str]) -> str |
     """
     if sys.platform != "darwin":
         return None
+    if backend is not None:
+        from kiro_crew.agent_sdk.backends import spawn_delegates_to_internal_sandbox
+
+        # A relay counts as delegating: with no plan here, assume the route that
+        # needs the guard, so the pre-flight never accepts what a spawn refuses.
+        if not spawn_delegates_to_internal_sandbox(backend, kiro_cli_internal_sandbox=True):
+            return None
     workspace_paths = tuple(
         dict.fromkeys(
             (

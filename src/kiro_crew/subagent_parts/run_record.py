@@ -10,9 +10,11 @@ from collections.abc import Awaitable, Callable, MutableMapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from kiro_crew.agent_sdk.drivers.acp_vocab import InFlightToolTracker
+from kiro_crew.agent_sdk.drivers.acp_vocab import InFlightToolTracker, is_unpinned_pick
 
 if TYPE_CHECKING:
+    import asyncio
+
     from kiro_crew.subagent import (
         CONTEXT_GROUP_LESSONS,
         CONTEXT_GROUP_MEMORY,
@@ -30,6 +32,22 @@ if TYPE_CHECKING:
 #: is a neutral "stopped", never a failure, and the same set decides whether the
 #: reap-echo arm in ``_run`` and ``_force_reap``'s own record synthesize an error.
 _NEUTRAL_REAP_REASONS = frozenset({"user_stop", "parent_end"})
+
+#: Crew's own MCP tools, as a sub-agent run's prompt and its parent's note name them
+#: when a settings file in the run's folder withheld them all
+#: (``SubagentInfo.crew_tools_withheld``).
+CREW_OWN_TOOLS = "Crew's own tools (its MCP servers, spawn_run and cron_add among them)"
+
+#: What a parent is told beside the result of such a run. Prefixed with the agent's
+#: label by each caller; ``{reason}`` is the session's ``settings_withheld_reason``, the
+#: fact without the remedy, since the parent is a model and the remedy is the person's.
+CREW_TOOLS_WITHHELD_NOTE = f"ran without {CREW_OWN_TOOLS} because {{reason}}."
+
+#: Watchdog provenance is advisory: earlier tool calls may already have taken effect.
+STALE_TURN_END_NOTE = (
+    "stopped producing output for {idle_secs:.0f} seconds, so the watchdog ended the turn. "
+    "Any file or step still in progress may be incomplete; verify the artifact."
+)
 
 
 class _BareStateView(MutableMapping[str, Any]):
@@ -65,6 +83,28 @@ class _BareStateView(MutableMapping[str, Any]):
 
     def __len__(self) -> int:
         return len(self._tracker.active_calls)
+
+
+class _DoneFlag:
+    """Write hook for ``SubagentInfo.done``: a write of True wakes :func:`wait_done`.
+
+    Every ending writes this one field (the run loop, a stop, the reaper, a
+    refusal), so the wake-up rides the write and no flip site can miss it.
+
+    It defines ``__set__`` and, on purpose, no ``__get__``. A class attribute
+    without ``__get__`` cannot intercept a read: Python serves ``info.done``
+    straight from the instance, as it does for any plain field. Admission reads
+    ``done`` for every registered run on every admission, so a ``__get__`` here
+    would be a Python call tens of millions of times in a wide fan-out, while
+    the write happens once per run.
+    """
+
+    def __set__(self, info: SubagentInfo, value: bool) -> None:
+        info.__dict__["done"] = value
+        if value:
+            # Absent while ``__init__`` is still assigning the fields before it.
+            for wake in tuple(info.__dict__.get("_done_wakers", ())):
+                wake()
 
 
 @dataclass
@@ -113,6 +153,10 @@ class SubagentInfo:
     # its parent's depth + 1 for a child of a sub-agent. Set at admission,
     # which refuses a spawn past ``_MAX_SPAWN_DEPTH``.
     depth: int = field(default=1, kw_only=True)
+    # The session the spawn tree started from: a nested run's Subagents panel
+    # cards draw in its tab, since a ``subagent:<id>`` parent names none. Set at
+    # admission from the spawning run's record; "" reads as the parent's own key.
+    root_session_key: str = field(default="", kw_only=True)
     memory_mode: str = field(default="persistent", kw_only=True)
     _memory_mode_ready: bool = field(default=True, init=False, repr=False)
     agent: str = ""
@@ -171,6 +215,7 @@ class SubagentInfo:
     # THIS subagent's own child process (by cmdline match) instead of to the
     # whole runtime subtree — which, on a session-shared runtime, is dominated
     # by kiro-cli's own background I/O.
+    #
     # ``_inflight_tool`` (the most recently dispatched call still in flight,
     # None when none is) and ``_active_tool_calls`` (every dispatched call by
     # toolCallId until its terminal result, so a fast call returning first does
@@ -341,8 +386,7 @@ class SubagentInfo:
     # write). A completion route skips the injection for an announce whose every
     # member is marked: the parent already holds the result.
     _collected_inline: bool = False
-    # A mark on a parent that is not dashboard-born (``settles_at_release``):
-    # "pending" until the attempt holding the parent's permit when it arrived
+    # A mark on any parent: "pending" until the attempt holding the parent's permit when it arrived
     # (``_inline_token``) ends, then "confirmed" if that turn landed. A revoked
     # mark clears all three, so the completion is delivered
     # (``kiro_crew.parent_turns``).
@@ -400,6 +444,9 @@ class SubagentInfo:
     # first, which is the run's ``failed``, not ``reaped``.
     _deadline_ending: bool = False
     streaming_text: str = ""
+    # The run's reasoning so far, stream-redacted and bounded
+    # (``cap_streaming_text``); shown in its live status read, never the result.
+    streaming_thinking: str = ""
     elapsed: float = 0.0
     # Deadline captured when execution starts (``0`` until then). A config
     # reload changes the manager default for future runs only; it never
@@ -409,6 +456,8 @@ class SubagentInfo:
     # consumed credits before failing. Providers that do not bill in credits
     # report zero through the shared TurnUsage contract.
     credits: float = 0.0
+    # The run's summed dollar cost, from the same attempts; zero on a credit-billed harness.
+    cost_usd: float = 0.0
     # Shared with terminal reporters so a reap need not wait for a cancelled
     # consumer's state-write drain before settling the active attempt.
     _credit_accounting: _RunCreditAccounting | None = field(default=None, repr=False, compare=False)
@@ -473,6 +522,11 @@ class SubagentInfo:
     include_memory: bool = True
     include_lessons: bool = True
     include_project: bool = True
+    # True when ``agent.subagent_memory`` is ``shadow`` and the model's spawn left
+    # memory unset: the run keeps memory and logs what ``withhold`` would drop.
+    # Carried like the triple above so a queued or retried run still measures.
+    # Not persisted: a run recovered after a restart keeps memory but logs nothing.
+    memory_shadow: bool = False
     # The parent's folder steering directories, resolved when each run of this
     # child starts (``SubagentManager._parent_steering_dirs``) and handed to
     # ``build_message`` so the child follows the guides its parent follows. Kept
@@ -517,6 +571,13 @@ class SubagentInfo:
     # ``CLAUDE.md``) resolve against this directory. Validated on spawn against
     # ``AgentConfig.subagent_cwd_allowed_roots``.
     cwd: str = ""
+    # ``spawn_run``'s ``isolate``: ``"worktree"`` gives the run a git worktree of
+    # its own, made at run start (``crewmate_worktree.make_run_worktree``), which
+    # then replaces ``cwd``. ``worktree`` is that ``RunWorktree``; ``worktree_note``
+    # is the completion event's line about it, computed when the run ends.
+    isolate: str = ""
+    worktree: Any = None
+    worktree_note: str = ""
     _pid: int | None = None  # PID of kiro-cli child process, for tombstone diagnostics
     # Wall-clock (time.time) when _run_inner actually began executing. Distinct
     # from ``started`` (set at registration): a subagent may sit in ``_agents``
@@ -585,6 +646,16 @@ class SubagentInfo:
     # True while ``_start_price_gb`` is the SHARED price: the one row a
     # dedicated launch must top up first (``_ensure_dedicated_start_priced``).
     _start_priced_shared: bool = False
+    # True when admission predicted the run shares its parent's runtime
+    # (``_sharing_plan``), whatever the memory floor: the start neither waited on
+    # nor stamped the spawn stagger, and it counts toward its KAS parent's shared
+    # places until it reserves its own or falls back to a dedicated process.
+    _admitted_shared: bool = False
+    # True for a shared start that counts in the in-startup population before
+    # its run sets ``_exec_started``: one the gate hands straight to its run, or
+    # one an approval release hands on. A start parked at the approval prompt is
+    # not counted until the pump releases it.
+    _startup_before_exec: bool = False
     # True while this row waits its turn for the dedicated top-up's re-check;
     # the row holding the turn does not count waiters queued behind it.
     _topup_waiting: bool = False
@@ -621,6 +692,10 @@ class SubagentInfo:
     # on the _shared_provider directly.
     _session_sharing: bool = False
     _shared_provider: Any = None  # AcpSessionProvider when _session_sharing=True
+    # A place held on a KAS parent's process from the moment the run decides to
+    # share, before its session exists (``_kas_shared_slot_taken``); cleared when
+    # the run falls back to a dedicated process.
+    _shared_slot_reserved: bool = False
     # True when the run inherited a remote session environment: its cost samples
     # go to the ``@remote`` bucket.
     _remote_workspace: bool = False
@@ -640,7 +715,16 @@ class SubagentInfo:
     # One re-run on a fresh runtime after a live backend lost this run's
     # session; a second loss is terminal.
     _session_not_found_retry_used: bool = False
+    # The runtime ``agent.acp_failover`` trigger (``usage_limit`` / ``auth``) that
+    # handed this run to a ``backend_failover`` respawn, and the refused
+    # attempt's error text, kept for the failure the respawn records when no
+    # chain member can start. ``""`` when no runtime hop is in flight.
+    _failover_verdict: str = ""
+    _failover_detail: str = ""
     _force_dedicated: bool = False
+    # Why the last sharing check said no ("" when it said yes), for the run's
+    # placement log line (``run_start._should_use_session_sharing_impl``).
+    _placement_reason: str = ""
     # The run's completed-ending CLAIM, a one-shot token like ``_finalized``:
     # taken synchronously by a whole answer (a successful complete event,
     # post-processed into ``result``) when no stop got there first (``done``,
@@ -691,6 +775,11 @@ class SubagentInfo:
     # Every store write the run makes carries it, so a late write from a
     # superseded dispatch of the same id is fenced out. 0 = no store row.
     _taskq_generation: int = 0
+    # Generation of the claim that began this attempt of the run. A wait wake
+    # moves ``_taskq_generation`` and never this, so it is what the run's
+    # tombstone records (``taskq_attempt``) for the boot reconcile to tell this
+    # attempt's ending from an earlier one's. 0 = no store row.
+    _taskq_attempt: int = 0
     # Scheduler-core fields (session-start gate, lane-slot waits; see
     # docs/system-specs/modules/subagent.md § Lane-slot waits).
     # Time this start spent queued at its start queues in total, ms (the paused
@@ -712,12 +801,29 @@ class SubagentInfo:
     # Set when the run's lane slot was yielded for a wait and a resume entry
     # is queued in admission; cleared when the slot is granted back.
     _resume_pending: bool = False
+    # Awaited children this run released as deferral-held
+    # (``taskq_release_deferred_async``); no wait of this run awaits them again.
+    _deferred_released: set[str] = field(default_factory=set)
+    # Awaited children with no store row that ended during this run's current
+    # children wait; emptied when a new wait yields the slot.
+    _rowless_ended: set[str] = field(default_factory=set)
     # The run loop's wake-up for a yielded slot: set by ``resume_grant`` when
     # the pump hands the slot back, or by the dependency coordinator's
-    # ``on_fail`` when the wait ended in failure (``_wait_failed`` names why).
-    # None while the run holds its slot.
+    # ``on_fail`` when the wait ended in failure (``_wait_failed`` names why),
+    # or by the reaper sweep when the run's own runtime handle reads dead
+    # (``_runtime_gone`` is the (event, handle) pair it set, so only that wait
+    # honours it). None while the run holds its slot.
     _resume_event: Any = None
     _wait_failed: str = ""
+    _runtime_gone: Any = None
+    # True while a dependency park's report is on the store's writer thread, the
+    # window before ``yield_slot`` sets ``_slot_released``. The pump's live-waiter
+    # snapshot (``taskq_sweep_pass``) counts it, so a wake that lands in that
+    # window goes through admission instead of moving the row to ``retry_wait``.
+    _dependency_parking: bool = False
+    # One wake-up per caller waiting in ``wait_done``; a write of a true ``done``
+    # calls each (``_DoneFlag``). Empty except during such a wait.
+    _done_wakers: list[Callable[[], None]] = field(default_factory=list, repr=False, compare=False)
     # The wake-up for a start released from the spawn-approval prompt and
     # waiting to be metered into startup by the pump (``_admit_released_start``).
     # None except during that wait.
@@ -741,6 +847,7 @@ class SubagentInfo:
     # ended, not only whether ``error`` is set. Empty until the run completes.
     stop_reason: str = ""
     stop_class: str = ""
+    stale_idle_secs: float | None = None
     # True when the delivered ``result`` is a PARTIAL: text streamed before a
     # non-success completion (stall, cancel, error). The parent must not read
     # it as a finished answer.
@@ -751,6 +858,11 @@ class SubagentInfo:
     # Notice-only: the outcome stays completed (earlier calls may have taken
     # effect); the parent is told to check the work (LEAKED_TOOL_CALL_NOTE).
     leaked_tool_call: bool = False
+    # Why this run's session started without Crew's MCP tools, as one clause: a
+    # ``.claude`` settings file in its folder that Crew could not govern withheld
+    # the whole array. Recorded when the session is established; "" when the
+    # tools were delivered.
+    crew_tools_withheld: str = ""
     # Continue-nudges already spent recovering a ``stalled`` / ``recovering``
     # completion in place (``STOP_RECOVERY_MAX_RETRIES`` budget, shared with
     # the main chat's ``slot._tool_stall_retries``).
@@ -768,6 +880,45 @@ class SubagentInfo:
         and made no commit, whatever its text reports.
         """
         return self.tool_count == 0 and self.turns == 0
+
+    @property
+    def crew_tools_withheld_note(self) -> str:
+        """The note on this run's result when its session had no Crew tools, else ``""``."""
+        reason = self.crew_tools_withheld
+        return CREW_TOOLS_WITHHELD_NOTE.format(reason=reason) if reason else ""
+
+    @property
+    def stale_turn_end_note(self) -> str:
+        """Keep watchdog provenance beside the result, outside its truncation cap."""
+        if self.stale_idle_secs is None:
+            return ""
+        return STALE_TURN_END_NOTE.format(idle_secs=self.stale_idle_secs)
+
+    @staticmethod
+    def stale_turn_end_note_from_state(state: dict) -> str:
+        """The same note from a run's ``state.json``, for a run the registry does not hold.
+
+        ``state.json`` is agent-writable, so only a finite, non-negative number counts.
+        """
+        import math
+
+        stale = state.get("stale_idle_secs")
+        if not isinstance(stale, (int, float)) or isinstance(stale, bool):
+            return ""
+        try:
+            idle = float(stale)  # a JSON integer can be too large for a float
+        except OverflowError:
+            return ""
+        if math.isfinite(idle) and idle >= 0:
+            return STALE_TURN_END_NOTE.format(idle_secs=idle)
+        return ""
+
+    @property
+    def served_model_unverified(self) -> bool:
+        """Was this run pinned to a model while the backend never reported which one served it?"""
+        return (
+            not is_unpinned_pick(self.requested_model) and not (self.resolved_model or "").strip()
+        )
 
     @property
     def ending(self) -> SubagentEnding:
@@ -793,8 +944,39 @@ class SubagentInfo:
         return self.ending.coarse
 
 
+# Installed once the dataclass is built, so the field keeps its ``False`` default
+# and its ``bool`` type; the class attribute is the write hook from here on.
+SubagentInfo.done = _DoneFlag()  # type: ignore[assignment]
+
+
 # Callback: (subagent_info) -> None
 AnnounceCallback = Callable[[SubagentInfo], Awaitable[None]]
+
+
+async def wait_done(info: SubagentInfo, timeout: float) -> bool:
+    """Wait up to *timeout* seconds for *info* to end; True once it has.
+
+    Woken by the write that flips ``done``, whichever path and thread makes it,
+    so a caller waiting for a run to end needs no poll interval of its own.
+    """
+    ended = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def wake() -> None:
+        try:
+            loop.call_soon_threadsafe(ended.set)
+        except RuntimeError:
+            pass  # the loop closed; nobody is waiting any more
+
+    info._done_wakers.append(wake)
+    try:
+        if not info.done and timeout > 0:
+            await asyncio.wait_for(ended.wait(), timeout)
+    except asyncio.TimeoutError:
+        pass
+    finally:
+        info._done_wakers.remove(wake)
+    return info.done
 
 
 def _context_groups_of(info: "SubagentInfo") -> frozenset[str]:

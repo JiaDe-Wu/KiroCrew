@@ -16,6 +16,7 @@ import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from config_pending_helpers import make_config_json_pending
 from named_cases_helpers import named_cases
 
 from kiro_crew.config.sections import DECISION_PROVIDER_ENDPOINT_DEFAULT as DEFAULT_ENDPOINT
@@ -192,9 +193,11 @@ class TestCatalog:
 
     def test_plumb_pins_a_jevk5_that_answers_a_choice_of_any_size(self):
         """skills.select offers up to MAX_CANDIDATES skills plus a "none" option in one
-        Choice. jevk5 before v0.2.2 letters at most 16 options and drops the connection
-        on a 17th, so every larger menu came back as a provider error. Each commit here
-        was checked to answer a 30-option Choice through its own server."""
+        Choice to an endpoint not counted as on this machine, a Plumb server reached by a
+        name such as ``localhost`` included, and browser steps offer up to 100. jevk5
+        before v0.2.2 letters at most 16 options and drops the connection on a 17th, so
+        every larger menu came back as a provider error. Each commit here was checked to
+        answer a 30-option Choice through its own server."""
         from kiro_crew.decisions.local_runtime import SERVERS_DIR
         from kiro_crew.decisions.points.skills_select import MAX_CANDIDATES
 
@@ -607,6 +610,25 @@ class TestProviderRoutePut:
         assert runtime.calls == []
 
     @pytest.mark.asyncio
+    async def test_a_pending_config_json_is_audited_and_hands_the_refusal_on(
+        self, audit, config_file, keystone, not_denied, runtime, monkeypatch
+    ):
+        """config.json has a change pending owner review: the write is refused and
+        audited, nothing starts, and the refusal reaches the dashboard chain, which
+        answers 409, not the route's own 500."""
+        from kiro_crew.config.loader import KiroCrewConfig, PendingEditBlocksSave
+        from kiro_crew.dashboard.handlers.decisions import api_decisions_provider_put
+
+        KiroCrewConfig().save()
+        make_config_json_pending(monkeypatch)
+
+        with pytest.raises(PendingEditBlocksSave):
+            await api_decisions_provider_put(_request(body={"preset": "laya"}))
+
+        assert runtime.calls == []
+        assert audit[-1]["outcome"] == "error"
+
+    @pytest.mark.asyncio
     async def test_the_api_key_reference_is_left_as_it_was(
         self, audit, config_file, keystone, not_denied
     ):
@@ -701,10 +723,10 @@ class TestConsentCarry:
             events.append(f"write {endpoint}")
             return real_write(endpoint, *a, **k)
 
-        def carry(endpoint):
+        def carry(endpoint, *a, **k):
             time.sleep(0.2)  # a slow carry is the window another switch would use
             events.append(f"carry {endpoint}")
-            return real_carry(endpoint)
+            return real_carry(endpoint, *a, **k)
 
         monkeypatch.setattr(mod, "_write_provider", write)
         monkeypatch.setattr(mod, "_carry_consent", carry)

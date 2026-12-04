@@ -613,7 +613,9 @@ class AdaptiveController:
         finished = len(starts) + len(completed)
         attributable = attributable_starts + attributable_runs
         timeout_rate = attributable / finished if finished else 0.0
-        admitted = len(completed)
+        # Non-congestion outcomes (cancels, denials, turn limits) are not the
+        # host failing to finish work, so they stay out of the denominator.
+        admitted = done_ok + attributable_runs
         completion_rate = (done_ok / admitted) if admitted else 1.0
 
         throttles: dict[str, int] = {}
@@ -991,6 +993,14 @@ class AdaptiveController:
                 cut["age_secs"] = round(max(0.0, now - float(cut["t"])), 1)
             except (KeyError, TypeError, ValueError):
                 pass
+        # Pressure at the floor or inside the cooldown cuts nothing, so the cut's
+        # age alone would read sustained pressure as past.
+        pressure_t = snapshot.pop("last_exec_pressure_t", None)
+        snapshot["exec_pressure_age_secs"] = (
+            round(max(0.0, now - float(pressure_t)), 1)
+            if isinstance(pressure_t, (int, float))
+            else None
+        )
         health = None
         thresholds = HealthThresholds.for_cadence(self._sample_secs)
         if last is not None:

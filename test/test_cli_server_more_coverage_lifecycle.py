@@ -14,6 +14,7 @@ import asyncio
 import os
 import subprocess
 import sys
+import threading
 import types
 from pathlib import Path
 
@@ -22,8 +23,9 @@ from cli_server_more_coverage_helpers import (  # noqa: F401 -- the fixture is r
     sel_rec_fixture,
 )
 
-from kiro_crew import cli_server, platform_compat
+from kiro_crew import cli_server, platform_compat, platform_compat_kill
 from kiro_crew.gateway_lock import LockHolder, LockProbeError
+from kiro_crew.hooks import FileTooLargeError
 from kiro_crew.service import linux as svc_linux
 from kiro_crew.service import macos as svc_macos
 from kiro_crew.service.common import Platform, RestartReport
@@ -47,6 +49,92 @@ class TestStopViaService:
         cli_server._stop(None)
         assert "Stopped kirocrew service" in capsys.readouterr().out
         assert sel_rec.calls[0]["resources"].endswith("via=service")
+
+    def test_a_service_stop_says_it_lasts_until_the_next_boot_or_login(
+        self, monkeypatch, sel_rec, capsys
+    ) -> None:
+        """The unit stays enabled, so the stop names when it comes back and the lasting stop."""
+        monkeypatch.setattr(cli_server, "resolve_client_port", lambda p: 5476)
+        monkeypatch.setattr(cli_server.service_controller, "stop_service", lambda: True)
+        monkeypatch.setattr(
+            cli_server.service_controller, "current_platform", lambda: Platform.LAUNCHD
+        )
+        monkeypatch.setattr(cli_server, "_stop_mcp_gateway_daemon", lambda: None)
+        cli_server._stop(None)
+        assert capsys.readouterr().out.splitlines() == [
+            "✅ Stopped kirocrew service.",
+            "   An enabled service starts again at the next boot or login.",
+            "   To keep it stopped, remove it: kirocrew service uninstall",
+        ]
+
+    def test_a_refused_service_stop_exits_1_without_signalling(
+        self, monkeypatch, sel_rec, capsys
+    ) -> None:
+        monkeypatch.setattr(cli_server, "resolve_client_port", lambda p: 5476)
+
+        def refused():
+            raise cli_server.service_controller.ServiceStopRefused(["sudo systemctl stop kirocrew"])
+
+        def unreachable(port):  # pragma: no cover - asserts nothing is signalled
+            raise AssertionError("a refused service stop must not fall to the port path")
+
+        monkeypatch.setattr(cli_server.service_controller, "stop_service", refused)
+        monkeypatch.setattr(platform_compat, "find_listening_pids", unreachable)
+        with pytest.raises(SystemExit) as excinfo:
+            cli_server._stop(None)
+        assert excinfo.value.code == 1
+        out = capsys.readouterr().out
+        assert "refused to stop" in out and "sudo systemctl stop kirocrew" in out
+        assert "Stopped kirocrew service" not in out
+        assert sel_rec.calls[0]["outcome"] == "denied"
+
+    def test_a_lock_still_held_after_the_service_stop_names_the_holder_and_spares_it(
+        self, monkeypatch, sel_rec, capsys
+    ) -> None:
+        """A gateway started by hand holds the lock while the unit crash-loops: the
+        service stop does not end it, so it is named and its MCP daemon is kept."""
+        monkeypatch.setattr(cli_server, "resolve_client_port", lambda p: 5476)
+        monkeypatch.setattr(cli_server.service_controller, "stop_service", lambda: True)
+        monkeypatch.setattr(
+            cli_server.service_controller, "current_platform", lambda: Platform.SYSTEMD
+        )
+        monkeypatch.setattr(
+            cli_server,
+            "lock_holder",
+            lambda home: LockHolder(pid=4242, alive=True, source="flock_owner"),
+        )
+
+        def unreachable():  # pragma: no cover - asserts the daemon is spared
+            raise AssertionError("the holder's MCP gateway daemon must be left running")
+
+        monkeypatch.setattr(cli_server, "_stop_mcp_gateway_daemon", unreachable)
+        with pytest.raises(SystemExit) as exc:
+            cli_server._stop(None)
+        assert exc.value.code == 1
+        out = capsys.readouterr().out
+        assert "Stopped kirocrew service, but pid 4242 still holds" in out
+        assert "`kirocrew stop` again" in out
+        assert cli_server._manual_stop_command(4242) in out
+        assert "✅" not in out
+
+    def test_a_launchd_stop_does_not_read_the_lock(self, monkeypatch, sel_rec, capsys) -> None:
+        """``bootout`` returns before the agent's gateway exits, so its lock may still
+        be held by that same gateway: the stop reports as before."""
+        monkeypatch.setattr(cli_server, "resolve_client_port", lambda p: 5476)
+        monkeypatch.setattr(cli_server.service_controller, "stop_service", lambda: True)
+        monkeypatch.setattr(
+            cli_server.service_controller, "current_platform", lambda: Platform.LAUNCHD
+        )
+
+        def unreachable(home):  # pragma: no cover - asserts the launchd path
+            raise AssertionError("the lock is not read after a launchd stop")
+
+        stopped: list[bool] = []
+        monkeypatch.setattr(cli_server, "lock_holder", unreachable)
+        monkeypatch.setattr(cli_server, "_stop_mcp_gateway_daemon", lambda: stopped.append(True))
+        cli_server._stop(None)
+        assert "✅ Stopped kirocrew service" in capsys.readouterr().out
+        assert stopped == [True]
 
     def test_explicit_port_bypasses_the_service(self, monkeypatch, sel_rec, capsys) -> None:
         monkeypatch.setattr(cli_server, "resolve_client_port", lambda p: 8123)
@@ -96,7 +184,9 @@ class TestStopLockHolderFallback:
         """Record every pid the command would signal, on either platform."""
         sent: list[int] = []
         monkeypatch.setattr(os, "kill", lambda pid, sig: sent.append(pid))
-        monkeypatch.setattr(platform_compat, "kill_process_tree", lambda pid, sig: sent.append(pid))
+        monkeypatch.setattr(
+            platform_compat, "kill_process_tree", lambda pid, sig, **_k: sent.append(pid)
+        )
         return sent
 
     def test_live_kirocrew_lock_holder_is_refused_and_named(
@@ -290,7 +380,7 @@ class TestRestartIndeterminateLock:
 
 
 class TestStopOnWindows:
-    """The Windows branch kills the whole tree via ``platform_compat``."""
+    """The Windows tree kill, for a gateway that refused the authenticated shutdown."""
 
     @pytest.fixture(autouse=True)
     # nosemgrep: kirocrew.test-autouse-shared-monkeypatch -- pre-existing class-scoped autouse fixture moved verbatim and no test in the cli_server coverage files calls monkeypatch.undo()
@@ -304,30 +394,75 @@ class TestStopOnWindows:
         # flake-ok: pre-existing time.sleep stub moved verbatim; the stop path's exit poll returns at once and no test waits on real time
         # nosemgrep: kirocrew.test-stdlib-clock-rebound -- pre-existing time.sleep stub moved verbatim so the stop path's exit poll returns at once
         monkeypatch.setattr("time.sleep", lambda s: None)
+        monkeypatch.setattr(cli_server, "_request_gateway_shutdown", lambda port: False)
 
     def test_tree_kill_reports_terminated(self, monkeypatch, sel_rec, capsys) -> None:
         seen: list[int] = []
-        monkeypatch.setattr(platform_compat, "kill_process_tree", lambda pid, sig: seen.append(pid))
+        monkeypatch.setattr(
+            platform_compat, "kill_process_tree", lambda pid, sig, **_k: seen.append(pid)
+        )
         cli_server._stop(None)
         out = capsys.readouterr().out
         assert seen == [4242]
         assert "Terminated gateway (pid 4242)" in out
         assert sel_rec.calls[-1]["outcome"] == "allowed"
 
+    def test_tree_kill_gets_a_bound_a_big_tree_fits_in(self, monkeypatch, sel_rec) -> None:
+        """A 1,500-process tree took taskkill 11.9 s; the shared 5 s bound read it as denied."""
+        bounds: list[float] = []
+        monkeypatch.setattr(
+            platform_compat,
+            "kill_process_tree",
+            lambda pid, sig, *, timeout=5: bounds.append(timeout),
+        )
+        cli_server._stop(None)
+        assert bounds and bounds[0] >= 60
+
     def test_already_gone_pid_is_not_reported_as_stopped(
         self, monkeypatch, sel_rec, capsys
     ) -> None:
-        def gone(pid, sig):
+        def gone(pid, sig, **_k):
             raise ProcessLookupError
 
         monkeypatch.setattr(platform_compat, "kill_process_tree", gone)
+        monkeypatch.setattr(platform_compat, "pid_exists", lambda pid: False)
         with pytest.raises(SystemExit) as exc:
             cli_server._stop(None)
         assert exc.value.code == 1
         assert "process already exited" in capsys.readouterr().out
 
+    def test_a_tree_walk_that_outlived_a_child_still_stops(self, monkeypatch, sel_rec, capsys):
+        """taskkill /T exits 128 when a child leaves during the walk; the gateway it ended
+        was alive just before, so the stop succeeded."""
+
+        def rc128(pid, sig, **_k):
+            raise ProcessLookupError("[taskkill rc=128] not found")
+
+        monkeypatch.setattr(platform_compat, "kill_process_tree", rc128)
+        monkeypatch.setattr(platform_compat, "pid_exists", lambda pid: True)
+        cli_server._stop(None)
+        out = capsys.readouterr().out
+        assert "Terminated gateway (pid 4242)" in out
+        assert "process already exited" not in out
+        assert sel_rec.calls[-1]["outcome"] == "allowed"
+
+    def test_a_tree_walk_past_its_bound_is_not_a_permission_error(
+        self, monkeypatch, sel_rec, capsys
+    ) -> None:
+        def slow(pid, sig, **_k):
+            raise TimeoutError("taskkill /T did not finish")
+
+        monkeypatch.setattr(platform_compat, "kill_process_tree", slow)
+        monkeypatch.setattr(platform_compat, "pid_exists", lambda pid: True)
+        with pytest.raises(SystemExit) as exc:
+            cli_server._stop(None)
+        assert exc.value.code == 1
+        out = capsys.readouterr().out
+        assert "did not finish within" in out
+        assert "No permission" not in out
+
     def test_permission_error_asks_for_sudo_and_exits(self, monkeypatch, sel_rec, capsys) -> None:
-        def denied(pid, sig):
+        def denied(pid, sig, **_k):
             raise PermissionError
 
         monkeypatch.setattr(platform_compat, "kill_process_tree", denied)
@@ -337,10 +472,71 @@ class TestStopOnWindows:
         assert "No permission to stop pid 4242" in capsys.readouterr().out
         assert sel_rec.calls[-1]["outcome"] == "denied"
 
+    def test_denied_row_carries_the_exit_code_taskkill_returned(self, monkeypatch, sel_rec) -> None:
+        """The denied audit row names taskkill's code for each denied pid, as data."""
+        with pytest.raises(PermissionError) as refused:
+            platform_compat_kill._raise_taskkill_error(4242, 5, b"ERROR: Access is denied.")
+
+        def denied(pid, sig, **_k):
+            raise refused.value
+
+        monkeypatch.setattr(platform_compat, "kill_process_tree", denied)
+        with pytest.raises(SystemExit):
+            cli_server._stop(None)
+        assert sel_rec.calls[-1]["outcome"] == "denied"
+        assert sel_rec.calls[-1]["resources"] == "pids=[4242] port=5476 taskkill_exit=[5]"
+
+    def test_permission_error_points_at_an_elevated_terminal_not_sudo(
+        self, monkeypatch, capsys
+    ) -> None:
+        """Windows has no sudo: taskkill is denied across an elevation boundary."""
+
+        def denied(pid, sig, **_k):
+            raise PermissionError
+
+        monkeypatch.setattr(platform_compat, "kill_process_tree", denied)
+        with pytest.raises(SystemExit):
+            cli_server._stop(None)
+        out = capsys.readouterr().out
+        assert "Administrator terminal" in out
+        assert "sudo" not in out
+
+    def test_permission_error_on_posix_keeps_the_sudo_line(self, monkeypatch, capsys) -> None:
+        """Only the Windows text changes; POSIX prints main's line byte for byte."""
+
+        def denied(pid, sig, **_k):
+            raise PermissionError
+
+        monkeypatch.setattr(platform_compat, "IS_WINDOWS", False)
+        monkeypatch.setattr(os, "kill", denied)
+        with pytest.raises(SystemExit):
+            cli_server._stop(None)
+        assert "❌ No permission to stop pid 4242 — try: sudo kirocrew stop\n" in (
+            capsys.readouterr().out
+        )
+
+    @pytest.mark.parametrize(
+        ("windows", "pids", "sep", "expected"),
+        [
+            (True, [4242], " ", "taskkill /PID 4242 /T /F"),
+            (True, [1, 2], ", ", "taskkill /PID 1 /PID 2 /T /F"),
+            (False, [4242], " ", "kill -9 4242"),
+            (False, [1, 2], " ", "kill -9 1 2"),  # port reclaim log, as on main
+            (False, [1, 2], ", ", "kill -9 1, 2"),  # restart refusal, as on main
+        ],
+    )
+    def test_force_stop_command_is_the_platform_s_own(
+        self, monkeypatch, windows, pids, sep, expected
+    ) -> None:
+        from kiro_crew.cli_server_stop import _force_stop_command
+
+        monkeypatch.setattr(platform_compat, "IS_WINDOWS", windows)
+        assert _force_stop_command(pids, posix_sep=sep) == expected
+
     def test_generic_taskkill_failure_rechecks_liveness(self, monkeypatch, capsys) -> None:
         """An OSError from taskkill is only "denied" if the pid is still alive."""
 
-        def oserr(pid, sig):
+        def oserr(pid, sig, **_k):
             raise OSError("taskkill exit 1")
 
         monkeypatch.setattr(platform_compat, "kill_process_tree", oserr)
@@ -351,7 +547,7 @@ class TestStopOnWindows:
         assert "No permission to stop pid 4242" in capsys.readouterr().out
 
     def test_generic_taskkill_failure_on_dead_pid_is_not_denied(self, monkeypatch, capsys) -> None:
-        def oserr(pid, sig):
+        def oserr(pid, sig, **_k):
             raise OSError("taskkill exit 1")
 
         monkeypatch.setattr(platform_compat, "kill_process_tree", oserr)
@@ -381,14 +577,14 @@ class TestServiceCmd:
         ],
     )
     def test_action_forwards_and_audits(self, monkeypatch, sel_rec, action, fn, operation) -> None:
-        monkeypatch.setattr(cli_server.service_controller, fn, lambda: 0)
+        monkeypatch.setattr(cli_server.service_controller, fn, lambda **_kw: 0)
         rc = cli_server._service_cmd(argparse.Namespace(service_action=action))
         assert rc == 0
         assert sel_rec.operations == [operation]
         assert sel_rec.calls[0]["outcome"] == "allowed"
 
     def test_nonzero_rc_is_audited_as_error(self, monkeypatch, sel_rec) -> None:
-        monkeypatch.setattr(cli_server.service_controller, "install_service", lambda: 3)
+        monkeypatch.setattr(cli_server.service_controller, "install_service", lambda **_kw: 3)
         assert cli_server._service_cmd(argparse.Namespace(service_action="install")) == 3
         assert sel_rec.calls[0]["outcome"] == "error"
         assert "rc=3" in sel_rec.calls[0]["resources"]
@@ -958,6 +1154,9 @@ class _Result:
         self.name = "demo"
         self.task_id = "t-1"
         self.tasks = [1, 2, 3]
+        # Project's memory flags at their defaults (a full-memory run).
+        self.include_memory = True
+        self.memory_default = False
 
 
 @pytest.fixture
@@ -1020,7 +1219,7 @@ def _spec(tmp_path: Path) -> Path:
 
 
 class TestRunTask:
-    """Spec validation, embedding degradation, and the three terminal statuses."""
+    """Spec validation, embedding degradation, and the four end statuses."""
 
     def test_missing_spec_exits_before_building_anything(self, tmp_path, capsys) -> None:
         args = argparse.Namespace(spec=str(tmp_path / "nope.md"))
@@ -1049,6 +1248,47 @@ class TestRunTask:
         out = capsys.readouterr().out
         assert "Task completed" in out and "(3 steps)" in out
 
+    @pytest.mark.parametrize(
+        "error",
+        [
+            ValueError("Spec file is empty"),
+            PermissionError("Spec file refused by the file gate: task.md"),
+            FileTooLargeError("task.md is larger than the read limit"),
+        ],
+        ids=["empty", "gate-refused", "too-large"],
+    )
+    def test_a_spec_the_runner_rejects_exits_one_with_a_message(
+        self, taskrunner_env, tmp_path, monkeypatch, capsys, error
+    ) -> None:
+        """The runner's own spec checks end like the missing-spec check: one
+        clear line and exit 1, never a traceback, with the session pool closed."""
+
+        class _RejectingRunner:
+            def __init__(self, **kw) -> None:
+                pass
+
+            async def run(self, spec_path, name=""):
+                raise error
+
+        monkeypatch.setattr(cli_server, "TaskRunner", _RejectingRunner)
+        args = argparse.Namespace(
+            spec=str(_spec(tmp_path)), no_test=False, fresh=False, timeout=0, name=""
+        )
+        with pytest.raises(SystemExit) as exc:
+            asyncio.run(cli_server._run_task(args))
+        assert exc.value.code == 1
+        assert str(error) in capsys.readouterr().err
+        assert taskrunner_env["sessions"].closed is True
+
+    def test_a_failed_task_still_closes_the_session_pool(self, taskrunner_env, tmp_path) -> None:
+        taskrunner_env["install_runner"](_Result("failed"))
+        args = argparse.Namespace(
+            spec=str(_spec(tmp_path)), no_test=False, fresh=False, timeout=0, name=""
+        )
+        with pytest.raises(SystemExit):
+            asyncio.run(cli_server._run_task(args))
+        assert taskrunner_env["sessions"].closed is True
+
     def test_configured_test_command_reaches_the_runner(
         self, taskrunner_env, tmp_path, monkeypatch
     ) -> None:
@@ -1070,8 +1310,8 @@ class TestRunTask:
     def test_builtin_sync_runs_through_the_explicit_seam(
         self, taskrunner_env, tmp_path, monkeypatch
     ) -> None:
-        # _run_task runs on a loop, where construction-time sync skips
-        # itself: the loader must be built with install_builtins=False and
+        # _run_task builds the loader off the loop, where construction would
+        # run the sync itself: it must be built with install_builtins=False and
         # have sync_builtins driven through the explicit off-loop seam.
         created: list[_FakeStore] = []
 
@@ -1090,6 +1330,26 @@ class TestRunTask:
             inst.kwargs.get("install_builtins") is False and inst.builtins_synced
             for inst in created
         )
+
+    def test_skills_loader_is_built_off_the_loop(
+        self, taskrunner_env, tmp_path, monkeypatch
+    ) -> None:
+        # Its constructor resolves every skills.extra_paths root, which blocks
+        # until a slow or network mount answers.
+        built_on: list[int] = []
+
+        class _SpyLoader(_FakeStore):
+            def __init__(self, *a, **kw) -> None:
+                super().__init__(*a, **kw)
+                built_on.append(threading.get_ident())
+
+        monkeypatch.setattr(cli_server, "SkillsLoader", _SpyLoader)
+        taskrunner_env["install_runner"](_Result("completed"))
+        args = argparse.Namespace(
+            spec=str(_spec(tmp_path)), no_test=True, fresh=False, timeout=0, name=""
+        )
+        asyncio.run(cli_server._run_task(args))
+        assert built_on and threading.get_ident() not in built_on
 
     def test_consolidator_gets_the_configured_migrated_flag(
         self, taskrunner_env, tmp_path, monkeypatch
@@ -1151,6 +1411,38 @@ class TestRunTask:
         assert exc.value.code == 1
         assert "step 2 blew up" in capsys.readouterr().err
 
+    def test_a_planning_sandbox_refusal_prints_its_own_text_on_stderr(
+        self, taskrunner_env, tmp_path, monkeypatch, capsys
+    ) -> None:
+        from kiro_crew.sandbox import SandboxUnavailableError
+        from kiro_crew.taskrunner_parts import run_reporting
+
+        refusal = "Sandbox backend unavailable. Run X."
+        result = _Result("failed", error="Failed to decompose spec into tasks")
+
+        class _Refusing:
+            async def _decompose(self, *_a, **_k):
+                raise SandboxUnavailableError(refusal, kind="no_backend", detail="userns denied")
+
+        async def _run(self, spec_path, name=""):
+            # The refusal is met in the task that awaits the run, as in ``TaskRunner.run``.
+            await run_reporting.decompose_recording_refusal(
+                _Refusing(), result, result.error, "spec"  # type: ignore[arg-type]
+            )
+            return result
+
+        taskrunner_env["install_runner"](result)
+        monkeypatch.setattr(cli_server.TaskRunner, "run", _run)
+        args = argparse.Namespace(
+            spec=str(_spec(tmp_path)), no_test=False, fresh=False, timeout=0, name=""
+        )
+        with pytest.raises(SystemExit) as exc:
+            asyncio.run(cli_server._run_task(args))
+        assert exc.value.code == 1
+        err = capsys.readouterr().err
+        assert f"Task failed (demo): {refusal}" in err
+        assert "Failed to decompose" not in err
+
     def test_cancelled_task_exits_one(self, taskrunner_env, tmp_path, capsys) -> None:
         taskrunner_env["install_runner"](_Result("cancelled"))
         args = argparse.Namespace(
@@ -1160,6 +1452,19 @@ class TestRunTask:
             asyncio.run(cli_server._run_task(args))
         assert exc.value.code == 1
         assert "cancelled" in capsys.readouterr().out
+
+    def test_a_paused_task_exits_one_with_its_question(
+        self, taskrunner_env, tmp_path, capsys
+    ) -> None:
+        error = "Task 1 is waiting on input — paused: Access is missing. [Retry | Skip]"
+        taskrunner_env["install_runner"](_Result("paused", error=error))
+        args = argparse.Namespace(
+            spec=str(_spec(tmp_path)), no_test=False, fresh=False, timeout=0, name=""
+        )
+        with pytest.raises(SystemExit) as exc:
+            asyncio.run(cli_server._run_task(args))
+        assert exc.value.code == 1
+        assert f"Task paused (demo): {error}" in capsys.readouterr().err
 
     def test_embed_fn_is_bound_when_the_model_is_present(self, taskrunner_env, tmp_path) -> None:
         taskrunner_env["install_runner"](_Result("completed"))

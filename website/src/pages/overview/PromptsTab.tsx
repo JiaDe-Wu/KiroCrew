@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useRef, useCallback } from 'react'
+import { useState, useEffect, useMemo, useRef, useCallback, type RefObject } from 'react'
 import { ScrollText, Pencil, Trash2, MessageSquare } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
@@ -21,6 +21,9 @@ import { MORE_BELOW_MASK } from '../../components/ModelEffortDropdown'
 import { useProvider } from '../../providers'
 
 import { i18nT } from '../../i18n/t'
+import { Trans } from 'react-i18next'
+import { queryReadFailed } from '../../utils/queryReadFailed'
+import { compareText } from '../../i18n/format'
 interface Prompt {
   name: string
   fullName: string
@@ -35,7 +38,10 @@ interface Prompt {
  *  rather than `dvh`. Kept identical so the two tabs cannot drift apart. */
 const PANE_SHELL_CLASS = 'flex gap-3 -mx-2 md:mx-0 h-[calc(100vh-260px)] supports-[height:100svh]:h-[calc(100svh-260px)] min-h-[420px]'
 
-function SlotPicker({ prompt, onClose }: { prompt: Prompt; onClose: () => void }) {
+/** `host` is the element a press must be outside of to close the menu. It holds
+ *  the button that opens the menu, so a press on that button is not an outside
+ *  press and the button's own toggle closes the menu. */
+function SlotPicker({ prompt, onClose, host }: { prompt: Prompt; onClose: () => void; host?: RefObject<HTMLElement | null> }) {
   const slots = useAppSelector(s => s.dashboard.slots)
   const dispatch = useAppDispatch()
   const navigate = useNavigate()
@@ -44,10 +50,13 @@ function SlotPicker({ prompt, onClose }: { prompt: Prompt; onClose: () => void }
   onCloseRef.current = onClose
 
   useEffect(() => {
-    const handler = (e: MouseEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) onCloseRef.current() }
+    const handler = (e: MouseEvent) => {
+      const inside = host?.current ?? ref.current
+      if (inside && !inside.contains(e.target as Node)) onCloseRef.current()
+    }
     document.addEventListener('mousedown', handler)
     return () => document.removeEventListener('mousedown', handler)
-  }, [])
+  }, [host])
 
   const send = (slotKey?: string) => {
     dispatch(setPendingInput(`@${prompt.fullName}`))
@@ -92,11 +101,13 @@ export default function PromptsTab() {
   const [content, setContent] = useState('')
   const [filter, setFilter] = useState('')
   const [pickerOpen, setPickerOpen] = useState(false)
+  const pickerHostRef = useRef<HTMLDivElement>(null)
 
-  const { data: prompts = [], isLoading: loading, isFetching, error, refetch } = useQuery<Prompt[]>({
+  const promptsQuery = useQuery<Prompt[]>({
     queryKey: ['prompts'],
     queryFn: api.prompts,
   })
+  const { data: prompts = [], isLoading: loading, isFetching, error, refetch } = promptsQuery
 
   const EMPTY_FORM: PromptFormData = { name: '', description: '', scope: 'global', body: '' }
   const [creating, setCreating] = useState(false)
@@ -244,7 +255,7 @@ export default function PromptsTab() {
   const grouped = useMemo(() => {
     const g: Record<string, Prompt[]> = {}
     for (const p of filteredPackage) (g[p.package || 'unknown'] ||= []).push(p)
-    return Object.entries(g).sort(([a], [b]) => a.localeCompare(b))
+    return Object.entries(g).sort(([a], [b]) => compareText(a, b))
   }, [filteredPackage])
 
   // A long list is cut at the pane's height, and with the scrollbar hidden
@@ -377,8 +388,7 @@ export default function PromptsTab() {
   // alongside it — the browser's own Back/Forward button. A reload, a tab close,
   // or navigating the browser off the dashboard entirely destroys the same
   // draft, and `beforeunload` is the only thing the platform offers there — the
-  // same idiom, for the same reason, as ArtifactDetailPage, PapyrusPage,
-  // MdNotebook and ChatPage.
+  // same idiom, for the same reason, as ArtifactDetailPage and ChatPage.
   //
   // Still NOT covered, and deliberately named rather than implied: an in-app
   // `navigate()` caller that neither asks nor runs inside `useGuardedLeave`.
@@ -449,6 +459,10 @@ export default function PromptsTab() {
     const best = bestFilterMatch(allFiltered, filter, p => [p.name, p.fullName])
     if (best && promptKey(best) !== selectedKey) {
       userPickedRef.current = false
+      // Same reset `select` does: the error and the open menu belong to the
+      // prompt that was on screen, not to the one picked here.
+      setMutationError('')
+      setPickerOpen(false)
       setSelectedKey(promptKey(best))
       void load(best)
     }
@@ -497,9 +511,9 @@ export default function PromptsTab() {
     }
   }
   const useInChatBtn = selected ? (
-    <div className="relative">
+    <div ref={pickerHostRef} className="relative">
       <Btn aria-expanded={pickerOpen} onClick={() => setPickerOpen(!pickerOpen)}><MessageSquare className="lucide-inline" /> {i18nT('pages.overview.promptsTab.use_in_chat')}</Btn>
-      {pickerOpen && <SlotPicker prompt={selected} onClose={() => setPickerOpen(false)} />}
+      {pickerOpen && <SlotPicker prompt={selected} onClose={() => setPickerOpen(false)} host={pickerHostRef} />}
     </div>
   ) : null
   const editBtn = (
@@ -517,9 +531,12 @@ export default function PromptsTab() {
 
   return (<>
     <Card>
-      <CardTitle><ScrollText className="lucide-inline" /> {i18nT('pages.overview.promptsTab.prompts')} <InfoTip text={i18nT('pages.overview.promptsTab.saved_prompts_from', { registry: provider.labels.pluginRegistryName.toLowerCase() })} /> <span className="ml-auto"><Btn primary onClick={() => { setMutationError(''); setCreateForm(EMPTY_FORM); setCreating(true) }}>{i18nT('pages.overview.promptsTab.create_new_prompt')}</Btn></span></CardTitle>
+      <CardTitle><ScrollText className="lucide-inline" /> {i18nT('pages.overview.promptsTab.prompts')} <InfoTip text={i18nT('pages.overview.promptsTab.saved_prompts_from', { registry: provider.labels.pluginRegistryName })} /> <span className="ml-auto"><Btn primary onClick={() => { setMutationError(''); setCreateForm(EMPTY_FORM); setCreating(true) }}>{i18nT('pages.overview.promptsTab.create_new_prompt')}</Btn></span></CardTitle>
       <p className="text-muted text-[13px] mb-3 leading-relaxed">
-        {i18nT('pages.overview.promptsTab.invoke_in_chat')} <code className="text-[12px]">{i18nT('pages.overview.promptsTab.agent_sop_name')}</code> {i18nT('pages.overview.promptsTab.or')} <code className="text-[12px]">{i18nT('pages.overview.promptsTab.prompts_get_name')}</code>{i18nT('pages.overview.promptsTab.prompts_are_loaded_on_demand_they_don_t_consume')}
+        <Trans
+          i18nKey="pages.overview.promptsTab.invoke_prompts_in_chat"
+          components={{ sop: <code className="text-[12px]">{i18nT('pages.overview.promptsTab.agent_sop_name')}</code>, get: <code className="text-[12px]">{i18nT('pages.overview.promptsTab.prompts_get_name')}</code> }}
+        />
       </p>
       {prompts.length > 0 && (
         <div className="mb-3">
@@ -532,13 +549,17 @@ export default function PromptsTab() {
           recovers the journal report from the message and carries the agent
           hand-off (askAgent is safe here -- the list read holds no draft), and
           the retry refetches the same query. */}
-      {error && (
+      {/* queryReadFailed, not `error`: a retry with no cached prompts clears
+          `error` while it reads, which would unmount the Retry the user just
+          pressed. The busy Retry is aria-disabled, not disabled, so it keeps
+          keyboard focus. */}
+      {queryReadFailed(promptsQuery) && (
         <div className="px-3 py-4 flex flex-col items-start gap-2">
-          <ErrorNotice
+          {error && <ErrorNotice
             message={error.message || i18nT('pages.overview.promptsTab.failed_to_load_prompts')}
             askAgent
-          />
-          <Btn disabled={isFetching} onClick={() => void refetch()}>
+          />}
+          <Btn className="aria-disabled:opacity-30 aria-disabled:cursor-default" aria-disabled={isFetching || undefined} onClick={() => { if (!isFetching) void refetch() }}>
             {i18nT('pages.overview.promptsTab.retry_read')}
           </Btn>
         </div>

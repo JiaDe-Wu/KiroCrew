@@ -47,20 +47,39 @@ from kiro_crew.history_cache import (
     _TranscriptIndexBase,
     _TranscriptRowIndexEntry,
 )
+from kiro_crew.history_files import (
+    purge_staged_archive,
+    restore_staged_archive,
+    stage_archive_removal,
+)
+from kiro_crew.history_metadata_line import (  # noqa: F401 - facade surface
+    METADATA_LINE_CORRUPT,
+    METADATA_LINE_READABLE,
+    METADATA_LINE_TRANSIENT,
+    parse_metadata_line,
+)
 from kiro_crew.history_projection_contract import (
     _HISTORY_LOGGER,
-    METADATA_LINE_CORRUPT,
     TranscriptRevisionChanged,
     _history_facade,
 )
-from kiro_crew.history_rewrite import rewrite_metadata_line, rewrite_transcript
+from kiro_crew.history_rewrite import (
+    rewrite_head_streaming,
+    rewrite_metadata_line,
+    rewrite_transcript,
+)
 from kiro_crew.jsonl_util import (
     bounded_raw_records,
     raise_if_splitlines_boundary,
     strict_raw_records_with_offsets,
 )
 from kiro_crew.preview_text import speech_preview
-from kiro_crew.transcript_count import count_messages, message_row
+from kiro_crew.transcript_count import (
+    bump_after_append,
+    count_messages,
+    message_row,
+    stamp_before_append,
+)
 from kiro_crew.warm_task_brief_contract import is_warm_task_brief_message
 
 if TYPE_CHECKING:
@@ -82,7 +101,11 @@ def _split_transcript_head(data: bytes) -> tuple[list[str], bool]:
     except UnicodeDecodeError:
         first = None
     text = (first or "") + rest.decode("utf-8")
-    lines = text.replace("\r\n", "\n").replace("\r", "\n").splitlines(keepends=True)
+    del data, head, rest
+    if "\r" in text:
+        # Two whole-file copies, so only for a file that has a ``\r`` at all.
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.splitlines(keepends=True)
     if first is None:
         # A placeholder the caller's JSON parse rejects, so it takes the
         # corrupt-line rewrite and replaces it with a real metadata line.
@@ -102,6 +125,26 @@ def _split_transcript_bytes(data: bytes) -> list[str]:
     return _split_transcript_head(data)[0]
 
 
+def metadata_record_for_update(metadata: dict, fields: dict, *, healing_corrupt_line: bool) -> dict:
+    """Build the exact metadata object a metadata update serializes.
+
+    Shared by the writer and by callers that must bound the line before writing it.
+    """
+    if healing_corrupt_line:
+        record = {
+            "_type": "metadata",
+            "last_consolidated": 0,
+            "memory_mode": STRICTEST_MEMORY_MODE,
+        }
+    else:
+        record = dict(metadata)
+    record.update(fields)
+    if healing_corrupt_line:
+        record["memory_mode"] = STRICTEST_MEMORY_MODE
+        record.pop("memory_store", None)
+    return record
+
+
 class SessionMetadataProjection:
     """Locked metadata mutation and permanent session deletion operations."""
 
@@ -114,6 +157,7 @@ class SessionMetadataProjection:
         key: str,
         *,
         skip_pinned: Literal[False] = ...,
+        keep_archive: bool = ...,
     ) -> bool: ...
 
     @overload
@@ -122,6 +166,7 @@ class SessionMetadataProjection:
         key: str,
         *,
         skip_pinned: Literal[True],
+        keep_archive: bool = ...,
     ) -> bool | None: ...
 
     def delete_session(
@@ -129,8 +174,13 @@ class SessionMetadataProjection:
         key: str,
         *,
         skip_pinned: bool = False,
+        keep_archive: bool = False,
     ) -> bool | None:
         """Delete a session atomically with its optional pin check.
+
+        ``keep_archive`` leaves the archive segments in place, for a caller that
+        moves the conversation rather than deleting it (the channel migration
+        merges only the live rows of the copy it retires).
 
         ``None`` means deletion was skipped because pinned metadata was
         unreadable or asserted the pin.  The lock sidecar intentionally remains:
@@ -189,6 +239,28 @@ class SessionMetadataProjection:
                         "delete_session: search index present but unreadable, so a "
                         "copy of this session's text may remain; not deleting "
                         "key=%s (remove the index to proceed)",
+                        key,
+                    )
+                    return False
+                # The chat's history search cache keeps its redacted message
+                # text, so it goes before the transcript too.
+                from kiro_crew import chat_search_cache
+
+                if existed and not chat_search_cache.drop(self._log._dir, identities):
+                    _HISTORY_LOGGER.warning(
+                        "delete_session: could not remove the chat's search cache, "
+                        "not deleting key=%s",
+                        key,
+                    )
+                    return False
+                # The chunk store holds data derived from this text under the
+                # same contract: drop() succeeds when no store file exists and
+                # fails when one exists and cannot be opened or erased.
+                vector_store = self._log._catalog_projection.vector_store
+                if existed and not vector_store.drop(identities):
+                    _HISTORY_LOGGER.warning(
+                        "delete_session: could not remove the session's chunk rows, "
+                        "not deleting key=%s",
                         key,
                     )
                     return False
@@ -307,9 +379,34 @@ class SessionMetadataProjection:
                             exc_info=True,
                         )
                         return False
+                # The archive holds the rotated head and the rows a rewind dropped:
+                # this conversation's own text. Left behind, a later session under
+                # the same key would read it as its own older history. Staged in
+                # the same step as the unlink, so a refusal of either keeps both.
+                # Gated on ``existed`` like the derived-row drops above, which
+                # must go before the text they were derived from. Every spelling
+                # of the key that names no other transcript: a legacy Slack file
+                # lives under the bare ``<ts>`` while a rewrite archives under the
+                # canonical key's spelling, and the lock covers all of them.
+                archive_staged: list[tuple[Path, Path]] = []
                 try:
+                    adir = _history_facade()._archive_dir(path.parent)
+                    if existed and not keep_archive and platform_compat.is_link_or_junction(adir):
+                        # A link would carry the delete outside the session store,
+                        # onto files that are not ours: leave the segments.
+                        _HISTORY_LOGGER.warning(
+                            "delete_session: archive directory is a link, its segments "
+                            "for key=%s are left in place",
+                            key,
+                        )
+                    elif existed and not keep_archive:
+                        safe_key = _history_facade()._safe_key
+                        for stem in dict.fromkeys(safe_key(i) for i in sorted(identities)):
+                            if stem == path.stem or not (path.parent / f"{stem}.jsonl").exists():
+                                archive_staged += stage_archive_removal(adir, stem)
                     path.unlink(missing_ok=True)
                 except OSError:
+                    restore_staged_archive(archive_staged)
                     if staged is not None:
                         restore_staged_attachments(staged, path.parent, path.stem)
                     if threads_staged is not None:
@@ -333,6 +430,7 @@ class SessionMetadataProjection:
                     if threads_dir_fd >= 0:
                         os.close(threads_dir_fd)
                     return False
+                purge_staged_archive(archive_staged)
                 if staged is not None:
                     purge_staged_attachments(staged)
                 if threads_staged is not None:
@@ -383,7 +481,9 @@ class SessionMetadataProjection:
         the lock.
         """
         rewrite_metadata_line(
-            self._log, key, lambda _path, text: self._metadata_replacement(key, text, fields)
+            self._log,
+            key,
+            lambda _path, head, _rows: self._metadata_replacement(key, head, fields),
         )
         if "tab_id" in fields:
             self._log.invalidate_tab_id_cache()
@@ -496,6 +596,22 @@ class SessionMetadataProjection:
         """
         path = self._log._path(key)
         previous_mtime = _history_facade()._safe_mtime(path)
+        # Only line 0 changes, so the rows are copied in chunks rather than read
+        # into memory; None means this file needs the whole-file path below.
+        count_before = stamp_before_append(path)
+        streamed = rewrite_head_streaming(
+            path,
+            lambda head: self._metadata_replacement(key, head, fields),
+            fsync=durable,
+            replace_budget_s=TRANSCRIPT_REPLACE_BUDGET_SECONDS,
+        )
+        if streamed is not None:
+            if streamed:
+                _history_facade()._restore_mtime(path, previous_mtime)
+                # The rows are unchanged, so their stored count still holds.
+                bump_after_append(path, count_before, "")
+                self._log._invalidate_cache(key)
+            return streamed
         # An undecodable first line comes back as a blank placeholder, so the
         # corrupt-line rewrite below can replace it (see _split_transcript_bytes).
         text = "".join(_split_transcript_bytes(path.read_bytes())) if path.exists() else None
@@ -549,15 +665,12 @@ class SessionMetadataProjection:
                     STRICTEST_MEMORY_MODE,
                 )
                 healing_corrupt_line = True
-                metadata = {
-                    "_type": "metadata",
-                    "last_consolidated": 0,
-                    "memory_mode": STRICTEST_MEMORY_MODE,
-                }
-            if not isinstance(metadata, dict):
-                return None
-            if metadata.get("_type") != "metadata":
-                return None
+                metadata = {}
+            if not healing_corrupt_line:
+                if not isinstance(metadata, dict):
+                    return None
+                if metadata.get("_type") != "metadata":
+                    return None
         else:
             self._log._dir.mkdir(parents=True, exist_ok=True)
             metadata = {
@@ -567,10 +680,9 @@ class SessionMetadataProjection:
             }
             lines = [""]
 
-        metadata.update(fields)
-        if healing_corrupt_line:
-            metadata["memory_mode"] = STRICTEST_MEMORY_MODE
-            metadata.pop("memory_store", None)
+        metadata = metadata_record_for_update(
+            metadata, fields, healing_corrupt_line=healing_corrupt_line
+        )
         lines[0] = json.dumps(metadata) + "\n"
         return "".join(lines).encode("utf-8")
 
@@ -682,8 +794,6 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _TRANSCRIPT_PAGE_READ_ATTEMPTS,
         _TRANSCRIPT_READ_CHUNK,
         DISPLAY_ONLY_ROLES,
-        METADATA_LINE_READABLE,
-        METADATA_LINE_TRANSIENT,
         ChainRevision,
         TranscriptPage,
         _facade_flock_acquire_timeout,

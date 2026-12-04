@@ -15,12 +15,12 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from acp_runtime_helpers import _answering_send_for_answer
 
 from kiro_crew.acp.session_handle import AcpSessionHandle
 from kiro_crew.acp.types import (
     ACP_BACKEND_KAS,
     ACP_BACKENDS_EFFORT_VIA_CONFIG_OPTION,
-    JsonRpcMessage,
     effort_config_option_id,
 )
 from kiro_crew.providers.acp import AcpProvider
@@ -129,9 +129,8 @@ async def test_the_handle_adopts_the_options_a_config_write_returns() -> None:
     runtime.acp_backend = ACP_BACKEND_KAS
     handle = AcpSessionHandle("s1", asyncio.Queue(), runtime)
     handle._config_options = [{"type": "select", "id": "model", "currentValue": "auto"}]
-    handle._send_awaited = AsyncMock(return_value=7)  # type: ignore[method-assign]
-    handle._wait_for_response = AsyncMock(  # type: ignore[method-assign]
-        return_value=JsonRpcMessage(id=7, result={"configOptions": KAS_OPTIONS_WITH_MODEL})
+    runtime.send_request_for_answer = _answering_send_for_answer(
+        {"configOptions": KAS_OPTIONS_WITH_MODEL}
     )
     handle._sync_effort_levels = MagicMock()  # type: ignore[method-assign]
     assert handle.supports_config_option("effortLevel") is False
@@ -149,11 +148,95 @@ async def test_a_result_without_options_keeps_the_cached_list() -> None:
     runtime.acp_backend = ACP_BACKEND_KAS
     handle = AcpSessionHandle("s1", asyncio.Queue(), runtime)
     handle._config_options = list(KAS_OPTIONS_WITH_MODEL)
-    handle._send_awaited = AsyncMock(return_value=7)  # type: ignore[method-assign]
-    handle._wait_for_response = AsyncMock(  # type: ignore[method-assign]
-        return_value=JsonRpcMessage(id=7, result={})
-    )
+    runtime.send_request_for_answer = _answering_send_for_answer({})
 
     await handle.set_config_option("effortLevel", "high")
 
     assert handle._config_options == KAS_OPTIONS_WITH_MODEL
+
+
+def _kas_handle() -> AcpSessionHandle:
+    runtime = MagicMock()
+    runtime.acp_backend = ACP_BACKEND_KAS
+    handle = AcpSessionHandle("s1", asyncio.Queue(), runtime)
+    handle._available_models = [{"modelId": MODEL, "name": MODEL, "description": ""}]
+    handle.set_config_option = AsyncMock()  # type: ignore[method-assign]
+    return handle
+
+
+@pytest.mark.asyncio
+async def test_an_inherited_model_is_served_under_its_applied_spelling_but_not_pinned() -> None:
+    """kiro-cli's chat.defaultModel lands on the session without becoming a pin.
+
+    The mark records the spelling KAS was sent (after the namespace fold), not the
+    raw setting, and ``model`` stays unpinned so effort binding still runs.
+    """
+    handle = _kas_handle()
+
+    await handle.set_model("global.anthropic.claude-opus-5-5[1m]", inherit=True)
+
+    assert handle.set_config_option.await_args_list == [call("model", MODEL)]
+    assert handle.model == ""
+    assert handle.served_model == MODEL
+    assert handle.inherited_model == MODEL
+
+
+@pytest.mark.asyncio
+async def test_an_explicit_pick_clears_the_inherited_mark_even_to_the_same_model() -> None:
+    """Picking away and back to the inherited model is a pin, so a restart keeps it."""
+    handle = _kas_handle()
+    await handle.set_model(MODEL, inherit=True)
+
+    await handle.set_model(MODEL)
+
+    assert handle.model == MODEL
+    assert handle.inherited_model == ""
+
+
+@pytest.mark.asyncio
+async def test_a_refused_inherit_records_no_mark() -> None:
+    """An inherited model the account does not serve is withheld, so nothing is marked."""
+    handle = _kas_handle()
+
+    await handle.set_model("claude-sonnet-4.5", inherit=True)
+
+    handle.set_config_option.assert_not_awaited()
+    assert handle.inherited_model == ""
+    assert handle.model == ""
+
+
+@pytest.mark.asyncio
+async def test_an_unbound_effort_binds_to_the_inherited_model() -> None:
+    """A level asked for with no pin binds to the model kiro-cli's setting put the
+    session on, because the inherited model does not read as pinned."""
+    from kiro_crew.acp.session_provider import AcpSessionProvider
+
+    handle = _kas_handle()
+    await handle.set_model(MODEL, inherit=True)
+    provider = _kas_provider()
+    session = AcpSessionProvider.__new__(AcpSessionProvider)
+    session._handle = handle
+    session._runtime = handle._runtime
+    provider._client = session
+    provider._unbound_effort = "high"
+    provider.change_effort = AsyncMock(return_value=True)  # type: ignore[method-assign]
+    with patch.object(AcpProvider, "_resolve_effort", return_value="high"):
+        await provider._bind_unbound_effort()
+
+    assert provider._effort_model == MODEL
+    provider.change_effort.assert_awaited_once_with("high")
+
+
+def test_an_engine_promotion_drops_the_inherited_mark() -> None:
+    """The engine moved the session off the inherited model for good: a fresh
+    conversation must not put it back."""
+    from kiro_crew.acp.engine_fallback import EngineFallbackTracker
+
+    handle = _kas_handle()
+    handle.inherited_model = MODEL
+    notice = MagicMock(promoted=True, from_model=MODEL, to_model="claude-sonnet-4.5")
+    notice.engine = "v3"
+    EngineFallbackTracker().apply(handle, [notice])
+
+    assert handle.inherited_model == ""
+    assert handle.model == ""

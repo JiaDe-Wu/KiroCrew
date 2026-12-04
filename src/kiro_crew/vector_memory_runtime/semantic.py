@@ -22,11 +22,15 @@ from typing import TYPE_CHECKING, Any
 
 from kiro_crew import context_omissions
 from kiro_crew import memory_record_metadata as record_meta
+from kiro_crew import memory_relevance_rule as _relevance_rule
 from kiro_crew import memory_schema, memory_v2
-from kiro_crew.embeddings import PRIORITY_BULK, PRIORITY_INTERACTIVE
-from kiro_crew.lesson_validation import order_by_request_relevance
+from kiro_crew.config.memory_sections import relevance_rule_mode_from
+from kiro_crew.embeddings import PRIORITY_BULK, PRIORITY_INTERACTIVE, stop_if_abandoned
+from kiro_crew.lesson_validation import LESSON_APPLIES_VALUES, order_by_request_relevance
+from kiro_crew.memory_index import recall_rows as _index_rows
 from kiro_crew.user_json import strict_json_equal
 from kiro_crew.validation import ALLOWED_LESSON_CATEGORIES
+from kiro_crew.vector_memory_runtime import embedding as _embedding
 from kiro_crew.vector_memory_runtime import lessons as _lessons
 from kiro_crew.vector_memory_runtime import term_index as _term_index
 from kiro_crew.vector_memory_runtime import text_scoring as _text_scoring
@@ -92,7 +96,7 @@ def row_bytes(row: dict[str, object]) -> int:
     """What one scoring row is charged against the set's byte budget.
 
     Strings and blobs are the user-data payload; the fixed margin accounts for
-    the four dict entries and Python object headers.
+    the five dict entries and Python object headers.
     """
     total = 256
     for value in row.values():
@@ -172,7 +176,8 @@ def _scoring_term_index(store: VectorMemoryStore, scoring: _SemanticScoringSet, 
                 key_texts.append(label.replace("_", " ").replace(".", " "))
                 texts.append(key_texts[-1])
                 texts.append(str(raw["value_json"]).lower())
-            index = _term_index.RowTermIndex.build(texts, vm.np)
+            seed = derived.pop("term_index_seed", None)  # set by _install_scoring_set
+            index = _term_index.RowTermIndex.build(texts, vm.np, previous=seed)
             derived["term_index"] = None if index is None else (index, tuple(key_texts))
     return derived["term_index"]
 
@@ -362,12 +367,12 @@ def validate_semantic(
     # rule capacity below what the bare string form always allowed, and a
     # caller with a JSONL fallback would report the lesson saved while the
     # vector store had refused it. The exemption applies ONLY when every
-    # unbounded field is measured at its RAW stored size: exact
-    # {rule, category, negative} shape, enum-bounded (or absent) category,
-    # and a None-or-string negative. The basis concatenates the UNSTRIPPED
-    # rule and negative — the same bytes that persist — so whitespace
-    # padding cannot ride past the cap; anything else (oversized category,
-    # extra key, non-string negative) is measured as its full envelope.
+    # unbounded field is measured at its RAW stored size: the known lesson
+    # key set, enum-bounded (or absent) category and tier, and a
+    # None-or-string negative. The basis concatenates the UNSTRIPPED rule
+    # and negative — the same bytes that persist — so whitespace padding
+    # cannot ride past the cap; anything else (oversized category, unknown
+    # tier, extra key, non-string negative) is measured as its full envelope.
     # Every stored byte is therefore either raw-measured or bounded by a
     # constant (the enum member and the key envelope).
     size_basis = vj
@@ -380,9 +385,12 @@ def validate_semantic(
         raw_negative = value.get("negative")
         raw_scope = value.get("repo_scope")
         raw_writer = value.get("written_by")
+        raw_applies = value.get("applies")
         if (
-            set(value.keys()) <= {"rule", "category", "negative", "repo_scope", "written_by"}
+            set(value.keys())
+            <= {"rule", "category", "negative", "repo_scope", "written_by", "applies"}
             and (cat is None or (isinstance(cat, str) and cat in ALLOWED_LESSON_CATEGORIES))
+            and (raw_applies is None or raw_applies in LESSON_APPLIES_VALUES)
             and (raw_negative is None or isinstance(raw_negative, str))
             and (raw_scope is None or isinstance(raw_scope, str))
             and (raw_writer is None or isinstance(raw_writer, dict))
@@ -775,10 +783,16 @@ def delete_semantic(
     source: str,
     *,
     expect_value_json: str | None = None,
+    refuse_source: str | None = None,
     superseded_by: str | None = None,
     supersede_reason: str | None = None,
 ) -> bool:
     """Tombstone a semantic memory entry with its full prior revision.
+
+    Pass *refuse_source* to keep a row whose stored writer is that value, or is
+    unknown (empty or NULL): the delete answers ``False`` for it. The check rides
+    in the same UPDATE as *expect_value_json*, so a same-body re-save that changes
+    only the writer cannot land between a read and the delete.
 
     Pass *expect_value_json* to make this a COMPARE-AND-DELETE: the row is
     tombstoned only while its stored body is still that value, and the answer is
@@ -844,10 +858,14 @@ def delete_semantic(
         ).fetchone()
         if row is None:
             return False
-        guard = "" if expect_value_json is None else " AND value_json = ?"
-        params: tuple[object, ...] = (
-            (now, key) if expect_value_json is None else (now, key, expect_value_json)
-        )
+        guard = ""
+        params: tuple[object, ...] = (now, key)
+        if expect_value_json is not None:
+            guard += " AND value_json = ?"
+            params += (expect_value_json,)
+        if refuse_source is not None:
+            guard += " AND source IS NOT NULL AND source != '' AND source != ?"
+            params += (refuse_source,)
         cursor = store.db.execute(
             f"UPDATE {store._sem_rel} SET is_deleted=1, updated_at=? "
             f"WHERE key=?{guard}{store._sem_guard}",
@@ -930,7 +948,7 @@ def semantic_candidates_v1(
     if recall_query is not None:
         query_embedding = recall_query.vector
     elif store.embed_fn:
-        query_embedding = store._try_embed(query_text, PRIORITY_INTERACTIVE)
+        query_embedding = store._try_embed(query_text, PRIORITY_INTERACTIVE, query=True)
     else:
         query_embedding = None
 
@@ -956,21 +974,17 @@ def semantic_candidates_v1(
         with store._db_lock:
             store._check_recall_query(recall_query)
             all_rows = [
-                dict(row)
-                for row in store._fetch_all_locked(
-                    "SELECT key, value_json, updated_at, embedding, source FROM semantic_memory "
-                    "WHERE is_deleted = 0 AND key NOT LIKE 'lesson.%'",
-                    scan="semantic",
-                )
+                dict(row) for row in store._fetch_all_locked(_SCORING_SELECT, scan="semantic")
             ]
 
     # Stored write-time vectors only — one embed per request (the query),
-    # same as the lessons path. Re-embedding every row here was an
+    # same as the lessons path. Re-embedding every row here would be an
     # unbounded O(table) loop of blocking embeds per context build. Rows
     # the write path or backfill has not embedded yet contribute 0.0 on
     # the vector term of the same weighted scale (see _hybrid_score).
     similarity = store._stored_similarity_scorer(query_embedding)
     query_has_vector = query_embedding is not None
+    instructed = _embedding.query_is_instructed(query_embedding)
 
     identities = store._fact_identities()
     scored_rows: list[tuple[float, dict]] = []
@@ -987,13 +1001,10 @@ def semantic_candidates_v1(
     else:
         row_tokens = _text_scoring._row_stem_tokens_for_scan(2 * len(all_rows))
 
-    blocked = store._ineligible_ids()
     indexed = _scoring_term_index(store, scoring, identities) if scoring is not None else None
     hits = indexed[0].query(query_words) if indexed is not None else None
     for i, raw in enumerate(all_rows):
         key = raw["key"]
-        if blocked and record_meta.record_id_for("fact", key) in blocked:
-            continue
         identity = identities.get(key)
         label = key if identity is None else store._fact_label({"key": key, "identity": identity})
         key_text = label.replace("_", " ").replace(".", " ")
@@ -1032,8 +1043,23 @@ def semantic_candidates_v1(
                 "score": score,
                 "matched_terms": sorted(query_words & (key_words | val_words)),
                 "cosine": vec_score if query_has_vector else None,
+                "query_instructed": instructed,
             }
             scored_rows.append((score, r))
+
+    # Only scored rows are tested, so look eligibility up by their record ids (the
+    # PRIMARY KEY) rather than scan memory_record_meta, which only grows.
+    if scored_rows:
+        scored_ids = [
+            record_meta.record_identity_or_none("fact", r["key"]) for _score, r in scored_rows
+        ]
+        blocked = store._ineligible_ids([rid for rid in scored_ids if rid is not None])
+        if blocked:
+            scored_rows = [
+                row
+                for row, rid in zip(scored_rows, scored_ids)
+                if rid is None or rid not in blocked
+            ]
 
     # The key is the last tie-break so the order depends on the rows, never on the
     # order they sit in: a resident set patched in place holds the same rows as
@@ -1248,49 +1274,20 @@ def _install_scoring_set(
         data_version=version,
         derived={"used_bytes": used, "max_bytes": max_bytes},
     )
+    # The first term-index build here reuses the replaced set's ids for unchanged texts.
+    built.derived["term_index_seed"] = _term_index.seed_from(store._semantic_scoring)
     store._semantic_scoring_refused = None
     store._semantic_scoring = built
     return built
 
 
-def get_semantic_context(
-    store: VectorMemoryStore, query_text: str = "", cap: int = 1500, *, facts_only: bool = False
-) -> str:
-    """Format semantic memory for prompt injection with hybrid retrieval.
-
-    When embeddings are available and a query is provided, uses hybrid
-    scoring (vector similarity + keyword overlap) for better recall.
-    Falls back to keyword-only scoring without embeddings.
-
-    ``facts_only`` drops the ``pref.*`` rows: the startup path serves those
-    complete through :meth:`get_preferences_context` as protected context,
-    so the budgeted activity block carries facts only, never a second copy.
-    """
-    max_rows = max(cap // 15, 20)
-
-    # Two row shapes reach the loop below -- dicts from the candidate
-    # selectors, sqlite3.Row from the no-query path -- and it reads both as
-    # mappings.
-    rows: list
-    # Query-aware filtering: hybrid vector + keyword scoring
-    if store.algorithm_version == "v2":
-        rows = store._semantic_candidates_v2(query_text)[:max_rows]
-    elif query_text:
-        rows = store._semantic_candidates_v1(query_text)[:max_rows]
-    else:
-        # No query: recent entries. Same serialization requirement as the
-        # query path above.
-        rows = store._fetch_all_locked(
-            "SELECT key, value_json FROM semantic_memory WHERE is_deleted = 0 "
-            "AND key NOT LIKE 'lesson.%' ORDER BY updated_at DESC, key LIMIT ?",
-            (max_rows,),
-        )
-    if facts_only:
-        rows = [r for r in rows if not str(r["key"]).startswith("pref.")]
-
-    if not rows:
-        return ""
+def _fact_lines(
+    store: VectorMemoryStore, rows: list, cap: int, kept: list[str] | None = None
+) -> list[str]:
+    """The fact lines that fit *cap*, best first. *kept*, when given, gets their keys."""
     lines: list[str] = []
+    if not rows:
+        return lines
     total = 0
     for r in store._eligible_rows(rows, "fact"):
         try:
@@ -1307,8 +1304,82 @@ def get_semantic_context(
             continue
         lines.append(line)
         total += len(line) + 1
+        if kept is not None:
+            kept.append(str(r["key"]))
+    return lines
+
+
+def get_semantic_context(
+    store: VectorMemoryStore,
+    query_text: str = "",
+    cap: int = 1500,
+    *,
+    facts_only: bool = False,
+    relevance_rule: str = "off",
+) -> str:
+    """Format semantic memory for prompt injection with hybrid retrieval.
+
+    When embeddings are available and a query is provided, uses hybrid
+    scoring (vector similarity + keyword overlap) for better recall.
+    Falls back to keyword-only scoring without embeddings.
+
+    ``facts_only`` drops the ``pref.*`` rows: the startup path serves those
+    complete through :meth:`get_preferences_context` as protected context,
+    so the budgeted activity block carries facts only, never a second copy.
+
+    *relevance_rule* is ``memory.relevance_rule``
+    (:mod:`kiro_crew.memory_relevance_rule`). Under ``enforce`` a fact, on
+    either store, also needs the private store's evidence gate
+    (``relevance_evidence``) measured on the request's significant terms only.
+    ``pref.*`` rows are never gated.
+    """
+    max_rows = max(cap // 15, 20)
+    gated = relevance_rule_mode_from(relevance_rule) != _relevance_rule.MODE_OFF
+
+    # Two row shapes reach the loop below -- dicts from the candidate
+    # selectors, sqlite3.Row from the no-query path -- and it reads both as
+    # mappings.
+    rows: list
+    if query_text:
+        # Query-aware filtering: hybrid vector + keyword scoring
+        candidates = (
+            store._semantic_candidates_v2(query_text)
+            if store.algorithm_version == "v2"
+            else store._semantic_candidates_v1(query_text)
+        )
+        if gated:
+            terms = _relevance_rule.fact_terms(query_text)
+            candidates = [
+                row
+                for row in candidates
+                if str(row["key"]).startswith("pref.")
+                or _relevance_rule.fact_admitted(
+                    terms,
+                    _relevance_rule.fact_text(store._fact_label(row), row["value_json"]),
+                    (row.get("retrieval") or {}).get("cosine"),
+                    instructed=bool((row.get("retrieval") or {}).get("query_instructed")),
+                )
+            ]
+        rows = candidates[:max_rows]
+    elif store.algorithm_version == "v2":
+        rows = store._semantic_candidates_v2(query_text)[:max_rows]
+    else:
+        # No query: recent entries. Same serialization requirement as the
+        # query path above.
+        rows = store._fetch_all_locked(
+            "SELECT key, value_json FROM semantic_memory WHERE is_deleted = 0 "
+            "AND key NOT LIKE 'lesson.%' ORDER BY updated_at DESC, key LIMIT ?",
+            (max_rows,),
+        )
+    if facts_only:
+        rows = [r for r in rows if not str(r["key"]).startswith("pref.")]
+
+    kept: list[str] = []
+    lines = _fact_lines(store, rows, cap, kept)
     if not lines:
         return ""
+    if store.algorithm_version == "v2":
+        store._touch_last_accessed([memory_schema.semantic_item_id(key) for key in kept])
     if facts_only:
         # A distinct marker: the protected preferences block already opens
         # with "[Semantic Memory", and a reader (or a golden test) counting
@@ -1335,21 +1406,22 @@ def semantic_candidates_v2(
     if recall_query is not None:
         query_embedding = recall_query.vector
     elif query_text and store.embed_fn:
-        query_embedding = store._try_embed(query_text, PRIORITY_INTERACTIVE)
+        query_embedding = store._try_embed(query_text, PRIORITY_INTERACTIVE, query=True)
     else:
         query_embedding = None
     query_terms = memory_v2.terms(query_text)
     similarity = store._stored_similarity_scorer(query_embedding)
+    instructed = _embedding.query_is_instructed(query_embedding)
+    found = _index_rows.fact_candidates(store, query_text, query_embedding, instructed=instructed)
     with store._db_lock:
         store._check_recall_query(recall_query)
-        rows = store._fetch_all_locked(
-            f"SELECT * FROM {store._sem_rel} WHERE key NOT LIKE 'lesson.%' "
-            f"AND is_deleted = 0{store._sem_guard}",
-            scan="semantic",
-        )
+    # Read from a read snapshot, outside the store lock, as the episode scan is.
+    stop_if_abandoned(0)
+    rows = _index_rows.fact_rows(store, found)
     identities = store._fact_identities()
     selected = []
-    for raw in store._eligible_rows(rows, "fact"):
+    for scanned, raw in enumerate(store._eligible_rows(rows, "fact")):
+        stop_if_abandoned(scanned)
         row = dict(raw)
         blob = row.get("embedding")
         comparable = query_embedding is not None and blob and len(blob) == len(query_embedding) * 4
@@ -1358,7 +1430,7 @@ def semantic_candidates_v2(
         if row["key"] in identities:
             row["identity"] = identities[row["key"]]
         text = f"{store._fact_label(row).replace('.', ' ').replace('_', ' ')} {visible_value}"
-        evidence = memory_v2.relevance_evidence(query_terms, text, cosine)
+        evidence = memory_v2.relevance_evidence(query_terms, text, cosine, instructed=instructed)
         # Preferences are stable instructions supplied by this member's own
         # owner/context, not episodic guesses that must match every task.
         preference = row["key"].startswith("pref.")
@@ -1371,6 +1443,7 @@ def semantic_candidates_v2(
         row["score"] = max(0.0, cosine or 0.0) + evidence["query_coverage"]
         selected.append(row)
     selected.sort(key=lambda row: (-row["score"], row["key"]))
+    _index_rows.shadow_compare(found, "semantic", selected, "key")
     return selected
 
 
@@ -1466,11 +1539,10 @@ def publish_committed_write(
     # (called outside the lock — _retire_stale_episodic does a blocking embed
     # first, then takes _db_lock itself for its db writes).
     #
-    # Best-effort: the semantic row is already committed at this point, so a
-    # failure here must not propagate. Callers batch many keys per call
-    # (history consolidation writes N semantic + M episodic items in one
-    # thread), and an exception raised after a successful commit discarded
-    # every remaining item in the batch.
+    # Best-effort: the semantic row is already committed, so a failure here
+    # must not propagate. Callers batch many keys per call (history
+    # consolidation writes N semantic + M episodic items in one thread), and a
+    # raise after the commit would discard every remaining item in the batch.
     #
     # A rewrite that changes nothing supersedes nothing, on EITHER algorithm:
     # the episodes it would retire restate the still-current value. Value-level

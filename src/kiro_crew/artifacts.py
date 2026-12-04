@@ -18,7 +18,8 @@ point the oldest are pruned.
 
 Security
 ~~~~~~~~
-- Slugs are validated against ``_SLUG_RE`` to block path-traversal attempts.
+- Slugs are validated against the store's slug grammar (``artifact_store.rules._SLUG_RE``)
+  to block path-traversal attempts.
 - All filesystem writes go through ``Path.resolve()`` + a parent-directory
   check to prevent escapes.
 - The sensitive-path fence is queried before any read/write, so the store
@@ -94,6 +95,9 @@ from kiro_crew import hooks, pinned_fs, platform_compat  # noqa: F401 - facade s
 from kiro_crew.artifact_source import is_verifiable_root  # noqa: F401 - facade surface
 from kiro_crew.artifact_store import comments as _threads  # noqa: F401 - facade surface
 from kiro_crew.artifact_store import dashboard_package as _dashboard  # noqa: F401 - facade surface
+from kiro_crew.artifact_store import (  # noqa: F401 - loads owner
+    dashboard_widgets as _dashboard_widgets,
+)
 from kiro_crew.artifact_store import records as _records
 from kiro_crew.artifact_store import rules as _rules  # noqa: F401 - facade surface
 from kiro_crew.artifact_store.comments import (  # noqa: F401 - facade surface
@@ -220,7 +224,6 @@ _FORWARDS: dict[str, str] = {
     "_HTML_SNIFF_MARKERS": "kiro_crew.artifact_store.rules",
     "_MD_HEADING_RE": "kiro_crew.artifact_store.rules",
     "_SLUG_NORMALIZE_RE": "kiro_crew.artifact_store.rules",
-    "_SLUG_RE": "kiro_crew.artifact_store.rules",
     "_SVG_ROOT_RE": "kiro_crew.artifact_store.rules",
     "_strip_session_scope": "kiro_crew.artifact_store.rules",
 }
@@ -420,6 +423,7 @@ class ArtifactStore:
 
     # Content writes: ``kiro_crew.artifacts_writes``.
     create = _artifacts_writes.create
+    check_create = _artifacts_writes.check_create
     create_image = _artifacts_writes.create_image
     update = _artifacts_writes.update
     settle_blank = _artifacts_writes.settle_blank
@@ -557,6 +561,17 @@ class ArtifactStore:
                 meta.live_dirty = True
             return meta
 
+    def get_meta(self, slug: str) -> Artifact:
+        """Return an artifact's record without its content, and write nothing.
+
+        For a caller that must decide whether it may read an artifact before any of
+        it is opened: unlike :meth:`get` it reads no body and no linked file, and
+        backfills no event log.
+        """
+        slug = _validate_slug(slug)
+        with self._lock:
+            return self._load_meta(slug)
+
     # The live ``source_path`` pointer: ``kiro_crew.artifacts_source_link``.
     allowed_source_roots = _artifacts_source_link.allowed_source_roots
     _try_read_source_path = _artifacts_source_link._try_read_source_path
@@ -627,6 +642,7 @@ class ArtifactStore:
     artifact_index_key = staticmethod(_artifacts_scans.artifact_index_key)
     index_by_artifact_id = _artifacts_scans.index_by_artifact_id
     find_by_source_path = _artifacts_scans.find_by_source_path
+    kind_of = _artifacts_scans.kind_of
 
     def delete(
         self,
@@ -1117,7 +1133,6 @@ if TYPE_CHECKING:  # every forwarded name, for type checkers and IDEs
         _HTML_SNIFF_MARKERS,
         _MD_HEADING_RE,
         _SLUG_NORMALIZE_RE,
-        _SLUG_RE,
         _SVG_ROOT_RE,
         ALLOWED_KINDS,
         ALLOWED_SOURCES,

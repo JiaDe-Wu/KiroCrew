@@ -6,9 +6,11 @@ and error translation. This
 provider surfaces that seam inside MCP discovery so a companion edition's
 registry shows up next to the official MCP registry with a provider badge.
 
-On the public build the Default manager reports ``available() → False`` and
-this provider is simply never registered — external installs only see the
-official registry.
+The provider is always registered and asks the manager on every search: on the
+public build the Default manager reports ``available() → False``, so external
+installs only ever search the official registry, while an edition manager that
+becomes available later (its CLI installed after the gateway started) is
+searched from the next request.
 
 The manager is injected as a zero-arg factory rather than imported from the
 dashboard layer so ``kiro_crew.mcp_providers`` stays importable standalone
@@ -53,8 +55,9 @@ def _normalize_row(row: Any) -> dict[str, str | bool] | None:
     """Normalize one manager registry row to the fields discovery consumes.
 
     The seam contract says rows conventionally carry ``id``, ``installed``,
-    ``title``, ``description`` (plus edition extras we ignore). Defensive:
-    rows without a usable ``id`` are skipped, non-string fields coerced.
+    ``title``, ``description`` and, optionally, ``featured`` (plus edition
+    extras we ignore). Defensive: rows without a usable ``id`` are skipped,
+    non-string fields coerced, and only a literal ``True`` marks a row featured.
     """
     if not isinstance(row, dict):
         return None
@@ -70,6 +73,8 @@ def _normalize_row(row: Any) -> dict[str, str | bool] | None:
         # The seam's ``installed`` is truthy-string or bool depending on the
         # edition ("yes" / True) — collapse to bool here.
         "installed": bool(row.get("installed")),
+        # The Add Server dialog's starting list, which the edition curates.
+        "featured": row.get("featured") is True,
     }
 
 
@@ -109,6 +114,23 @@ class CapabilityProvider:
             return bool(self._manager_factory().available())
         except Exception:
             return False
+
+    def unavailable_reason(self) -> str:
+        """Why the edition manager cannot be searched right now, or ``""``.
+
+        The manager's optional ``unavailable_reason()`` (see
+        ``CapabilityManager.available``), passed through without asking
+        ``available()`` again: the registry asks only after :meth:`is_available`
+        returned False, and the op reads the state that probe left. The public
+        Default has no such op, so a build without an edition package manager says
+        nothing here and its search carries no outcome for this provider.
+        """
+        try:
+            read = getattr(self._manager_factory(), "unavailable_reason", None)
+            reason = read() if callable(read) else ""
+        except Exception:
+            return ""
+        return reason if isinstance(reason, str) else ""
 
     async def _list_entries(self, query: str | None = None) -> list[dict[str, str | bool]]:
         """Registry rows, optionally asking the manager to filter first.
@@ -192,23 +214,39 @@ class CapabilityProvider:
         for entry in await self._list_entries(needle):
             if not _matches(entry, needle):
                 continue
-            results.append(
-                McpSearchResult(
-                    id=str(entry["id"]),
-                    name=str(entry["title"]) or str(entry["id"]),
-                    title=str(entry["title"]),
-                    description=str(entry["description"]),
-                    provider=self.name,
-                    version="",
-                    repo_url="",
-                    installed=bool(entry["installed"]),
-                    methods=["capability"],
-                    deprecated=False,
-                )
-            )
+            results.append(self._result(entry))
             if len(results) >= limit:
                 break
         return results
+
+    async def featured(self, limit: int = 20) -> list[McpSearchResult]:
+        """The rows the edition marks ``featured``, for the Add Server dialog's starting list.
+
+        Read from the unfiltered listing, which keeps the first
+        :data:`_LIST_LIMIT_GUARD` rows, so a featured row past them is not shown.
+        """
+        results: list[McpSearchResult] = []
+        for entry in await self._list_entries():
+            if not entry["featured"]:
+                continue
+            results.append(self._result(entry))
+            if len(results) >= limit:
+                break
+        return results
+
+    def _result(self, entry: dict[str, str | bool]) -> McpSearchResult:
+        return McpSearchResult(
+            id=str(entry["id"]),
+            name=str(entry["title"]) or str(entry["id"]),
+            title=str(entry["title"]),
+            description=str(entry["description"]),
+            provider=self.name,
+            version="",
+            repo_url="",
+            installed=bool(entry["installed"]),
+            methods=["capability"],
+            deprecated=False,
+        )
 
     async def fetch_detail(self, server_id: str) -> McpServerDetail | None:
         """Find one registry entry by id. install_plan is always None — the

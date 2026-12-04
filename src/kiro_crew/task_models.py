@@ -77,6 +77,9 @@ class Task:
     superseded: bool = False
     requires_approval: bool = False
     force_approval: bool = False  # blocks even in YOLO mode
+    # A file, relative to the step's work directory, where the step reports its
+    # own outcome; a "failed" status there fails the step (task_status_file).
+    status_file: str = ""
     depends_on: list[int] = field(default_factory=list)
     priority: str = "medium"
     story_points: int = 0
@@ -84,6 +87,10 @@ class Task:
     created_at: float = 0.0
     started_at: float = 0.0
     finished_at: float = 0.0
+    # The ``task_id`` of the run this task belongs to, set by the executor
+    # before it asks ``on_approval(task)``: up to three runs execute at once
+    # and their task indexes overlap, so a gate names its run from here.
+    run_task_id: str = ""
 
     if not TYPE_CHECKING:
 
@@ -151,6 +158,16 @@ class Project:
     memory: WorkingMemory = field(default_factory=WorkingMemory)
     task_id: str = ""
     name: str = ""  # human-readable name (optional, display label)
+    # The agent every session of this run opens with ("" = the default agent).
+    # Kept per run and persisted: one runner serves every run of the gateway.
+    agent: str = ""
+    # Whether each step gets the memory group (preferences, facts, history,
+    # episodes, memory index). On unless the starter withheld it; lessons and
+    # project context reach every step either way. ``memory_default`` marks a run
+    # the model's task_run started without naming include_memory: its steps follow
+    # agent.subagent_memory. Both persisted with the run.
+    include_memory: bool = True
+    memory_default: bool = False
     work_dir: str = ""
     last_task_time: float = 0.0
     branch_name: str = ""

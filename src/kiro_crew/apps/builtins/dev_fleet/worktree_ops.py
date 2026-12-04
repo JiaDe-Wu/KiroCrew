@@ -88,7 +88,7 @@ async def _rebase_locked(target: dict) -> dict:
     if await repository._git(path, "fetch", remote, base_branch, timeout=90) is None:
         return {"ok": False, "error": f"git fetch {remote} {base_branch} failed"}
     rc, stdout, stderr = await runtime._run_cmd(
-        ["git", "-C", path, "rebase", f"{remote}/{base_branch}"],
+        ["git", "-C", path, "rebase", f"refs/remotes/{remote}/{base_branch}"],
         timeout=180,
         mode="strict",
     )
@@ -230,7 +230,9 @@ async def _prunable(path: str, branch: str | None, pr_rows: list[dict] | None = 
         #    guard is fail-closed: an OID that cannot be established withholds
         #    the candidate rather than trusting the name-based lookup.
         pr_oid = (
-            await fleet_state._fetch_pr_head_oid(branch, repo=(pr or {}).get("_repo"), rows=pr_rows)
+            await fleet_state._fetch_pr_head_oid(
+                branch, repo=(pr or {}).get("_repo"), rows=pr_rows, state="CLOSED"
+            )
             if branch
             else None
         )
@@ -788,12 +790,14 @@ __all__ = (
     "_auto_prune_reaper",
     "_background_tasks_disabled",
     "_ensure_repo_resolved",
+    "_pod_api",
     "_pod_checkout_guard",
     "_pod_down",
     "_pod_env",
     "_pod_logs",
     "_pod_provision",
     "_pod_provision_dismiss",
+    "_pod_provision_status",
     "_pod_restart",
     "_pod_token",
     "_pod_up",
@@ -847,11 +851,15 @@ sys.modules[__name__].__class__ = _facade_mirror.MirroredModule
 
 if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and IDEs
     from kiro_crew.apps.builtins.dev_fleet.worktree_ops_pods import (  # noqa: F401
+        _POD_DOWN_TIMEOUT_SECS,
         _POD_START_REFUSAL,
+        _PROVISION_TAIL_LINES,
         _WT_LOCKS,
         _is_number,
         _limit_argv,
         _mint_pod_token_locked,
+        _pod_api,
+        _pod_api_locked,
         _pod_checkout_guard,
         _pod_down,
         _pod_env,
@@ -859,6 +867,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _pod_ls,
         _pod_provision,
         _pod_provision_dismiss,
+        _pod_provision_status,
         _pod_restart,
         _pod_start,
         _pod_status,
@@ -903,6 +912,9 @@ if TYPE_CHECKING:  # names it serves from outside the owner family, from their h
     )
     from kiro_crew.git_config_hooks import (  # noqa: F401
         ConfigHookScanError,
+    )
+    from kiro_crew.pod.config import (  # noqa: F401
+        SYSTEMCTL_STOP_WAIT_SECS,
     )
     from kiro_crew.sandbox import (  # noqa: F401
         sandboxed_spawn_argv,

@@ -2,7 +2,7 @@ import { composerDraftStoreFor } from '../utils/composerDraftStore'
 import { clearAnnotationHighlight, paintAnnotationHighlight } from '../utils/annotationHighlight'
 import { memo, useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useImperativeHandle, forwardRef } from 'react'
 import { OverlayPortal, useLocalCrewHidden } from './overlayRoot'
-import { RefreshCw, Hash, WrapText, Minimize2, Copy, X, FileText, FileDiff, Folders, TriangleAlert } from 'lucide-react'
+import { RefreshCw, Hash, WrapText, Minimize2, Copy, X, FileText, FileDiff, FileCode, Folders, TriangleAlert } from 'lucide-react'
 import { useQueryClient } from '@tanstack/react-query'
 import DetailPanel from './DetailPanel'
 import ErrorNotice from './ErrorNotice'
@@ -33,7 +33,7 @@ import { useFileKnowledgeState, useFileArtifactState, type ReportError } from '.
 import { useCommentHint } from './useCommentHint'
 import { CommentHint, MissingFileBanner, ZeroDiffNotice, DiffViewBlock, CommentOverlayBlock, MarkdownPanelFindBar, partialReason } from './MarkdownPanelBody'
 import type { PartialCause } from '../utils/fileReadQuery'
-import { findCoords, findUniqueCoords, resolveSourcePos } from './markdownPanelSourcePos'
+import { findCoords, findUniqueCoords, resolveSourcePos, selectedMarkdownSource, selectionIn } from './markdownPanelSourcePos'
 import { FindHighlightCtor, cssHighlights, FIND_HL_SUPPORTED, useMarkdownPanelFind } from './useMarkdownPanelFind'
 import { useMarkdownPanelDisk, useMarkdownPanelDiff } from './useMarkdownPanelDisk'
 
@@ -164,6 +164,11 @@ interface Props {
   /** Where a path chip in the rendered preview opens a file (the side panel's own
    *  open action), so the chip's "Click to open" does what it says. */
   onFileOpen?: (path: string, opts?: { line?: number; endLine?: number }) => void
+  /** The ⋯ menu's Pop out to window row: open this file in its own window. */
+  onPopout?: () => void
+  /** Whether the buffer is now the only copy of a file deleted on disk, for a host
+   *  whose own close (a window's) does not pass through this panel's guard. */
+  onLastCopyChange?: (lastCopy: boolean) => void
 }
 
 import { type PierreEditorHandle, type RevealTarget } from '../pierre'
@@ -171,7 +176,7 @@ import { countDiffStats } from '../utils/diffLineCounts'
 import { i18nT } from '../i18n/t'
 import { useDocumentImeLatch, useImeGuard } from '../hooks/useImeGuard'
 import { useScrollMemory } from '../hooks/useScrollMemory'
-import { pathBasename } from '../utils/pathBasename'
+import { pathBasename, uploadDisplayName } from '../utils/pathBasename'
 import { overlayCaptionClearancePx } from '../lib/electron'
 
 /**
@@ -215,7 +220,7 @@ export interface MarkdownPanelHandle {
   requestNavigate: (nav: (stillClean: () => boolean) => void) => void
 }
 
-export default memo(forwardRef<MarkdownPanelHandle, Props>(function MarkdownPanel({ filePath, content, binary, partial, placeholder, onContentChange, onDiskContent, onSave, onClose, liveWatch, onSubmitComments, connected = true, onRefresh, reserveWidth, initialDiffMode, readOnly = false, onDiffModeChange, embedded, active = true, savedBaseline, revealLine, onRevealConsumed, browserRail, railOpen, onRailToggle, scrollMemoryKey, onFolderOpen, onFileOpen }: Props, ref) {
+export default memo(forwardRef<MarkdownPanelHandle, Props>(function MarkdownPanel({ filePath, content, binary, partial, placeholder, onContentChange, onDiskContent, onSave, onClose, liveWatch, onSubmitComments, connected = true, onRefresh, reserveWidth, initialDiffMode, readOnly = false, onDiffModeChange, embedded, active = true, savedBaseline, revealLine, onRevealConsumed, browserRail, railOpen, onRailToggle, scrollMemoryKey, onFolderOpen, onFileOpen, onPopout, onLastCopyChange }: Props, ref) {
   useLanguageGeneration() // memo() bails out of the provider-level repaint; subscribe directly
   const ime = useImeGuard()
   const qc = useQueryClient()
@@ -354,7 +359,7 @@ export default memo(forwardRef<MarkdownPanelHandle, Props>(function MarkdownPane
   const fsImeLatch = useDocumentImeLatch(fullscreen)
   // Read at render time: `.embedded-win-inset` toggles at runtime.
   const captionTop = overlayCaptionClearancePx()
-  const fileName = pathBasename(filePath) || filePath
+  const fileName = uploadDisplayName(filePath) ?? (pathBasename(filePath) || filePath)
   // Artifact + knowledge state power the header star/knowledge toggles and
   // the ⋯ menu's Snapshot entry (same query cache as the OverflowMenu's own
   // hooks, so states stay coherent).
@@ -431,10 +436,21 @@ export default memo(forwardRef<MarkdownPanelHandle, Props>(function MarkdownPane
     lastCopy, downloadLastCopy, lastCopyCopied, copyLastCopy, evictFileRead, applyDiskRead, catchUpRef, adoptDisk,
     diskTickRef, diffStartTickRef, patchOwedTick,
   } = useMarkdownPanelDisk({ filePath, content, binary, partial, placeholder, liveWatch, editing, dirty, dirtyRef, active, qc, onDiskContent, onContentChange, reportActionError })
+  useEffect(() => { onLastCopyChange?.(lastCopy) }, [lastCopy, onLastCopyChange])
 
 
-  const { diffData, diffChecking, diffQueryError, originalContent, comparedContent, gitPatch, diffUnavailable, diffViewShown, zeroDiff, zeroDiffText, diffErrorText, diffNoBaselineText } =
+  const { diffData, diffChecking, diffQueryError, originalContent, comparedContent, gitPatch, diffUnavailable, diffViewShown, zeroDiff, zeroDiffText, diffErrorText, diffNoBaselineText, reportLiveDiffDegraded } =
     useMarkdownPanelDiff({ filePath, isRichType, canTextDiff, partial, editing, dirty, diffMode, content, initialDiffMode, onDiffModeChange, setDiffMode, diskTickRef, diffStartTickRef, patchOwedTick, qc })
+  // The buffer is on screen as the editor or a preview: the binary card, the
+  // zero-diff and diff-unavailable notices and the diff view each replace it.
+  const previewShown = !showBinaryCard && !zeroDiff && (!diffUnavailable || editing) && !diffViewShown
+  // Outside the editor the same buffer feeds a preview, which cannot say so
+  // itself: a cut landing inside an HTML `<style>` block renders a blank frame.
+  // The byte-backed viewers (image, pdf, sheet, office, video, audio) fetch the
+  // real file themselves, so the capped buffer does not describe what they show.
+  // The notice follows the condition that renders the preview, so a state that
+  // replaces the preview cannot show it.
+  const partialPreview = !showsEditor && previewShown && !BYTE_BACKED_FILE_TYPES.has(fileType) && partial
   // Every failure the panel owns, rendered in ONE place (both layouts mount it
   // under the header). The three background reads used to fail silently: a
   // rejected knowledge / artifact / diff query rendered as "not added" / no
@@ -445,9 +461,11 @@ export default memo(forwardRef<MarkdownPanelHandle, Props>(function MarkdownPane
   // lose, and a failed gateway read or write is what the agent can diagnose).
   // The save failure itself is always OFF: by definition the buffer holds the
   // edits that were NOT persisted.
-  const panelNotices = (partialSaveBlocked || saveError || actionError || knowledge.queryError || artifactState.queryError || diffQueryError) ? (
+  const panelNotices = (partialSaveBlocked || partialPreview || saveError || actionError || knowledge.queryError || artifactState.queryError || diffQueryError) ? (
     <div className="flex flex-col gap-1.5">
       {partialSaveBlocked && <div role="status" className="text-[12px] text-muted" data-testid="markdown-panel-partial-notice">{i18nT('components.markdownPanel.partial_copy_cannot_save', { reason: partialReason(partialSaveBlocked) })}</div>}
+      {/* A missing file's banner already names the partial copy and its cause. */}
+      {partialPreview && !lastCopy && <div role="status" className="text-[12px] text-muted" data-testid="markdown-panel-partial-notice">{i18nT('components.markdownPanel.partial_copy_preview', { reason: partialReason(partialPreview) })}</div>}
       {/* No hand-off: the editor buffer holds the unsaved edits this save failed to write. */}
       <ErrorNotice message={saveError} onDismiss={() => setSaveError(null)} testId="markdown-panel-save-error" />
       <ErrorNotice message={actionError} askAgent={!dirty} onDismiss={() => setActionError(null)} testId="markdown-panel-action-error" />
@@ -538,7 +556,7 @@ export default memo(forwardRef<MarkdownPanelHandle, Props>(function MarkdownPane
     const root = previewRef.current ?? fullscreenPreviewRef.current
     if (!root) return undefined
     // Text selected inside a code block reads as collapsed on the document's selection
-    // (see `shadowSelectionRange`). The block's DOM carries no `data-sourcepos` and no
+    // (see `shadowSelectionRange`). The block's rows carry no `data-sourcepos` and no
     // offset in `root`'s text, so text that occurs twice in the file cannot be placed and
     // carries no line, rather than the line of its first occurrence.
     const inCode = sel ? shadowSelectionRange(sel, root) : null
@@ -645,9 +663,13 @@ export default memo(forwardRef<MarkdownPanelHandle, Props>(function MarkdownPane
     ? (path: string) => { void guardDraft(() => { setFullscreen(false); onFolderOpen(path) }) }
     : undefined, [onFolderOpen, guardDraft])
 
+  // The passage an open comment box was opened over: the box takes focus, so
+  // the document no longer holds it when Copy as Markdown is pressed.
+  const composerRangeRef = useRef<Range | null>(null)
   const handleComposerOpen = useCallback((text: string) => {
     composerOpenRef.current = true
     const info = resolveSelectionCoords(text)
+    composerRangeRef.current = info?.range ?? selectionIn(previewRef.current ?? fullscreenPreviewRef.current)
     if (info) {
       if (info.range) applyHighlightMarks(info.range)
       else clearHighlightMarks()
@@ -663,18 +685,25 @@ export default memo(forwardRef<MarkdownPanelHandle, Props>(function MarkdownPane
     composerOpenRef.current = false
     composerDraftRef.current = false
     pendingAnchorRef.current = null
+    composerRangeRef.current = null
     clearHighlightMarks()
   }, [clearHighlightMarks])
 
   // Returns the clipboard result so the toolbar's checkmark is truthful.
   const handleCopyAction = useCallback((text: string) => copyToClipboard(text), [])
+  // The source lines the selection covers; text no source line reaches (a code block alone) copies as shown.
+  const handleCopyMarkdownAction = useCallback((text: string) => {
+    const root = previewRef.current ?? fullscreenPreviewRef.current
+    return copyToClipboard((root && selectedMarkdownSource(root, displayContent, composerRangeRef.current)) || text)
+  }, [displayContent])
 
   const selectionActions: SelectionAction[] = useMemo(() => [
     // Icon-only beside the composer (14px), icon + label on the plain row (12px,
     // matching chat's toolbar). The hint says WHAT is copied — next to a comment
     // input, "Copy" alone reads as copying the draft.
     { id: 'copy', icon: <Copy size={onSubmitComments ? 14 : 12} />, label: i18nT('components.selectionToolbar.copy'), hint: onSubmitComments ? i18nT('components.selectionToolbar.copy_selection_hint') : undefined, onClick: handleCopyAction },
-  ], [onSubmitComments, handleCopyAction])
+    ...(isMarkdown && previewShown ? [{ id: 'copy-markdown', copies: true, icon: <FileCode size={onSubmitComments ? 14 : 12} />, label: i18nT('components.selectionToolbar.copy_markdown'), hint: i18nT('components.selectionToolbar.copy_markdown_hint'), onClick: handleCopyMarkdownAction }] : []),
+  ], [onSubmitComments, handleCopyAction, isMarkdown, previewShown, handleCopyMarkdownAction])
 
   const handleComposerSubmit = useCallback((comment: string, text: string) => {
     const info = pendingAnchorRef.current ?? { anchor: text }
@@ -683,6 +712,7 @@ export default memo(forwardRef<MarkdownPanelHandle, Props>(function MarkdownPane
     composerOpenRef.current = false
     composerDraftRef.current = false
     pendingAnchorRef.current = null
+    composerRangeRef.current = null
     clearHighlightMarks()
   }, [clearHighlightMarks])
 
@@ -900,14 +930,6 @@ export default memo(forwardRef<MarkdownPanelHandle, Props>(function MarkdownPane
     // container outlives the lazy content; apply() re-queries the text root.
     const scrollRoot = fullscreen ? fullscreenBodyRef.current : sidePanelScrollRef.current
     if (!scrollRoot) { clear(); return }
-
-    // Inject the highlight paint rule once (background + accent underline).
-    if (!document.getElementById('mc-comment-hl-style')) {
-      const style = document.createElement('style')
-      style.id = 'mc-comment-hl-style'
-      style.textContent = `::highlight(${HL}){background-color:var(--accent-subtle,rgba(99,102,241,0.18));text-decoration-line:underline;text-decoration-color:var(--accent,#6366f1);text-decoration-thickness:2px;text-decoration-skip-ink:none;text-underline-offset:2px;}`
-      document.head.appendChild(style)
-    }
 
     // Recompute ranges + repaint. Called once now, then again whenever the
     // preview DOM settles — code-block syntax highlighting swaps text nodes
@@ -1339,9 +1361,8 @@ export default memo(forwardRef<MarkdownPanelHandle, Props>(function MarkdownPane
       // handler (above) will answer Escape by closing: embedded, visible
       // (active + not hidden behind a remote Crew), and not already deferring
       // to a surface that carries its own role="dialog" (the discard confirm,
-      // the fullscreen overlay). The composer's Escape-to-stop gate reads this
-      // marker and yields, so one Escape closes the preview without also
-      // stopping the running turn (#22315).
+      // the fullscreen overlay). The composer's Escape gate reads this marker
+      // and yields, so one Escape closes the preview and nothing else.
       escapeOwner={!!embedded && active && !crewHidden && !confirmOpen && !fullscreen}
       title={fileName}
       onClose={() => { void guardedClose() }}
@@ -1401,6 +1422,7 @@ export default memo(forwardRef<MarkdownPanelHandle, Props>(function MarkdownPane
             <OverflowMenu filePath={filePath} content={content} onError={reportActionError} onDownload={lastCopy ? downloadLastCopy : undefined} onPrint={onPrint}
               onRefresh={handleRefresh} refreshDisabled={refreshing || dirty} refreshTitle={dirty ? i18nT('components.markdownPanel.save_or_discard_changes_first') : i18nT('components.markdownPanel.refresh_file_re_read_from_disk')}
               onFullscreen={() => { void guardDraft(() => setFullscreen(f => !f)) }} fullscreen={fullscreen}
+              onPopout={onPopout} popoutDisabled={dirty}
               onSnapshot={artifactState.existing && !showBinaryCard ? handleSnapshot : undefined} snapshotting={artifactState.snapshotting}
               wordWrap={wordWrap} onToggleWordWrap={() => setWordWrap(!wordWrap)}
               lineNums={lineNums} onToggleLineNums={() => setLineNums(!lineNums)}
@@ -1455,10 +1477,10 @@ export default memo(forwardRef<MarkdownPanelHandle, Props>(function MarkdownPane
             {!showBinaryCard && diffNoBaselineText && !editing && <ZeroDiffNotice message={diffNoBaselineText} onExitDiff={readOnly ? undefined : toggleDiffMode} />}
             {/* A background refetch keeps the cached diff on screen; only a first fetch blanks it. */}
             {!showBinaryCard && !zeroDiff && !diffUnavailable && !(diffChecking && diffData == null) && canTextDiff && (
-              <DiffViewBlock flush sideBySide={diffSplit} diffMode={diffViewShown} fileName={fileName} originalContent={originalContent} content={comparedContent} gitPatch={gitPatch} lineNums={lineNums} wordWrap={wordWrap} collapseUnchanged={collapseUnchanged} />
+              <DiffViewBlock flush sideBySide={diffSplit} diffMode={diffViewShown} fileName={fileName} originalContent={originalContent} content={comparedContent} gitPatch={gitPatch} lineNums={lineNums} wordWrap={wordWrap} collapseUnchanged={collapseUnchanged} autoLineByLine={active} />
             )}
-            {!showBinaryCard && !zeroDiff && (!diffUnavailable || editing) && !diffViewShown && <ImageCommentCtx.Provider value={imageCommentHost}><ContentRenderer flush isRichType={isRichType} richSource={canEditRich && editing} fileType={fileType} filePath={filePath} content={content} editing={editing} lang={lang} lineNums={lineNums} wordWrap={wordWrap} onChange={handleChange} onSave={handleSave}
-              diffBase={diffMode && editing ? (originalContent || null) : undefined} diffSplit={diffSplit} diffExpandUnchanged={!collapseUnchanged}
+            {previewShown && <ImageCommentCtx.Provider value={imageCommentHost}><ContentRenderer flush isRichType={isRichType} richSource={canEditRich && editing} fileType={fileType} filePath={filePath} content={content} editing={editing} lang={lang} lineNums={lineNums} wordWrap={wordWrap} onChange={handleChange} onSave={handleSave}
+              diffBase={diffMode && editing ? (originalContent || null) : undefined} diffSplit={diffSplit} diffExpandUnchanged={!collapseUnchanged} onLiveDiffDegraded={reportLiveDiffDegraded}
               previewRef={previewRef} displayContent={displayContent} isMarkdown={isMarkdown} onFileOpen={onFileOpen} onFolderOpen={onFolderOpen} markdownClassName="msg-content text-sm leading-relaxed" editorRef={setRevealEditor} /></ImageCommentCtx.Provider>}
           </div>
           {isMarkdown && !editing && <MarkdownOutlineRail containerRef={sidePanelScrollRef} />}
@@ -1553,9 +1575,9 @@ export default memo(forwardRef<MarkdownPanelHandle, Props>(function MarkdownPane
               <div className="p-3"><ErrorNotice message={diffErrorText} askAgent={!dirty} testId="markdown-panel-diff-compute-error-fullscreen" /></div>
             )}
             {!showBinaryCard && diffNoBaselineText && !editing && <ZeroDiffNotice message={diffNoBaselineText} onExitDiff={readOnly ? undefined : toggleDiffMode} />}
-            {!showBinaryCard && !zeroDiff && !diffUnavailable && !(diffChecking && diffData == null) && canTextDiff && <DiffViewBlock sideBySide={diffSplit} diffMode={diffViewShown} fileName={fileName} originalContent={originalContent} content={comparedContent} gitPatch={gitPatch} lineNums={lineNums} wordWrap={wordWrap} collapseUnchanged={collapseUnchanged} />}
-            {!showBinaryCard && !zeroDiff && (!diffUnavailable || editing) && !diffViewShown && <ImageCommentCtx.Provider value={imageCommentHost}><ContentRenderer isRichType={isRichType} richSource={canEditRich && editing} fileType={fileType} filePath={filePath} content={content} editing={editing} lang={lang} lineNums={lineNums} wordWrap={wordWrap} onChange={handleChange} onSave={handleSave}
-              diffBase={diffMode && editing ? (originalContent || null) : undefined} diffSplit={diffSplit} diffExpandUnchanged={!collapseUnchanged}
+            {!showBinaryCard && !zeroDiff && !diffUnavailable && !(diffChecking && diffData == null) && canTextDiff && <DiffViewBlock sideBySide={diffSplit} diffMode={diffViewShown} fileName={fileName} originalContent={originalContent} content={comparedContent} gitPatch={gitPatch} lineNums={lineNums} wordWrap={wordWrap} collapseUnchanged={collapseUnchanged} autoLineByLine={active} />}
+            {previewShown && <ImageCommentCtx.Provider value={imageCommentHost}><ContentRenderer isRichType={isRichType} richSource={canEditRich && editing} fileType={fileType} filePath={filePath} content={content} editing={editing} lang={lang} lineNums={lineNums} wordWrap={wordWrap} onChange={handleChange} onSave={handleSave}
+              diffBase={diffMode && editing ? (originalContent || null) : undefined} diffSplit={diffSplit} diffExpandUnchanged={!collapseUnchanged} onLiveDiffDegraded={reportLiveDiffDegraded}
               previewRef={fullscreenPreviewRef} displayContent={displayContent} isMarkdown={isMarkdown} onFileOpen={fullscreenFileOpen} onFolderOpen={fullscreenFolderOpen} previewStyle={mdPreviewStyle} editorRef={setRevealEditor} /></ImageCommentCtx.Provider>}
           </div>
           {isMarkdown && !editing && <MarkdownOutlineRail containerRef={fullscreenBodyRef} />}

@@ -6,18 +6,20 @@
 import { createAction, createAsyncThunk, type ActionReducerMapBuilder } from '@reduxjs/toolkit'
 import type { RootState } from '../index'
 import type { ChatMessage } from '../../types'
-import { emitSlotRead } from '../../lib/slotReadRelay'
+import { emitSlotRead, newerTs, newestServerRowTs } from '../../lib/slotReadRelay'
 import { devLog, inspectorOn } from '../../dev/scrollInspector'
 import { armConfirmedCloseHold, markSlotRead, confirmOrphanUnread, removeSlotOptimistic } from '../dashboardSlice'
 import { slotLastTsOf } from '../slotLastTs'
 import { mergePreservedPastes } from '../../utils/pasteTokens'
 import { errMessage, isMissingSlotError, type StatusRejection } from '../../utils/thunkError'
 import { i18nT } from '../../i18n/t'
+import { sessionDisplayTitle } from '../../utils/sessionDisplayTitle'
 import { recentErrors, recordError, redactSecrets, type ErrorReport } from '../../utils/errorReport'
 import { chatSlotDetailPath } from '../../api/chatSlotPaths'
+import { asFrontRead } from '../../api/readGate'
 import type { ChatState } from './state'
 import { fetchSlotDetail, isUnsafeKey, safeKey } from './wire'
-import { deduplicateByMid, finalizePageStreaming, floorForGen, olderHeadAbovePage, preserveSettledMcpOauth, preserveSettledStopState, preserveSettledUpsertRows, raiseChunkSeq, sameTranscript, serverRowCount, snapshotChunkGen, snapshotChunkSeq, tailNotInPage } from './transcript'
+import { deduplicateByMid, finalizePageStreaming, floorForGen, olderHeadAbovePage, pageAnswersLocalPrompt, pageRegressesSupersededSteer, rowIdentities, preserveSettledMcpOauth, preserveSettledStopState, preserveSettledUpsertRows, queueAfterSupersededDrain, raiseChunkSeq, sameTranscript, serverRowCount, snapshotChunkGen, snapshotChunkSeq, tailNotInPage } from './transcript'
 import { abortActiveOlderFetch, pagingCursorAfterKeptHead, slotCoverageShortfall, slotSwitchFetchLimit } from './paging'
 import { mergePreservedThinking, reinsertThinkingOrphans, type ThinkingAnchor } from './thinking'
 import { keepPendingCoordinatorApprovals } from './coordinatorApprovals'
@@ -48,7 +50,7 @@ import { persistedSendIds, pruneDeliveredAttempts } from './sendAttempts'
  *  - `announceOnMissing`: a USER-FACING gesture on a reference to a listed
  *    session — the sidebar rows, the command palette recents, the command
  *    bar's session picker, the notification panel's go-to-chat buttons, the
- *    keyboard session jump, the worlds scene. On a 404 the thunk then says
+ *    keyboard session jump. On a 404 the thunk then says
  *    why the gesture did nothing and evicts the gone entry synchronously via
  *    `removeSlotOptimistic` (#6372) — but only when the selection escapes the
  *    gone key (the rejected reducer restores a differing `slotSwitchOrigin`);
@@ -67,13 +69,23 @@ import { persistedSendIds, pruneDeliveredAttempts } from './sendAttempts'
  *    The move counts in `activeSlotRequestMoves`, so a request clicked after
  *    the fork still opens, and one clicked before it does not take the view
  *    back (see `forkMayOpen`).
+ *  - `pick`: the person asked for this switch from an in-app session link or
+ *    the desktop menu (`shell/nav/openInAppPath.ts`), an open forwarded from a
+ *    popout (`shell/appShell.tsx`), or the hub's pane-open
+ *    (`lib/crewDeepLink.ts`). It counts in `ChatState.pickedOpens`, which
+ *    `noLaterPick` reads, but records no `userOpen`, so it reads no cron note.
  *  - `gesture`: the user opened this session themselves, by a click, a key or
- *    a palette pick in this window. Only then does the landing record
+ *    a palette pick in this window. Only then does the switch record
  *    `ChatState.userOpen`, which reads that chat's cron notes (#23564).
  *    Opt-IN and separate from `announceOnMissing`: some announced switches
  *    are the page's own (a late `?sid=` recovery, a forwarded nav intent), and
- *    those must never count as the user having looked. */
-export type SwitchSlotArg = string | { key: string; keepTargetOnMissing?: boolean; announceOnMissing?: boolean; automatic?: boolean; requestSeq?: number; gesture?: boolean }
+ *    those must never count as the user having looked.
+ *  - `leaveSplit`: this open must replace Split View with the requested
+ *    session, because the grid may not contain it.
+ *  - `quietOnMissing`: with `announceOnMissing`, a 404 raises no notice and
+ *    evicts nothing, because the caller checks the closed-session history
+ *    itself (an in-app session link). Other failures are still announced. */
+export type SwitchSlotArg = string | { key: string; keepTargetOnMissing?: boolean; announceOnMissing?: boolean; automatic?: boolean; requestSeq?: number; pick?: boolean; gesture?: boolean; leaveSplit?: boolean; quietOnMissing?: boolean }
 
 /** The slot key of a `switchSlot` argument, in either spelling. Non-object
  *  values pass through untouched: a hand-rolled test dispatch can omit
@@ -184,8 +196,14 @@ export function switchSlotNoticeCopy(kind: 'gone' | 'failed' | 'closed', name: s
 /** See `switchSlotGone` on ChatState. Set by `switchSlot`'s catch for an
  *  `announceOnMissing` caller whose target 404ed, and by the chat page's
  *  Back/Forward reader for a session this tab saw closed. */
-export const setSwitchSlotGone = createAction<{ name: string; kind: 'gone' | 'failed' | 'closed'; report?: ErrorReport }>('chat/setSwitchSlotGone')
+export const setSwitchSlotGone = createAction<{ name: string; kind: 'gone' | 'failed' | 'closed'; key?: string; reason?: string; report?: ErrorReport }>('chat/setSwitchSlotGone')
 export const clearSwitchSlotGone = createAction('chat/clearSwitchSlotGone')
+
+/** The name a switch-failure notice gives a session: the one its Sessions row shows. */
+function slotNoticeName(state: RootState, key: string): string | undefined {
+  const slot = state.dashboard?.slots?.find(s => s.key === key)
+  return slot ? sessionDisplayTitle(slot) : undefined
+}
 
 export const switchSlot = createAsyncThunk<
   Awaited<ReturnType<typeof fetchSlotDetail>>,
@@ -242,7 +260,9 @@ export const switchSlot = createAsyncThunk<
       const cachedRows = state.slotMessages?.[safeKey(key)] ?? []
       const cached = cachedRows.length
       const limit = slotSwitchFetchLimit({ cached })
-      const first = await fetchSlotDetail(key, limit)
+      // Inside `asFrontRead`: the person is waiting on this page, so it takes the
+      // next free place among the reads (api/readGate).
+      const first = await asFrontRead(() => fetchSlotDetail(key, limit))
       // Coverage, MEASURED from the rows the window returned against the rows this
       // tab already holds. The older count-based check had to assume a hole whenever
       // it had no earlier server total to subtract -- true on every first visit to a
@@ -270,10 +290,10 @@ export const switchSlot = createAsyncThunk<
         // badges for messages nobody displayed. `pending` assigns activeSlot
         // atomically before this thunk body runs, so a superseded request
         // observes someone else's key here.
-        if ((getState() as { chat: ChatState }).chat.activeSlot === key) emitSlotRead(key, _newestSlotTs())
+        if ((getState() as { chat: ChatState }).chat.activeSlot === key) emitSlotRead(key, newerTs(_newestSlotTs(), newestServerRowTs(walked.messages)))
         return { ...walked, comparableTotal: first.total }
       }
-      if ((getState() as { chat: ChatState }).chat.activeSlot === key) emitSlotRead(key, _newestSlotTs())
+      if ((getState() as { chat: ChatState }).chat.activeSlot === key) emitSlotRead(key, newerTs(_newestSlotTs(), newestServerRowTs(first.messages)))
       return first
     } catch (e) {
       // A thrown error crosses the thunk boundary as `miniSerializeError(e)`,
@@ -305,11 +325,14 @@ export const switchSlot = createAsyncThunk<
         // round-trip, and the next authoritative slots write reconciles either
         // way.
         const announce = typeof arg === 'object' && arg !== null && arg.announceOnMissing === true
+        if (typeof arg === 'object' && arg !== null && arg.quietOnMissing === true && isMissingSlotError(payload)) {
+          return rejectWithValue(payload)
+        }
         if (announce && isMissingSlotError(payload)) {
           // Read BEFORE the eviction below removes the row. Optional-chained
           // like the other dashboard reads in this thunk: a partial preloaded
           // test state can omit the slice.
-          const name = (getState() as RootState).dashboard?.slots?.find(s => s.key === key)?.title
+          const name = slotNoticeName(getState() as RootState, key)
           const chat = (getState() as RootState).chat
           // The announcement is ESCAPES-ONLY: re-activating the session the
           // user is already in (the live-claimed origin names the gone key)
@@ -382,10 +405,12 @@ export const switchSlot = createAsyncThunk<
           // notice belonging to the user's current gesture with one about a
           // click they already moved past.
           if ((getState() as RootState).chat.slotSwitchRequestId === requestId) {
-            const name = (getState() as RootState).dashboard?.slots?.find(s => s.key === key)?.title
+            const name = slotNoticeName(getState() as RootState, key)
             dispatch(setSwitchSlotGone({
               name: name ?? '',
               kind: 'failed',
+              key,
+              reason: redactSecrets(errMessage(e)).trim(),
               ...switchSlotFailureReport(e, key, { kind: 'failed', name: name ?? '' }),
             }))
           }
@@ -399,10 +424,12 @@ export const switchSlot = createAsyncThunk<
       // cannot overwrite the current gesture's notice.
       if (typeof arg === 'object' && arg !== null && arg.announceOnMissing === true
           && (getState() as RootState).chat.slotSwitchRequestId === requestId) {
-        const name = (getState() as RootState).dashboard?.slots?.find(s => s.key === key)?.title
+        const name = slotNoticeName(getState() as RootState, key)
         dispatch(setSwitchSlotGone({
           name: name ?? '',
           kind: 'failed',
+          key,
+          reason: redactSecrets(errMessage(e)).trim(),
           ...switchSlotFailureReport(e, key, { kind: 'failed', name: name ?? '' }),
         }))
       }
@@ -490,6 +517,11 @@ export function addSlotSwitchCases(builder: ActionReducerMapBuilder<ChatState>):
       const openedBy = typeof switchArg?.requestSeq === 'number' ? switchArg.requestSeq : null
       enterActiveSlot(state, target, switchArg?.automatic === true ? true : openedBy !== null ? 'request' : false)
       if (openedBy !== null) state.activatedRequestSeq = Math.max(state.activatedRequestSeq ?? 0, openedBy)
+      // The user's open is recorded when it starts, so a leave while its
+      // transcript is still loading drops it as well (#24080).
+      if (switchArg?.gesture === true) state.userOpen = { key: target, seq: (state.userOpen?.seq ?? 0) + 1, landed: false }
+      if (switchArg?.pick === true) state.pickedOpens = (state.pickedOpens ?? 0) + 1
+      if (switchArg?.leaveSplit === true) state.leaveSplitSeq = (state.leaveSplitSeq ?? 0) + 1
       if (target !== outgoingSlot) {
         state.lastChunkSeq = runs[safeKey(target)]?.lastChunkSeq
         state.lastChunkGen = runs[safeKey(target)]?.lastChunkGen
@@ -505,10 +537,12 @@ export function addSlotSwitchCases(builder: ActionReducerMapBuilder<ChatState>):
         // write. A turn that started in the background but has not yet sent
         // its first frame reads idle here, exactly as its pane did while it
         // was in the background (the keyed entry is promoted only by ordered
-        // frames or a tick-ordered warm; see warmSlotCache.fulfilled).
+        // frames or a tick-ordered warm; see warmSlotCache.fulfilled). A send
+        // made here before the user left and not yet confirmed still runs:
+        // `enterActiveSlot` brought its mark back.
         const incoming = runs[safeKey(target)]?.state ?? 'idle'
         state.slotState = incoming
-        state.slotRunning = incoming !== 'idle'
+        state.slotRunning = incoming !== 'idle' || state.pendingTurnSlot === target
         state.slotStopping = incoming === 'stopping'
       }
       // Restore cached messages if available (instant switch), otherwise show loading.
@@ -525,7 +559,10 @@ export function addSlotSwitchCases(builder: ActionReducerMapBuilder<ChatState>):
       }
       state._wsChunkedDuringFetch = false
       // Everything past this length is appended while the fetch is in flight.
-      state._switchLiveFrom = state.messages.length
+      // An unconfirmed send is live too: its bubble came back with the cache,
+      // and a page read before the server stored it lacks the row.
+      const unconfirmedSend = state.pendingTurnSlot === target ? state.messages.findLastIndex(m => m.role === 'user') : -1
+      state._switchLiveFrom = unconfirmedSend >= 0 ? unconfirmedSend : state.messages.length
     })
     .addCase(switchSlot.fulfilled, (state, action) => {
       // A later switch owns the pane: its own fulfilment, or the cache its
@@ -540,13 +577,35 @@ export function addSlotSwitchCases(builder: ActionReducerMapBuilder<ChatState>):
       const { key, messages: fetchedMessages, hasMore, queue, nextBefore } = action.payload
       if (isUnsafeKey(key)) return
       if (state.activeSlot !== key) return  // user switched away during fetch
-      // A user's open of this session has landed (see `ChatState.userOpen`).
+      if (state.slotOpenFailed === key) state.slotOpenFailed = null
+      if (state.switchSlotGone?.kind === 'failed' && state.switchSlotGone.key === key) state.switchSlotGone = null
+      // The user's open of this session has landed (see `ChatState.userOpen`):
+      // only its own gesture load, never a plain switch that superseded it.
       const openArg = action.meta?.arg
-      if (typeof openArg === 'object' && openArg !== null && openArg.gesture === true) {
-        state.userOpen = { key, seq: (state.userOpen?.seq ?? 0) + 1 }
+      if (typeof openArg === 'object' && openArg !== null && openArg.gesture === true && state.userOpen?.key === key) {
+        state.userOpen.landed = true
       }
       // A persisted row carrying a send's id proves that send was delivered.
       pruneDeliveredAttempts(state, key, persistedSendIds(fetchedMessages))
+      // A page from before a requeued steer drained would undo its retirement;
+      // the view `pending` restored is newer (see `pageRegressesSupersededSteer`).
+      // When that view holds the page's first row, keep it, and install the
+      // paging cursor this fetch owns: `pending` cleared it and nothing else
+      // sets it, so returning without it leaves the pane unable to page older.
+      // A view that does not reach the page's first row is older than the page,
+      // so the page applies, and `preserveSettledUpsertRows` below keeps the old
+      // row `superseded`.
+      const regressesSteer = pageRegressesSupersededSteer(state.messages, fetchedMessages)
+      if (regressesSteer) {
+        const kept = olderHeadAbovePage(state.messages.filter(m => m.role !== 'thinking'), fetchedMessages)
+        if (kept.cutIdx >= 0) {
+          const cursor = pagingCursorAfterKeptHead(hasMore, nextBefore, serverRowCount(kept.olderHead))
+          setPagingCursor(state, cursor.hasMore, cursor.nextBefore)
+          // The page's queue still merges in, as for a refresh.
+          state.messages = hydrateQueuedBubbles(state.messages, queueAfterSupersededDrain(state.messages, fetchedMessages, queue), true)
+          return
+        }
+      }
       const reportedRunning = action.payload.running
       const running = historyReportsRunning(state, key, reportedRunning, action.payload)
       const endedTurnHistory = reportedRunning && !running
@@ -610,6 +669,38 @@ export function addSlotSwitchCases(builder: ActionReducerMapBuilder<ChatState>):
         existing.slice(liveFrom).filter(m => m.role === 'user' && typeof m.meta?.sendId === 'string' && m.meta.sendId),
         preserved,
       )
+      // A page streaming row at or past the replay floor already folds every
+      // chunk this tab applied. The tab's own trailing streaming row can hold
+      // less: an open with no cached copy starts it at the first chunk after
+      // the open, and a cached copy stops growing while its chat is off screen.
+      // That row keeps its place (reasoning sits above it) and takes the page
+      // row's text, as in `hydrateSlotMessages` (#38617).
+      if (lastLocal?.role === 'streaming') {
+        const pageSeq = snapshotChunkSeq(messages)
+        const floor = floorForGen(state.lastChunkSeq, state.lastChunkGen, snapshotChunkGen(messages))
+        const pageRow = pageSeq !== undefined && (floor === undefined || pageSeq >= floor)
+          ? messages.findLast(m => m.role === 'streaming')
+          : undefined
+        if (pageRow) {
+          lastLocal.content = pageRow.content
+          lastLocal.rawText = pageRow.content
+        }
+      }
+      // A cached partial the tab never saw end: its chat was off screen when the
+      // turn finished, and the socket that would have carried the rest was down.
+      // It has no row identity (only the server's own reply frame brings a
+      // `mid`), and a slots snapshot that idled the slot may already have
+      // finalized it to `assistant`. When the server reports the slot idle, no
+      // chunk arrived during this fetch, and the page already answers the
+      // prompt the partial replies to, the page is the newer record of that
+      // turn. Re-attaching the partial below would append the frozen fragment
+      // after the page's finished reply.
+      const staleLocalPartial = !!lastLocal
+        && (lastLocal.role === 'streaming' || lastLocal.role === 'assistant')
+        && rowIdentities(lastLocal).length === 0
+        && !reportedRunning
+        && !state._wsChunkedDuringFetch
+        && pageAnswersLocalPrompt(state.messages, preserved)
       let next: ChatMessage[]
       if (
         state._wsChunkedDuringFetch
@@ -623,6 +714,7 @@ export function addSlotSwitchCases(builder: ActionReducerMapBuilder<ChatState>):
         && (lastLocal.role === 'assistant' || lastLocal.role === 'streaming')
         && !!lastLocal.content && lastLocal.content.length > 0
         && !serverHasLastLocal
+        && !staleLocalPartial
       ) {
         // The HTTP fetch resolved with a history that predates the reply we
         // already finalized locally (via applyNonActiveFrame while this slot
@@ -754,7 +846,15 @@ export function addSlotSwitchCases(builder: ActionReducerMapBuilder<ChatState>):
       const reseated = reinsertThinkingOrphans(next, parked[safeKey(key)] ?? [], windowComplete)
       next = reseated.list
       parked[safeKey(key)] = [...reseated.remaining, ...orphaned]
-      next = hydrateQueuedBubbles(next, queue)
+      // A page that regresses a superseded steer was read before the drain
+      // popped that steer's queue entry, so its queue can still list the entry
+      // as waiting; drawn, the text would show a second time as a card whose
+      // Cancel and Edit act on nothing. That entry is dropped. The rest of the
+      // page's queue merges with the queued rows the view holds, which may be
+      // newer than the page.
+      next = regressesSteer
+        ? hydrateQueuedBubbles([...next, ...existing.filter(m => m.role === 'queued' && !next.includes(m))], queueAfterSupersededDrain(existing, fetchedMessages, queue), true)
+        : hydrateQueuedBubbles(next, queue)
       next = preserveSettledMcpOauth(existing, next)
       next = preserveSettledUpsertRows(existing, next)
       // A pending coordinator card lives only in this tab (see
@@ -841,14 +941,15 @@ export function addSlotSwitchCases(builder: ActionReducerMapBuilder<ChatState>):
         state.slotRunning = origin.run.running
         state.slotStopping = origin.run.stopping
         // The local-turn guard: a send the origin made before leaving was
-        // awaiting server confirmation. If that turn ENDED while the origin
-        // was non-active (the event-synced snapshot says not running), the
-        // guard must fall with it -- the active-path _done that normally
-        // clears it never ran because the view was elsewhere, and left
-        // standing it hides Continue and makes syncSlotRunningFromServer
-        // ignore idle snapshots for this slot indefinitely. A still-running
-        // (or still-unconfirmed) turn keeps its guard.
-        if (state.pendingTurnSlot === origin.key && !origin.run.running) state.pendingTurnSlot = null
+        // awaiting server confirmation, and `pending` parked its mark on the
+        // origin's run entry. A still-unconfirmed send gets it back. If that
+        // turn ENDED while the origin was non-active, the background write
+        // that idled it already dropped the mark: left standing it would hide
+        // Continue and make syncSlotRunningFromServer ignore idle snapshots
+        // for this slot indefinitely.
+        const parked = isUnsafeKey(origin.key) ? undefined : runs[safeKey(origin.key)]
+        state.pendingTurnSlot = parked?.pendingTurn ? origin.key : null
+        if (parked) delete parked.pendingTurn
         // Re-key the paging cursor when the captured one described the origin;
         // no valid cursor existed otherwise, and guessing pages the wrong chat.
         if (origin.cursor) {
@@ -859,10 +960,27 @@ export function addSlotSwitchCases(builder: ActionReducerMapBuilder<ChatState>):
         }
         return
       }
-      state.messages = []
-      state.slotRunning = false
-      state.slotStopping = false
-      setPagingCursor(state, false, 0)
+      // The run mirrors stay as they are: they describe the selected chat's
+      // run, which `pending` seeded and live frames keep current, so a turn
+      // still running there keeps its Stop. The transcript `pending` restored
+      // from this tab's cache, and any live row that reached it since, stays
+      // on screen with that cache's cursor: a failed read is no evidence those
+      // rows are wrong, and emptying the pane showed a whole chat as blank
+      // until a retry landed. A 404 still clears it: that chat is gone.
+      state.slotOpenFailed = target
+      if (state.messages.length > 0 && !isUnsafeKey(target) && !isMissingSlotError(action.payload ?? action.error)) {
+        // The kept rows keep the cursor their cache's marker describes. Rows
+        // that were only ever live-appended have no described head, so no
+        // cursor is installed: a guessed "whole history" would be parked as
+        // this chat's marker and hide its older rows from every pane.
+        const k = safeKey(target)
+        const hasMore = state.slotPaneHasMore?.[k]
+        if (hasMore !== undefined) setPagingCursor(state, hasMore, state.slotPaneNextBefore?.[k] ?? 0)
+        else state.slotOlderError = false
+      } else {
+        state.messages = []
+        setPagingCursor(state, false, 0)
+      }
       state.slotLoading = false
     })
 }

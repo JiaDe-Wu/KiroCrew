@@ -51,7 +51,9 @@ singleton) is per-process with a 90s TTL. Two ``kirocrew computer call``
 invocations therefore cannot share indices at all — the second would refuse with
 "no state for …". ``--calls`` exists so a snapshot-then-act sequence is
 reproducible from one command line, which is the shape the reference
-implementation's ``call --calls`` has for the same reason.
+implementation's ``call --calls`` has for the same reason. ``--calls-file`` reads
+the same array from a file (``-`` is standard input), for a shell whose argument
+quoting does not pass the JSON through intact, as on Windows.
 
 Hand-rolled dispatch mirroring ``browser/cli.py`` rather than argparse
 subparsers: the command surface is two words plus free-form arguments, and the
@@ -140,14 +142,21 @@ _USAGE = """kirocrew computer — desktop automation (computer use) diagnostics
 Commands:
   doctor           Show platform support, whether computer use is enabled, and
                    the macOS Accessibility / Screen Recording permission hints
-  doctor --json    The same report as JSON (used by the dashboard)
+  doctor --json    The same report as JSON
   apps             List applications with an on-screen window
   call <tool> [key=value ...]
                    Run one computer-use tool and print its reply
   call --calls '[{"tool": "...", "args": {...}}, ...]'
                    Run several tools in ONE process, so element_index values from
                    an earlier computer_get_state are still valid for later calls
+  call --calls-file <path>
+                   The same batch read from a file (- reads standard input).
+                   Use this on Windows (PowerShell, cmd.exe); the single-quoted
+                   --calls form is for POSIX shells (bash, zsh)
   call ... --json  Emit the replies as a JSON array instead of prose
+  setup            Show Computer Use's setup state (driver, install, session,
+                   last check) as JSON. Read-only: installing the driver and
+                   running the check are done in Settings
 
 A key=value argument is parsed as JSON when it can be (element_index=3,
 screenshot=false, x=120.5) and kept as a plain string otherwise (app=Finder).
@@ -185,6 +194,11 @@ def run_computer(args: list[str]) -> None:
     if cmd == "call":
         _cmd_call(args[1:])
         return
+    if cmd == "setup":
+        from kiro_crew.computer_use import setup as setup_mod
+
+        print(json.dumps(setup_mod.get_setup_status(), indent=2))
+        return
     print(f"Unknown command: {cmd}. Run 'kirocrew computer' for help.", file=sys.stderr)
     sys.exit(_EXIT_PROBLEM)
 
@@ -193,9 +207,9 @@ def _cmd_doctor(*, as_json: bool) -> None:
     """Print the support/enable/permission report."""
     report = build_doctor_report()
     if as_json:
-        # Exit 0 regardless: the dashboard reads the body, and a non-zero exit
-        # would make it treat a legitimately-unsupported platform as a probe
-        # failure and render "unknown" instead of the real reason.
+        # Exit 0 regardless: a caller reads the body, and a non-zero exit would
+        # make it treat a legitimately-unsupported platform as a probe failure
+        # and report "unknown" instead of the real reason.
         print(json.dumps(report, indent=2))
         return
 
@@ -249,8 +263,8 @@ def build_doctor_report() -> dict:
     """Assemble the doctor report. Never raises.
 
     Every probe is individually guarded and its failure recorded in ``errors``:
-    this function is what the dashboard shells out to, and it must produce a
-    usable payload on a machine where the accessibility framework will not load
+    this function backs ``kirocrew computer doctor``, and it must produce a
+    usable report on a machine where the accessibility framework will not load
     at all. A missing probe degrades to ``unknown``, never to ``granted``.
     """
     errors: list[str] = []
@@ -258,7 +272,12 @@ def build_doctor_report() -> dict:
 
     enabled = False
     try:
-        enabled = enable_state.is_enabled()
+        # One read: ``is_enabled`` fails soft to off, so a present file it could not use
+        # is named here from the same read the enable comes from.
+        state, state_problem = enable_state.load_state_for_report()
+        if state_problem is not None:
+            errors.append(state_problem)
+        enabled = enable_state.is_enabled(state)
     except Exception as exc:
         errors.append(f"could not read the computer-use state file: {exc}")
 
@@ -318,9 +337,7 @@ def _backend_withholding_tools() -> str | None:
 
     Runs only in the short-lived ``kirocrew computer`` process: the projection
     logs each withheld server as a session's would, into the data home's gateway
-    log, so every WARNING is silenced for the call. No session runs here, and the
-    Settings panel repeats this probe every few seconds while a permission is
-    missing.
+    log, so every WARNING is silenced for the call. No session runs here.
     """
     previous = logging.root.manager.disable
     logging.disable(logging.WARNING)
@@ -432,11 +449,12 @@ def _cmd_call(argv: list[str]) -> None:
 def _parse_calls(argv: list[str]) -> list[tuple[str, dict[str, Any]]]:
     """Turn the argv tail into an ordered ``(tool_name, args)`` list.
 
-    Two accepted forms, and never a mix — ``--calls`` carries its own tool names,
+    Three accepted forms, and never a mix — ``--calls`` carries its own tool names,
     so a positional tool beside it is ambiguous about ordering and is rejected
     rather than guessed at:
 
     * ``--calls '<json array>'`` — the batch form;
+    * ``--calls-file <path>`` — the same batch read from a file, ``-`` for stdin;
     * ``<tool> [key=value ...]`` — the single form.
 
     Raises :class:`ValueError` with a user-facing sentence for every malformed
@@ -454,6 +472,12 @@ def _parse_calls(argv: list[str]) -> list[tuple[str, dict[str, Any]]]:
         if len(argv) > 2:
             raise ValueError("--calls takes exactly one JSON array; quote it as one argument")
         return _parse_batch(argv[1])
+    if argv[0] == "--calls-file":
+        if len(argv) < 2:
+            raise ValueError("--calls-file needs a file path argument, or - for standard input")
+        if len(argv) > 2:
+            raise ValueError("--calls-file takes exactly one file path")
+        return _parse_batch(_read_calls_file(argv[1]), source="--calls-file")
     if "--calls" in argv:
         raise ValueError("use either --calls or a positional tool name, not both")
 
@@ -463,20 +487,47 @@ def _parse_calls(argv: list[str]) -> list[tuple[str, dict[str, Any]]]:
     return [(tool_name, _parse_kv_args(argv[1:]))]
 
 
-def _parse_batch(raw: str) -> list[tuple[str, dict[str, Any]]]:
-    """Parse the ``--calls`` JSON array into ``(tool_name, args)`` pairs."""
+def _read_calls_file(path: str) -> str:
+    """The text of a ``--calls-file`` batch: *path*, or standard input for ``-``.
+
+    Both are read as bytes and decoded as UTF-8: text-mode stdin uses the locale
+    code page (cp1252 on Windows), and the byte reader screens a Windows UNC path
+    before anything resolves it. One leading BOM is dropped, since Windows
+    PowerShell 5.1 writes one into a UTF-8 file and ``json.loads`` refuses it.
+    """
+    from kiro_crew.hooks import FileTooLargeError, safe_read_file_bytes
+
+    try:
+        data = sys.stdin.buffer.read() if path == "-" else safe_read_file_bytes(path)
+    except FileTooLargeError as exc:
+        raise ValueError(f"cannot read --calls-file: {exc}") from None
+    except OSError as exc:
+        raise ValueError(f"cannot read --calls-file: {exc.strerror}") from None
+    if data is None:
+        raise ValueError(
+            "cannot read --calls-file: it is missing, unreadable, or in a protected location"
+        )
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("--calls-file must be UTF-8 text") from None
+    return text.removeprefix("\ufeff")
+
+
+def _parse_batch(raw: str, source: str = "--calls") -> list[tuple[str, dict[str, Any]]]:
+    """Parse a batch JSON array into ``(tool_name, args)`` pairs; *source* names the option."""
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise ValueError(f"--calls is not valid JSON: {exc}") from exc
+        raise ValueError(f"{source} is not valid JSON: {exc}") from exc
     if not isinstance(parsed, list):
-        raise ValueError('--calls must be a JSON array of {"tool": ..., "args": ...} objects')
+        raise ValueError(f'{source} must be a JSON array of {{"tool": ..., "args": ...}} objects')
     if not parsed:
-        raise ValueError("--calls array is empty")
+        raise ValueError(f"{source} array is empty")
 
     calls: list[tuple[str, dict[str, Any]]] = []
     for position, entry in enumerate(parsed):
-        label = f"--calls entry {position + 1}"
+        label = f"{source} entry {position + 1}"
         if not isinstance(entry, dict):
             raise ValueError(f"{label} must be a JSON object")
         unknown = sorted(set(entry) - _CALL_KEYS)

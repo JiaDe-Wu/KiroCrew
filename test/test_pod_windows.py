@@ -8,7 +8,11 @@ this user can supervise a pod at all.
 
 from __future__ import annotations
 
+import html
+import logging
+import re
 import subprocess
+from pathlib import Path
 
 import pytest
 from test_pod_windows_liveness import supervisor as supervisor
@@ -429,39 +433,66 @@ def test_the_runtime_wrapper_does_not_translate_on_windows(cfg, monkeypatch):
 
 # schtasks argv — pinned, because the fakes are the only thing asserting it
 def test_start_creates_a_manual_run_only_task_then_runs_it(cfg, monkeypatch):
-    """`/SC ONCE /ST 00:00` is a trigger already in the past, so Task Scheduler
-    never fires it on its own — that keeps a pod transient, like `systemctl
-    start` (never `enable`) and launchd's refusal to install under LaunchAgents.
+    """The trigger is already in the past, so Task Scheduler never fires it on its
+    own — that keeps a pod transient, like `systemctl start` (never `enable`) and
+    launchd's refusal to install under LaunchAgents.
 
-    Neither `/RU` nor `/RP` is passed: that is the documented "current logged-on
-    user" form and the only one that never prompts for a password.
+    Neither `/RU` nor `/RP` is passed and the definition names no user: that is the
+    "current logged-on user" form and the only one that never prompts for a password.
     """
     calls: list[tuple[str, ...]] = []
+    definitions: list[bytes] = []
 
     def task(*args):
         if args[0] == "/Query":
             return _cp(returncode=1)
         calls.append(args)
+        if args[0] == "/Create":
+            definitions.append(Path(args[-1]).read_bytes())
         return _cp()
 
     monkeypatch.setattr(win, "schtasks", task)
     assert win.start(cfg, "smoke").returncode == 0
     script = win.task_script_path(cfg, "smoke")
+    definition = script.with_suffix(".xml")
     assert calls[0] == (
         "/Create",
         "/F",
-        "/SC",
-        "ONCE",
-        "/ST",
-        "00:00",
         "/TN",
         r"\KiroCrew\pods\kirocrew-pod\smoke",
-        "/TR",
-        f'"{script}"',
+        "/XML",
+        str(definition),
     )
     assert calls[1] == ("/Run", "/TN", r"\KiroCrew\pods\kirocrew-pod\smoke")
     assert "/RU" not in calls[0] and "/RP" not in calls[0]
     assert script.exists(), "the wrapper must exist before the task points at it"
+    assert not definition.exists(), "the definition file is spent once /Create returns"
+    xml = definitions[0].decode("utf-16")
+    assert _element(xml, "Command") == str(script)
+    assert "<UserId>" not in xml
+    assert _element(xml, "LogonType") == "InteractiveToken"
+    assert _element(xml, "StartBoundary") < "2001"
+
+
+def _element(xml: str, tag: str) -> str:
+    """Text of the one *tag* element in a rendered task definition."""
+    found = re.findall(rf"<{tag}>([^<]*)</{tag}>", xml)
+    assert len(found) == 1, f"expected one <{tag}> in {xml!r}"
+    return html.unescape(found[0])
+
+
+def test_a_pod_task_runs_at_normal_priority_not_the_task_default(cfg):
+    """Task Scheduler's default priority 7 is BELOW_NORMAL, and the whole pod tree
+    inherits it. Busy CPUs then starve the boot past the readiness budget."""
+    xml = win.render_task_xml(win.task_script_path(cfg, "smoke"))
+    assert _element(xml, "Priority") == "5"
+
+
+def test_the_task_definition_escapes_the_wrapper_path(tmp_path):
+    script = tmp_path / "a&b<c>" / "kirocrew-pod.smoke.cmd"
+    xml = win.render_task_xml(script)
+    assert "a&amp;b&lt;c&gt;" in xml
+    assert _element(xml, "Command") == str(script)
 
 
 def test_start_preserves_a_stale_result_until_its_run_is_retired(cfg, monkeypatch):
@@ -565,22 +596,73 @@ def test_deleting_a_task_that_is_already_gone_is_a_no_op_not_a_failure(
 ):
     """Judged by re-probing absence, never by /Delete's own localized error.
 
-    "Already gone" means ``/Query /TN`` is non-zero while a bare ``/Query`` is zero
-    (the service answered); see ``test_stop_keeps_the_task_when_query_cannot_confirm_absence``.
+    "Already gone" means ``/Query /TN <task>`` is non-zero while the plane-folder
+    query is zero (the service answered); see
+    ``test_stop_keeps_the_task_when_query_cannot_confirm_absence``.
     """
 
     def fake(*a):
         if a[0] == "/Delete":
             return _cp(returncode=1, stderr="ERROR: The system cannot find the file specified.")
-        if a[0] == "/Query" and len(a) > 1:
-            return _cp(returncode=1)  # no such task
+        if a == _FOLDER_QUERY:
+            return _cp(returncode=0)  # the service answered
         if a[0] == "/Query":
-            return _cp(returncode=0)  # bare /Query: the service answered
+            return _cp(returncode=1)  # no such task
         return _cp()
 
     monkeypatch.setattr(win, "schtasks", fake)
     win.write_task_script(cfg, "smoke")
     assert win.stop(cfg, "smoke").returncode == 0
+
+
+_FOLDER_QUERY = ("/Query", "/TN", win.TASK_FOLDER_ROOT + "\\")
+
+
+def test_absence_is_proven_without_listing_every_task(cfg, monkeypatch, drainable_stop_root):
+    """A bare ``/Query`` is never asked: under full CPU load it outlives the budget.
+
+    A bare ``/Query`` took 120 s on a busy host while one folder or task query
+    took about 3 s. The fake times the bare form out the way the 30 s
+    budget does, so asking it at all fails teardown.
+    """
+
+    def fake(*a):
+        if a == ("/Query",):
+            raise subprocess.TimeoutExpired(["schtasks", "/Query"], 30)
+        if a[0] == "/Delete":
+            return _cp(returncode=1, stderr="ERROR: The system cannot find the file specified.")
+        if a == _FOLDER_QUERY:
+            return _cp(returncode=0)
+        if a[0] == "/Query":
+            return _cp(returncode=1)  # no such task
+        return _cp()
+
+    monkeypatch.setattr(win, "schtasks", fake)
+    win.write_task_script(cfg, "smoke")
+    assert win.stop(cfg, "smoke").returncode == 0
+    assert not win.task_script_path(cfg, "smoke").exists()
+
+
+def test_a_scheduler_probe_that_times_out_is_not_read_as_absence(
+    cfg, monkeypatch, drainable_stop_root
+):
+    """An unanswered service still fails closed when the probe itself times out."""
+
+    def fake(*a):
+        if a[0] == "/Delete":
+            return _cp(returncode=1, stderr="ERROR: Access is denied.")
+        if a == _FOLDER_QUERY:
+            raise subprocess.TimeoutExpired(["schtasks", *a], 30)
+        if a[0] == "/Query":
+            return _cp(returncode=1)
+        return _cp()
+
+    monkeypatch.setattr(win, "schtasks", fake)
+    win.write_task_script(cfg, "smoke")
+    cp = win.stop(cfg, "smoke")
+    assert cp.returncode == 1
+    assert "NOT proven zero-residue" in cp.stderr
+    assert win.task_script_path(cfg, "smoke").exists()
 
 
 def test_stop_keeps_the_task_when_query_cannot_confirm_absence(
@@ -597,7 +679,7 @@ def test_stop_keeps_the_task_when_query_cannot_confirm_absence(
         if a[0] == "/Delete":
             return _cp(returncode=1, stderr="ERROR: Access is denied.")
         if a[0] == "/Query":
-            return _cp(returncode=1)  # both the per-task and bare query are unanswered
+            return _cp(returncode=1)  # both the per-task and folder query are unanswered
         return _cp()
 
     monkeypatch.setattr(win, "schtasks", fake)
@@ -711,6 +793,56 @@ def test_a_refused_task_create_means_the_pod_backend_is_absent(monkeypatch):
     with pytest.raises(rt.PodError) as exc:
         rt.require_backend()
     assert not isinstance(exc.value, rt.PodBackendAbsent)
+
+
+def _arm_the_real_probe(monkeypatch, raw):
+    monkeypatch.setattr(rt, "IS_MACOS", False)
+    monkeypatch.setattr(rt, "IS_WINDOWS", True)
+    monkeypatch.setattr(win, "require_backend", _REAL_REQUIRE_BACKEND)
+    monkeypatch.setattr(win, "IS_WINDOWS", True)
+    monkeypatch.setattr(win, "_PROBE_OK", False)
+    monkeypatch.setattr(win, "schtasks_bin", lambda: r"C:\Windows\System32\schtasks.exe")
+    monkeypatch.setattr(win, "_schtasks_raw", raw)
+
+
+@pytest.mark.parametrize("silent_verb", ["/Create", "/Delete"])
+def test_a_probe_call_that_times_out_is_a_pod_error_not_absent(monkeypatch, silent_verb):
+    """A scheduler that did not answer is no proof of none, as with systemctl."""
+
+    def raw(exe, *args):
+        if args[0] == silent_verb:
+            raise subprocess.TimeoutExpired([exe, *args], 30)
+        return _cp()
+
+    _arm_the_real_probe(monkeypatch, raw)
+    with pytest.raises(rt.PodError, match="Task Scheduler did not answer within 30s") as exc:
+        rt.require_backend()
+    assert not isinstance(exc.value, rt.PodBackendAbsent)
+    assert win._PROBE_OK is False
+
+
+@pytest.mark.parametrize("delete_rc, warnings", [(1, 1), (0, 0)])
+def test_a_refused_probe_delete_passes_the_gate_and_names_the_task(
+    monkeypatch, caplog, delete_rc, warnings
+):
+    """The create proved the gate; a task left behind is logged, once."""
+
+    def raw(exe, *args):
+        if args[0] == "/Delete":
+            return _cp(returncode=delete_rc, stderr="Access is denied." if delete_rc else "")
+        return _cp()
+
+    _arm_the_real_probe(monkeypatch, raw)
+    with caplog.at_level(logging.WARNING, logger="kiro_crew.pod.windows"):
+        rt.require_backend()
+    assert win._PROBE_OK is True
+    logged = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "kiro_crew.pod.windows" and r.levelno == logging.WARNING
+    ]
+    assert len(logged) == warnings
+    assert all(r"\KiroCrew\pods\_probe_" in m and "Access is denied." in m for m in logged)
 
 
 def test_install_backend_writes_nothing_on_windows(cfg, monkeypatch):
@@ -900,3 +1032,45 @@ def test_the_wrapper_encoding_is_oem_on_windows_and_utf8_elsewhere(monkeypatch):
     assert win._script_encoding() == "oem"
     monkeypatch.setattr(win, "IS_WINDOWS", False)
     assert win._script_encoding() == "utf-8"
+
+
+def _child_writing(payload: bytes, monkeypatch) -> None:
+    """Make ``_schtasks_raw`` see a child that wrote *payload* to stderr and exited 1.
+
+    The stand-in decodes the bytes with the ``encoding`` / ``errors`` the call asked
+    for, as ``subprocess`` does, so no real child is started.
+    """
+
+    def run(argv, *, encoding, errors, **_kw):
+        return _cp(returncode=1, stderr=payload.decode(encoding, errors))
+
+    monkeypatch.setattr(win.subprocess, "run", run)
+
+
+def test_schtasks_output_is_decoded_in_the_oem_code_page(monkeypatch):
+    """the OEM bytes of ``/Z`` plus three accented letters survive."""
+    _child_writing("/Z \u00e9\u00fc\u00e8".encode("cp437"), monkeypatch)
+    monkeypatch.setattr(win, "_script_encoding", lambda: "cp437")
+    done = win._schtasks_raw("schtasks.exe", "/Query")
+    assert done.stderr == "/Z \u00e9\u00fc\u00e8"
+
+
+def test_a_localized_refusal_reaches_the_operator_unchanged(monkeypatch):
+    """a French cp850 ``/Create`` refusal keeps its accents in the error."""
+    french = "ERREUR\u00a0: Acc\u00e8s refus\u00e9."
+    _child_writing(french.encode("cp850"), monkeypatch)
+    monkeypatch.setattr(win, "_script_encoding", lambda: "cp850")
+    monkeypatch.setattr(win, "require_backend", _REAL_REQUIRE_BACKEND)
+    monkeypatch.setattr(win, "IS_WINDOWS", True)
+    monkeypatch.setattr(win, "_PROBE_OK", False)
+    monkeypatch.setattr(win, "schtasks_bin", lambda: r"C:\Windows\System32\schtasks.exe")
+    with pytest.raises(win.WindowsTaskCreateRefused) as exc:
+        win.require_backend()
+    assert french in str(exc.value)
+    assert "\ufffd" not in str(exc.value)
+
+
+def test_an_ascii_refusal_reads_the_same_in_the_oem_page(monkeypatch):
+    _child_writing(b"Access is denied.", monkeypatch)
+    monkeypatch.setattr(win, "_script_encoding", lambda: "cp437")
+    assert win._schtasks_raw("schtasks.exe", "/Query").stderr == "Access is denied."

@@ -23,6 +23,7 @@ the map.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures  # noqa: F401 - owner: path_probe
 import contextlib  # noqa: F401
 import datetime as _dt  # noqa: F401
 import errno  # noqa: F401
@@ -53,16 +54,22 @@ from pathlib import Path, PurePath  # noqa: F401
 from typing import BinaryIO, Callable, NamedTuple, TypeVar  # noqa: F401
 
 from aiohttp import web
-from aiohttp.client_exceptions import ClientConnectionResetError  # noqa: F401
 from aiohttp.multipart import BodyPartReader  # noqa: F401
 
-from kiro_crew import executors, pinned_fs, platform_compat, sandbox_plan  # noqa: F401
+from kiro_crew import (  # noqa: F401
+    executors,
+    pinned_fs,
+    platform_compat,
+    redaction_seams,
+    sandbox_plan,
+)
 from kiro_crew._facade_compose import compose as _facade_compose
 from kiro_crew.atomic_write import (  # noqa: F401
     atomic_write,
     open_access_control_source,
     pinned_parent_replace_supported,
 )
+from kiro_crew.bounded_read import bounded_read  # noqa: F401
 from kiro_crew.cli_commands_workspace import _ws_dir_in_use  # noqa: F401
 from kiro_crew.config import loader as config_loader  # noqa: F401
 from kiro_crew.config.loader import (  # noqa: F401
@@ -76,9 +83,11 @@ from kiro_crew.config.loader import (  # noqa: F401
     update_config_locked,
 )
 from kiro_crew.config.sections import (  # noqa: F401
+    DEFAULT_APPROVAL_MODES,
     LINK_PATTERN_PATTERN_MAX_LEN,
     LINK_PATTERN_URL_MAX_LEN,
     LINK_PATTERNS_MAX,
+    PREFERRED_LANGUAGES,
     link_pattern_url_ok,
 )
 from kiro_crew.constants import WINDOWS_DEVICE_STEMS  # noqa: F401
@@ -120,7 +129,9 @@ from kiro_crew.dashboard.file_api.browse import (  # noqa: F401
     _browse_entry_is_dir,
     _browse_files_sync,
     _browse_parent,
+    _create_browse_dir_sync,
     _is_windows_drive_root,
+    api_browse_create_dir,
 )
 from kiro_crew.dashboard.file_api.channel_upload import (  # noqa: F401
     _gate_upload_file,
@@ -150,7 +161,9 @@ from kiro_crew.dashboard.file_api.git_panel import (  # noqa: F401
     _branch_file_patch,
     _cat_file_blobs,
     _cat_file_lines,
+    _dubious_ownership_response,
     _git_repo_listing,
+    _is_dubious_ownership_verdict,
     _is_not_a_repo_verdict,
     _porcelain_unquote,
     _probe_git_dir,
@@ -211,6 +224,7 @@ from kiro_crew.dashboard.file_api.path_probe import (  # noqa: F401
     _probe_request_path,
     _run_path_probe,
     _tracked_path_probe,
+    _unc_path_refused,
     _validate_dashboard_path,
 )
 from kiro_crew.dashboard.file_api.pinned_io import (  # noqa: F401
@@ -218,6 +232,7 @@ from kiro_crew.dashboard.file_api.pinned_io import (  # noqa: F401
     _CheckedFile,
     _classify_request_paths,
     _file_write_blocking,
+    _is_live_memory_store_file,
     _open_checked,
     _open_checked_file,
     _open_rb_nofollow,
@@ -289,6 +304,9 @@ from kiro_crew.dashboard.file_api.sheet import (  # noqa: F401
     api_file_sheet,
 )
 from kiro_crew.dashboard.file_api.transfer import (  # noqa: F401
+    _close_late_checked_file,
+    _close_late_media,
+    _close_off_loop,
     _download_read_chunk,
     _parse_range_header,
     _stream_unscanned_download,
@@ -300,6 +318,7 @@ from kiro_crew.dashboard.file_api.uploads import (  # noqa: F401
     _content_matches_ext,
     _content_mismatch_message,
     _fit_stored_name,
+    _inside_upload_dir,
     _log_upload_diagnostic,
     _name_max,
     _resolve_raster_ext,
@@ -312,7 +331,9 @@ from kiro_crew.dashboard.file_api.uploads import (  # noqa: F401
     api_upload_file,
 )
 from kiro_crew.dashboard.file_api.workspaces import (  # noqa: F401
+    _invalid_dir,
     _resolve_ws_dir,
+    _resolved_ws_dirs,
     _WorkspaceConflict,
     api_workspaces,
     api_workspaces_create,
@@ -328,6 +349,9 @@ from kiro_crew.dashboard.handlers._shared import (  # noqa: F401
     require_owner_dashboard_request,
 )
 from kiro_crew.dashboard.handlers.messaging import _resolve_session_target  # noqa: F401
+from kiro_crew.dashboard.handlers.prompts_paths import (  # noqa: F401 - owner: uploads
+    _is_path_too_long_error,
+)
 from kiro_crew.dashboard.origin import is_direct_local_request  # noqa: F401
 from kiro_crew.dashboard.session_folders import (  # noqa: F401
     SESSION_FOLDER_ROOT_MAX_CHARS,
@@ -356,6 +380,11 @@ from kiro_crew.git_config_hooks import (  # noqa: F401
     ConfigHookScanError,
     config_hook_disable_args_sandboxed,
 )
+from kiro_crew.git_dubious_ownership import (  # noqa: F401 - owner: git_panel
+    GIT_DUBIOUS_OWNERSHIP_CODE,
+    GIT_DUBIOUS_OWNERSHIP_FRAGMENT,
+    GIT_DUBIOUS_OWNERSHIP_MESSAGE,
+)
 from kiro_crew.git_no_index_diff import (  # noqa: F401 - owner: editor
     no_index_diff,
     patch_hunks,
@@ -367,12 +396,16 @@ from kiro_crew.hooks import (  # noqa: F401
     is_unc_shape,
     safe_read_file_bytes,
     safe_read_prefix,
+    unc_probe_allowed,
 )
+from kiro_crew.image_refs import PATH_MARKS  # noqa: F401 - owner: uploads
+from kiro_crew.memory_stores import MEMORY_DB_FILE  # noqa: F401 - owner: pinned_io
 from kiro_crew.messaging.display_safety import redact_for_display  # noqa: F401
 from kiro_crew.messaging.outbound_files import OutboundFile  # noqa: F401
 from kiro_crew.messaging.raster import SNIFF_BYTES, sniff_raster_mime  # noqa: F401
-from kiro_crew.owner_only_files import (  # noqa: F401 - owner: uploads
+from kiro_crew.owner_only_files import (  # noqa: F401 - owner: uploads, pinned_io
     OWNER_ONLY_FILE_MODE,
+    SQLITE_SIDECAR_SUFFIXES,
     ensure_directory,
     is_owner_only_target,
 )
@@ -408,6 +441,7 @@ from kiro_crew.security import (  # noqa: F401
     redact_exfiltration_urls,
     redact_path_segments,
     redaction_switch,
+    refuses,
     sandbox_credential_targets,
 )
 from kiro_crew.session_environment import session_runs_remotely  # noqa: F401
@@ -419,14 +453,17 @@ from kiro_crew.validation import (  # noqa: F401
     ValidationError,
     validate_tool_args,
 )
+from kiro_crew.workbook_rows import read_workbook_rows  # noqa: F401
+from kiro_crew.zip_vet import WORKBOOK_MAX_EXPANDED_BYTES as _SHEET_MAX_EXPANDED_BYTES  # noqa: F401
+from kiro_crew.zip_vet import WORKBOOK_MAX_MEMBERS as _SHEET_MAX_MEMBERS  # noqa: F401
 from kiro_crew.zip_vet import (  # noqa: F401
     ZipInventoryRejected,
     vet_zip_inventory_bytes,
 )
 
 # Register OOXML office MIME types explicitly. The system mimetypes
-# database on AL2/AL2023 build hosts does NOT include .docx, .xlsx, or
-# .pptx by default, so mimetypes.guess_type() returns (None, None) for
+# database on AL2/AL2023 build hosts does NOT include the OOXML types
+# by default, so mimetypes.guess_type() returns (None, None) for
 # those. Registering at module import time keeps api_file_download's
 # Content-Type header correct for the most common Word/Excel/PowerPoint
 # downloads.
@@ -439,13 +476,21 @@ mimetypes.add_type(
 mimetypes.add_type(
     "application/vnd.openxmlformats-officedocument.presentationml.presentation", ".pptx",
 )
+mimetypes.add_type(
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.template", ".dotx",
+)
+mimetypes.add_type(
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.template", ".xltx",
+)
+mimetypes.add_type(
+    "application/vnd.openxmlformats-officedocument.presentationml.template", ".potx",
+)
 
 _INLINE_DISPOSITION_PREFIXES = frozenset({"audio/", "video/", "image/", "application/pdf"})
 
 #: Session-key namespace of a sub-agent run. A sub-agent has no tab of its own, so
-#: its file card belongs to the PARENT's tab — the surface every other sub-agent
-#: output already routes to (``subagent_manager.monitoring``'s completion
-#: injection, ``chat_utils.subagent_event_slot``'s WS frames).
+#: its file card belongs to the tab its ``subagent_*`` WS frames draw in
+#: (``chat_utils.subagent_event_slot``): its PARENT's, or a nested run's root chat's.
 _SUBAGENT_SESSION_PREFIX = "subagent:"
 
 
@@ -456,13 +501,23 @@ logger = logging.getLogger(__name__)
 # ``channel_upload`` owner. Bound by attribute: the one ``import`` of this name stays the
 # function-local one from ``kiro_crew.slack.handler``.
 is_tracked_channel = _owner_channel_upload.is_tracked_channel
+# Its code-channel sibling, bound the same way and for the same reason.
+code_channel_workdir = _owner_channel_upload.code_channel_workdir
+
+# The per-leg caption-ceiling refusal shared by the two upload legs, defined in the
+# ``channel_upload`` owner. Bound by attribute so the composed endpoints (which run
+# on this module's namespace, not the owner's) can call it by name -- the same reason
+# ``is_tracked_channel`` is bound above.
+_description_too_long = _owner_channel_upload._description_too_long
 
 
 def _subagent_parent_session_key(state: DashboardState, session_key: str) -> str:
-    """The parent session key of the sub-agent running under *session_key*, or ``""``.
+    """The session key whose tab shows the sub-agent running under *session_key*, or ``""``.
 
-    Matches on BOTH spellings a run can be keyed by — its ``conversation_key`` (a
-    continuable run) and ``subagent:<id>`` — the same comparison
+    That is the run's parent, or for a nested run the chat its spawn tree started
+    from (``SubagentInfo.root_session_key``). Matches on BOTH spellings a run can
+    be keyed by — its ``conversation_key`` (a continuable run) and
+    ``subagent:<id>`` — the same comparison
     ``subagent_manager.continuation`` makes, because a continuable run's key is not
     derivable from its id. Returns ``""`` when the manager is absent or the run is
     unknown, so the caller SUPPRESSES the card rather than guessing a tab.
@@ -471,7 +526,7 @@ def _subagent_parent_session_key(state: DashboardState, session_key: str) -> str
     if manager is None:
         return ""
     try:
-        # A PROPERTY, not a method (``subagent.py`` ``@property all_agents``).
+        # A PROPERTY, not a method (``subagent_parts/manager.py`` ``@property all_agents``).
         # Calling it invoked the returned LIST, so every lookup raised TypeError,
         # the except below swallowed it, and the card was suppressed for every
         # sub-agent -- the routing this function exists to do never happened once.
@@ -509,10 +564,15 @@ def _subagent_parent_session_key(state: DashboardState, session_key: str) -> str
         )
 
     best = max(matches, key=_rank)
-    parent = getattr(best, "parent_session_key", "")
+    # A nested run's parent is a ``subagent:<id>`` key no tab shows, so the root of
+    # its spawn tree, which admission stamps on the run, comes first; the parent
+    # answers for a record that carries none.
     # isinstance, not truthiness: a stubbed manager can hand back a
     # non-str here and dashboard_slot_key would treat it as a key.
-    return parent if isinstance(parent, str) else ""
+    for key in (getattr(best, "root_session_key", ""), getattr(best, "parent_session_key", "")):
+        if isinstance(key, str) and key:
+            return key
+    return ""
 
 
 def _sel():
@@ -692,12 +752,18 @@ _ALLOWED_TEXT_EXT = {
     # unknown extension as text, this just lets them past the upload boundary.
     ".rem",
     ".ret",
+    # Saved email messages (RFC 5322 / MIME): ASCII headers plus a body whose
+    # binary parts are base64 or quoted-printable, so they read as plain text.
+    ".eml",
     ".py",
     ".js",
     ".ts",
     ".tsx",
     ".jsx",
+    # The viewer renders these only inside a fully sandboxed frame: no script
+    # and no same-origin access.
     ".html",
+    ".htm",
     ".css",
     ".sh",
     ".bash",
@@ -709,10 +775,9 @@ _ALLOWED_TEXT_EXT = {
     ".cpp",
     ".h",
     ".hpp",
-    # More source and config text. Stored as uploaded bytes and read back as
-    # text: file-read answers text/plain, file-download is attachment + nosniff,
-    # and none of these is a .html/.htm the viewer would render. A server-side
-    # language extension (.php) is never executed here.
+    # More source and config text, stored as uploaded bytes: file-read answers
+    # text/plain, file-download is attachment + nosniff, the viewer renders none
+    # of these as a page, and a server-side language (.php) never executes here.
     ".php",
     ".sql",
     ".kt",
@@ -725,10 +790,16 @@ _ALLOWED_DOC_EXT = {
     ".pdf",
     ".doc",
     ".docx",
+    ".dotx",
     ".xls",
     ".xlsx",
+    ".xltx",
     ".ppt",
     ".pptx",
+    ".potx",
+    # Outlook messages. No signature check: .msg also names plain-text files
+    # (ROS message definitions, Tcl message catalogs).
+    ".msg",
     ".odt",
     ".ods",
     ".odp",
@@ -736,6 +807,7 @@ _ALLOWED_DOC_EXT = {
     ".zip",
     ".tar",
     ".gz",
+    ".tgz",
 }
 #: Video containers accepted at the upload boundary. Deliberately narrower than
 #: ``FileRenderers``' VIDEO_EXTS: every entry here must be verifiable by
@@ -759,6 +831,14 @@ _VIDEO_HINT_EXT = frozenset(
 #: the conversion shipped, or a client other than the dashboard). The boundary
 #: still refuses it -- no model reads HEIC -- but says how to get past it.
 _HEIC_HINT_EXT = frozenset({".heic", ".heif"})
+#: Apple iWork names. Keynote, Pages and Numbers save a closed binary format
+#: no parser here reads, so the boundary refuses them, but names the export
+#: that does upload. ``.key`` is also a PEM private key's extension, hence the "if".
+_IWORK_HINT_EXT = frozenset({".key", ".pages", ".numbers"})
+_IWORK_HINT = (
+    "If it is an Apple Keynote, Pages or Numbers document, use File > Export To "
+    "in that app to save a PowerPoint, Word, Excel or PDF copy, and upload that."
+)
 #: Media type :func:`_sniff_media_type` must report for the claimed video
 #: extension. The MP4 family (mp4/m4v/mov) all carry a ``ftyp`` box at offset 4
 #: and sniff as ``video/mp4``; QuickTime's brand differs but the box does not.
@@ -803,7 +883,9 @@ _MEDIA_EXT_MIME: dict[str, str] = {**_VIDEO_EXT_MIME, **_AUDIO_EXT_MIME}
 # at offset 8, which a bare ``RIFF`` prefix would not check). Text formats (and
 # SVG, which is XML) have no reliable magic and remain gated by the extension
 # allowlist only.
-_ZIP_CONTAINER_EXTS = {".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".zip"}
+_ZIP_CONTAINER_EXTS = {
+    ".docx", ".dotx", ".xlsx", ".xltx", ".pptx", ".potx", ".odt", ".ods", ".odp", ".zip"
+}
 #: Raster extensions and the mime :func:`sniff_raster_mime` must report for
 #: the claimed extension to be accepted.
 _RASTER_EXT_MIME: dict[str, str] = {
@@ -818,6 +900,7 @@ _RASTER_EXT_MIME: dict[str, str] = {
 _MAGIC_PREFIXES: dict[str, tuple[bytes, ...]] = {
     ".pdf": (b"%PDF-",),
     ".gz": (b"\x1f\x8b",),
+    ".tgz": (b"\x1f\x8b",),
 }
 #: Read-path extras the shared raster table does not cover (served by
 #: ``api_file_raw`` but never accepted at the upload boundary).
@@ -825,6 +908,17 @@ _READ_PATH_EXTRA_MAGIC: tuple[tuple[bytes, str], ...] = (
     (b"II\x2a\x00", "image/tiff"),
     (b"MM\x00\x2a", "image/tiff"),
     (b"\x00\x00\x01\x00", "image/x-icon"),
+)
+#: The ``error`` every file route answers with its 503 ``file_busy``: another
+#: program holds the file without sharing it for reading (a Windows sharing or
+#: lock violation), and the same request succeeds once that program closes it.
+_FILE_BUSY_ERROR = "the file is open in another program; close it there and retry"
+#: The ``error`` a file read answers with its 400 ``unc_path_refused``: opening a
+#: network path makes Windows connect to that host, so only shares under the
+#: gateway's own folders are opened (see ``hooks.unc_probe_allowed``).
+_UNC_PATH_REFUSED_ERROR = (
+    "network (UNC) paths outside Kiro Crew's own folders are not opened; for a WSL "
+    "project, run Kiro Crew inside WSL and open its dashboard from the Windows browser"
 )
 
 
@@ -858,7 +952,7 @@ _ProbeT = TypeVar("_ProbeT")
 #: uses.
 _PATH_PROBE_ADMIT_TIMEOUT_SECS = 2.0
 #: Execution ceiling handed to ``run_in_cron_pool``, which requires one. It is
-#: deliberately NOT a request timeout: this change bounds how many probes can be
+#: deliberately NOT a request timeout: it bounds how many probes can be
 #: wedged, not how long a client waits on one, and a shorter figure here would
 #: add a second refusal class this endpoint family does not yet define. Large
 #: enough that no healthy transfer under the module's own caps reaches it.
@@ -1237,8 +1331,8 @@ async def api_browse_files(request: web.Request) -> web.Response:
 _SHEET_MAX_SHEETS = 20
 _SHEET_MAX_ROWS = 500
 _SHEET_MAX_COLS = 100
-_SHEET_MAX_MEMBERS = 4096
-_SHEET_MAX_EXPANDED_BYTES = 200 * 1024 * 1024
+# _SHEET_MAX_MEMBERS and _SHEET_MAX_EXPANDED_BYTES are zip_vet's workbook
+# ceilings, imported above, so every reader that opens a workbook uses one pair.
 # Text amplification caps. Shared strings are stored once in the archive but
 # referenced per cell, so the expansion cap above does not bound the RESPONSE:
 # one 32 KiB string referenced by every cell would amplify into gigabytes of

@@ -22,6 +22,8 @@ if TYPE_CHECKING:
         _subagents_attached_response,
         _switch_target_busy,
         continue_slot_turn,
+        cron_creator_admission,
+        cron_slot_creator,
         effective_session_key,
         logger,
         read_bounded_json,
@@ -346,6 +348,12 @@ async def api_chat_slot_reset_conversation(request: web.Request) -> web.Response
     denied = _app_cancel_denied(request, slot, "slot_reset_conversation", key)
     if denied is not None:
         return denied
+    # A script cron resets only a slot it created, the fence its other chat routes keep.
+    cron_creator = await cron_slot_creator(request)
+    if cron_creator:
+        refusal, _, _ = await cron_creator_admission(request, state, name, cron_creator)
+        if refusal is not None:
+            return refusal
 
     # Read the body HERE — after authorization, before the busy guards. Reading it
     # is an await the CLIENT controls the duration of, and every guard below
@@ -439,6 +447,11 @@ async def api_chat_slot_reset_conversation(request: web.Request) -> web.Response
     # discard: a refusal above leaves the old conversation (and its verdict) in
     # place.
     slot.forget_session_model_state()
+    if not replay:
+        from kiro_crew.dashboard import stop_report_hold
+
+        # The reports a Stop held for the old conversation do not reach the fresh one.
+        stop_report_hold.drop(state, slot)
     sel().log_api_access(
         caller=request.get("app", "") or "dashboard",
         operation="slot_reset_conversation",

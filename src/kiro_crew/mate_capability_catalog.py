@@ -25,11 +25,13 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import Any
 
 # The worker spec this catalog reads; one name here, so a test can stand in for it.
 from kiro_crew.mate_worker import member_worker_spec as worker_spec  # noqa: F401
+from kiro_crew.mate_worker import server_selectors
+from kiro_crew.validation import MAX_TRIGGER_SKILL_KEY_LEN
 
 logger = logging.getLogger(__name__)
 
@@ -62,12 +64,22 @@ def _servers(value: Any) -> dict[str, Any]:
     return {k: v for k, v in value.items() if isinstance(k, str) and isinstance(v, dict)}
 
 
+def _mounted(spec: dict[str, Any]) -> dict[str, Any]:
+    """The ``mcpServers`` entries *spec*'s ``tools`` selects, so the worker can call them.
+
+    Declaring a server is not mounting it: a server ``server_selectors`` finds no
+    selector for gives the worker no tool, so it is not one the worker has.
+    """
+    servers = _servers(spec.get("mcpServers"))
+    return {name: entry for name, entry in servers.items() if server_selectors(spec, [name])}
+
+
 def worker_has(spec: dict[str, Any], catalog: dict[str, str]) -> dict[str, Any]:
     """What *spec* gives the worker: servers, what runs without asking, skills."""
     allowed = _strings(spec.get("allowedTools"))
     excluded = _strings(spec.get("excludedTools"))
     servers = []
-    for name, entry in sorted(_servers(spec.get("mcpServers")).items()):
+    for name, entry in sorted(_mounted(spec).items()):
         whole = any(ref in (f"@{name}", f"@{name}/", f"@{name}/*") for ref in allowed)
         tools = sorted(
             {ref.split("/", 1)[1] for ref in allowed if ref.startswith(f"@{name}/")}
@@ -92,7 +104,9 @@ def _worker_skills(spec: dict[str, Any], catalog: dict[str, str]) -> set[str]:
 
 def gateway_lacks(spec: dict[str, Any], catalog: dict[str, str]) -> dict[str, Any]:
     """The servers and skills this gateway has loaded that *spec* lacks. Blocking."""
-    have = set(_servers(spec.get("mcpServers")))
+    # Only what the worker can call: a server it declares but does not mount is
+    # one it lacks, so a card can still switch it on.
+    have = set(_mounted(spec))
     servers = []
     try:
         from kiro_crew.mcp_discovery import list_servers
@@ -120,31 +134,133 @@ def gateway_lacks(spec: dict[str, Any], catalog: dict[str, str]) -> dict[str, An
 #: Bounds of the dispatch summary: names listed per line, characters per name.
 _SUMMARY_NAMES = 12
 _SUMMARY_NAME_CHARS = 48
-_SUMMARY_NAME_STRIP = re.compile(r"[^A-Za-z0-9_.@/ -]+")
+_SUMMARY_NAME_STRIP = re.compile(r"[^A-Za-z0-9_.@/: -]+")
+#: Names listed on the gateway-has line. It is an invitation to look further
+#: (``find_capabilities`` lists them all), and it rides every hand-off result.
+_SUMMARY_LACKS_NAMES = 8
 
 
-def _summary_names(names: list[str]) -> str:
+def _summary_names(
+    names: list[str], how: dict[str, str] | None = None, cap: int = _SUMMARY_NAMES
+) -> str:
     shown = []
-    for name in names[:_SUMMARY_NAMES]:
+    for name in names[:cap]:
         clean = _SUMMARY_NAME_STRIP.sub("", name).strip()[:_SUMMARY_NAME_CHARS]
         if clean:
-            shown.append(clean)
-    more = len(names) - _SUMMARY_NAMES
+            shown.append(f"{clean} ({how[name]})" if how else clean)
+    more = len(names) - cap
     text = ", ".join(shown) or "none"
-    return f"{text} and {more} more" if more > 0 else text
+    return f"{text} +{more} more" if more > 0 else text
 
 
-def dispatch_summary(spec: dict[str, Any], catalog: dict[str, str]) -> str:
-    """Two short lines for a conductor's hand-off result: what its worker can use and what it lacks.
+#: The buckets of a session's MCP report (``McpSessionReport.payload``) that name a
+#: server the session cannot use, and how.
+_UNUSABLE = (
+    ("failed", "failed to start"),
+    ("awaiting_auth", "waiting for authorization"),
+    ("no_tools", "started with no tools"),
+)
+#: How a ``failed`` server whose reason reads as a missing or rejected credential is named.
+_SIGNED_OUT = "sign-in missing or expired"
+
+
+def session_unusable(report: dict[str, Any] | None) -> dict[str, str]:
+    """``{server: how}`` for each server a session's MCP *report* says it cannot use.
+
+    A failed server is told apart by its reason, the reading behind the report's
+    ``restart_to_load``, which leaves out a server the session still re-attempts.
+    """
+    from kiro_crew.agent_sdk.drivers.acp import is_recoverable_auth_failure
+
+    report = report or {}
+    failures = report.get("failures")
+    reasons = failures if isinstance(failures, dict) else {}
+    unusable: dict[str, str] = {}
+    for bucket, how in _UNUSABLE:
+        for name in _strings(report.get(bucket)):
+            signed_out = bucket == "failed" and is_recoverable_auth_failure(reasons.get(name))
+            unusable.setdefault(name, _SIGNED_OUT if signed_out else how)
+    return unusable
+
+
+def unusable_line(spec: dict[str, Any], unusable: dict[str, str]) -> str:
+    """The line naming the servers *spec* mounts that *unusable* lists, or ``""``.
+
+    Only mounted servers (:func:`_mounted`) are the worker's own: one *spec*
+    declares without selecting its tools is one the worker lacks, which the
+    capability card adds, whatever its session reported. Names only, never the
+    failure reason: a reason is the server's own startup output, which a
+    model's prompt does not take (``McpSessionReport.problem_summary``).
+    """
+    mounted = _mounted(spec)
+    names = [name for name in unusable if name in mounted]
+    if not names:
+        return ""
+    from kiro_crew import crewmate_prompts
+
+    return crewmate_prompts.fill(
+        "dispatch.worker_unusable", servers=_summary_names(names, unusable)
+    )
+
+
+#: How :func:`session_unusable` names a server whose session waits for a person to
+#: sign in. Only the ``awaiting_auth`` bucket: a ``failed`` server with a credential
+#: reason (``_SIGNED_OUT``) may need a key or a profile, which a chat sign-in does
+#: not start, so it keeps the plain unusable line.
+_SIGN_IN_HOW = "waiting for authorization"
+
+
+def sign_in_servers(spec: dict[str, Any], unusable: dict[str, str]) -> list[str]:
+    """The servers *spec* mounts that *unusable* names as waiting for a sign-in, in its order.
+
+    Only a name already in the summary's plain character set: the line asks the owner
+    to send it verbatim, and a name the summary would cut or rewrite names no server
+    (``session_handle_mcp.text_names_mcp_server`` matches the whole name). The session
+    report bounds each name's length (``mcp_session_report.NAME_CAP``).
+    """
+    mounted = _mounted(spec)
+    names = [
+        name
+        for name, how in unusable.items()
+        if how == _SIGN_IN_HOW
+        and name in mounted
+        and _SUMMARY_NAME_STRIP.sub("", name).strip() == name
+    ]
+    return names[:_SUMMARY_NAMES]
+
+
+def sign_in_line(names: list[str], where: str) -> str:
+    """The line telling a conductor that a person must sign in to *names* at *where*.
+
+    *names* come from :func:`sign_in_servers`, so each is already plain and is given
+    whole. *where* is built by the gateway (a dashboard link with no click token, or
+    the worker session's key), never from session output.
+    """
+    from kiro_crew import crewmate_prompts
+
+    return crewmate_prompts.fill(
+        "worker_report.sign_in", servers=", ".join(names), first=names[0], where=where
+    )
+
+
+def dispatch_summary(
+    spec: dict[str, Any], catalog: dict[str, str], report: dict[str, Any] | None = None
+) -> str:
+    """Short lines for a conductor's hand-off result: what its worker can use and what it lacks.
 
     The same data as ``find_capabilities`` steps 1 and 2 (:func:`worker_has`,
     :func:`gateway_lacks`), reduced to server names: what the worker's MCP
     servers are, and which servers this gateway has loaded that the worker
     lacks and the user has not switched off. The registry stays on demand. Names are cut to a plain character set
     and a bounded count, so a server name cannot carry text into the result.
+    A server of the worker's that its session's MCP *report* says it cannot use
+    is named on its own line (:func:`unusable_line`) instead of among them.
     Blocking (the gateway list reads the MCP config).
     """
-    has = [row["name"] for row in worker_has(spec, catalog)["servers"]]
+    unusable = session_unusable(report)
+    has = [
+        row["name"] for row in worker_has(spec, catalog)["servers"] if row["name"] not in unusable
+    ]
     # A server the user switched off cannot be added (``additions_to_draft``
     # refuses it), so it is not offered.
     lacks = [
@@ -154,10 +270,185 @@ def dispatch_summary(spec: dict[str, Any], catalog: dict[str, str]) -> str:
     ]
     from kiro_crew import crewmate_prompts
 
-    lines = [crewmate_prompts.fill("dispatch.worker_has", names=_summary_names(has))]
+    lines = [
+        crewmate_prompts.fill("dispatch.worker_has", names=_summary_names(has)),
+        unusable_line(spec, unusable),
+    ]
     if lacks:
-        lines.append(crewmate_prompts.fill("dispatch.gateway_has", names=_summary_names(lacks)))
-    return " ".join(lines)
+        lines.append(
+            crewmate_prompts.fill(
+                "dispatch.gateway_has", names=_summary_names(lacks, cap=_SUMMARY_LACKS_NAMES)
+            )
+        )
+    return " ".join(line for line in lines if line)
+
+
+#: Most names one :func:`lookup` answer lists per list; the rest are counted.
+LOOKUP_NAMES = 30
+#: Longest ``query`` :func:`lookup` takes.
+LOOKUP_QUERY_MAX = 100
+
+
+def clean_name(name: str) -> str:
+    """*name* in the summary's plain character set, cut to its length; may be ``""``."""
+    return _SUMMARY_NAME_STRIP.sub("", name).strip()[:_SUMMARY_NAME_CHARS]
+
+
+def _lookup_names(key: str, names: list[str]) -> dict[str, Any]:
+    """``{key: [names]}`` in the summary's plain character set, capped, with ``key_more``."""
+    clean = [clean_name(n) for n in names]
+    shown = [n for n in clean if n]
+    out: dict[str, Any] = {key: shown[:LOOKUP_NAMES]}
+    if len(shown) > LOOKUP_NAMES:
+        out[f"{key}_more"] = len(shown) - LOOKUP_NAMES
+    return out
+
+
+def _callable_tools(spec: dict[str, Any], name: str, tools: list[str]) -> list[str]:
+    """The tools of server *name* that *spec* lets its worker call, of the known *tools*.
+
+    ``@name`` (or ``*``) mounts every tool, ``@name/tool`` one; ``excludedTools``
+    and the entry's own ``disabledTools`` take one back (the KAS projection turns
+    the second into the first, ``mate_worker.disabled_tool_refs``).
+    """
+    from kiro_crew.mate_worker import disabled_tool_refs
+
+    refs = _strings(spec.get("tools"))
+    whole = "*" in refs or any(r in (f"@{name}", f"@{name}/", f"@{name}/*") for r in refs)
+    picked = {r.split("/", 1)[1] for r in refs if r.startswith(f"@{name}/")}
+    switched_off = [
+        *_strings(spec.get("excludedTools")),
+        *disabled_tool_refs(spec.get("mcpServers")),
+    ]
+    off = {r.split("/", 1)[1] for r in switched_off if r.startswith(f"@{name}/")}
+    return [t for t in tools if (whole or t in picked) and t not in off]
+
+
+def callable_servers(spec: dict[str, Any]) -> list[str]:
+    """The raw, sorted names of the MCP servers *spec*'s worker can call, uncapped.
+
+    A server entry switched off (``disabled``) starts no process, and one the spec
+    excludes whole (``@server`` in ``excludedTools``, a deny rule) leaves the
+    session, so neither is one the worker can call, though ``_mounted`` lists it.
+    """
+    from kiro_crew.agent_sdk import spec_withholds_server_whole
+    from kiro_crew.mcp_cleanup import mcp_entry_is_muted
+
+    if spec.get("tools") == "*":
+        # KAS takes a bare ``"*"`` for every tool (``kas_agents._project_tools``).
+        spec = {**spec, "tools": ["*"]}
+    mounted = {n: e for n, e in _mounted(spec).items() if not mcp_entry_is_muted(e)}
+    return sorted(n for n in mounted if not spec_withholds_server_whole(spec, n))
+
+
+def lookup(spec: dict[str, Any], query: str = "") -> dict[str, Any]:
+    """The compact answer to "can my worker reach X?", before a conductor dispatches.
+
+    With no *query*: the names of the MCP servers *spec* mounts (``servers``),
+    capped at :data:`LOOKUP_NAMES`. With one: ``worker_has`` (yes or no), the
+    worker's servers whose name or one of whose tools contains it (``matches``,
+    a tool hit as ``server/tool``), and the switched-on servers this gateway has
+    that match while the worker lacks them (``gateway_only``). Names only, cut to
+    the summary's character set, never a description, a transport or a tool
+    list, so the answer stays a few hundred characters whatever the install
+    holds. A worker tool counts only when the spec selects it
+    (:func:`_callable_tools`). Blocking (the gateway list reads the MCP config).
+
+    Advisory at the tool level: a tool name is compared literally, and the
+    gateway-wide per-tool switch-offs are not read, so a tool a pattern or that
+    switch-off removes can still match. The session's MCP report after the dispatch
+    stays the authority on what the worker got.
+    """
+    # shortcut: a hand-written spec that leaves ``includeMcpJson`` on also mounts
+    # the global mcp.json servers, which this reads as lacking; every spec Kiro Crew
+    # writes turns it off. Read them in (as ``agent_capabilities`` does) if reported.
+    if spec.get("tools") == "*":
+        # KAS takes a bare ``"*"`` for every tool (``kas_agents._project_tools``).
+        spec = {**spec, "tools": ["*"]}
+    has = callable_servers(spec)
+    needle = query.strip().lower()
+    if not needle:
+        return _lookup_names("servers", has)
+    from kiro_crew.mcp_discovery import _managed_tools_in_process, list_servers
+
+    try:
+        rows = list_servers()
+    except Exception:  # noqa: BLE001 - an unreadable config lists no gateway server
+        logger.warning("MCP config unreadable; the lookup reads no gateway server", exc_info=True)
+        rows = []
+    tools: dict[str, list[str]] = {}
+    switched_on: list[str] = []
+    for row in rows:
+        name = getattr(row, "name", "")
+        if not isinstance(name, str) or not name:
+            continue
+        tools[name] = [t for t in getattr(row, "tools", None) or [] if isinstance(t, str)]
+        # ``disabled`` is the switch the gateway list reads from config; a row's
+        # ``status`` is its last probe, which an operator's switch-off does not write.
+        if not getattr(row, "disabled", False) and getattr(row, "status", "") != "disabled":
+            switched_on.append(name)
+
+    def hit(name: str, own: bool) -> str:
+        if needle in name.lower():
+            return name
+        # A Kiro Crew server is listed before any probe has filled its tools in;
+        # its static tool set is read in-process, as discovery reads it.
+        known = tools.get(name) or _managed_tools_in_process(name) or []
+        if own:
+            known = _callable_tools(spec, name, known)
+        tool = next((t for t in sorted(known) if needle in t.lower()), "")
+        return f"{name}/{tool}" if tool else ""
+
+    matches = [h for h in (hit(n, True) for n in has) if h]
+    mine = set(has)
+    lacks = [h for h in (hit(n, False) for n in sorted(switched_on) if n not in mine) if h]
+    out: dict[str, Any] = {"worker_has": bool(matches), **_lookup_names("matches", matches)}
+    if lacks:
+        out.update(_lookup_names("gateway_only", lacks))
+    return out
+
+
+def _listable_key(key: str) -> bool:
+    """Whether skill *key* can be listed whole: a cut or stripped key names no skill.
+
+    The length bound is the longest key ``session_create(skills=...)`` takes.
+    """
+    return 0 < len(key) <= MAX_TRIGGER_SKILL_KEY_LEN and not _SUMMARY_NAME_STRIP.search(key)
+
+
+def lookup_skills(
+    query: str, worker: Collection[str], installed: Collection[str]
+) -> dict[str, Any]:
+    """The skill half of :func:`lookup`: which skills matching *query* the worker reaches.
+
+    *worker* are the skill keys in the worker's scope and *installed* every key this
+    gateway's catalog holds, both as ``skill_search`` shows them. A key matches when
+    it contains *query*, case-blind, as a server name does. ``skills`` are the
+    worker's matches and ``gateway_only_skills`` the installed ones outside its
+    scope, each capped at :data:`LOOKUP_NAMES` with a ``_more`` count. A key is
+    listed whole or not at all: one outside the summary's character set is counted
+    in ``skills_unlisted`` instead, so the answer never names a key that does not
+    exist. ``{}`` for an empty query or no match. Keys only, never a description, a
+    path or a body.
+    """
+    needle = query.strip().lower()
+    if not needle:
+        return {}
+    has = sorted(k for k in worker if needle in k.lower())
+    mine = set(worker)
+    lacks = sorted(k for k in installed if k not in mine and needle in k.lower())
+    out: dict[str, Any] = {}
+    for field, keys in (("skills", has), ("gateway_only_skills", lacks)):
+        shown = [k for k in keys if _listable_key(k)]
+        if not shown:
+            continue
+        out[field] = shown[:LOOKUP_NAMES]
+        if len(shown) > LOOKUP_NAMES:
+            out[f"{field}_more"] = len(shown) - LOOKUP_NAMES
+    unlisted = sum(1 for k in has if not _listable_key(k))
+    if unlisted:
+        out["skills_unlisted"] = unlisted
+    return out
 
 
 def transport_for_file(spec: dict[str, Any] | None) -> dict[str, Any] | None:

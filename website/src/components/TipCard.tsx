@@ -10,12 +10,38 @@ import MarkdownRenderer from './MarkdownRenderer'
 
 import { i18nT } from '../i18n/t'
 import { Glass } from './Glass'
+import { COMPOSER_RADIUS } from './composerRadius'
 import { Btn, IconButton } from './ui'
 
 // The resolver lives in `utils/docsLink`: a pure function must not live behind a
 // component module, or importing it drags this file's router and markdown
 // dependencies along with it.
 import { tipDocHref } from '../utils/docsLink'
+
+// The curated-tip copy (100 catalog keys) is needed only once a tip is fetched,
+// so it loads with the tip and stays off the dashboard's first load.
+type CuratedTips = typeof import('../utils/curatedTips')
+
+let curatedTips: CuratedTips | null = null
+let curatedTipsLoad: Promise<void> | null = null
+
+/** Settles once the curated-tip copy has loaded or failed to; never rejects,
+ *  so a failed load leaves every tip as served. */
+export function loadCuratedTips(): Promise<void> {
+  if (!curatedTipsLoad) {
+    curatedTipsLoad = import('../utils/curatedTips').then(
+      (loaded) => { curatedTips = loaded },
+      () => {},
+    )
+  }
+  return curatedTipsLoad
+}
+
+/** Exported for tests, which need to clear the module-scope cache between cases. */
+export function __resetCuratedTipsCache(): void {
+  curatedTips = null
+  curatedTipsLoad = null
+}
 
 // Optional one-click action button on a tip. A single 'route' kind for now:
 // navigate to an internal dashboard path (an exact settings tab/control via
@@ -58,7 +84,8 @@ interface TipCardProps {
   onDismiss: () => void
 }
 
-export function TipCard({ tip, onDismiss }: TipCardProps) {
+export function TipCard({ tip: servedTip, onDismiss }: TipCardProps) {
+  const tip = curatedTips ? curatedTips.localizedTip(servedTip) : servedTip
   const queryClient = useQueryClient()
   const feedbackMutation = useMutation({
     mutationFn: ({ id, action }: { id: string; action: 'dismiss' }) =>
@@ -99,16 +126,29 @@ export function TipCard({ tip, onDismiss }: TipCardProps) {
   const docHref = tipDocHref(tip.doc_link || tip.doc)
   const actionRoute = tipActionRoute(tip.action)
 
+  // Count a click on the tip (its action button or its doc link) as engagement,
+  // distinct from dismiss, so cadence / analytics can tell "acted" from
+  // "closed". Once per tip: a doc-link click followed by the button is one
+  // click. Fire-and-forget: navigation must not depend on the request. A
+  // failed request clears the marker so the next click tries again; it shows
+  // no notice, because the user's click itself already worked.
+  const ackedTipId = useRef<string | null>(null)
+  const ackClick = useCallback(() => {
+    if (ackedTipId.current === tip.id) return
+    const id = tip.id
+    ackedTipId.current = id
+    api.tipsFeedback(id, 'ack').catch(() => {
+      if (ackedTipId.current === id) ackedTipId.current = null
+    })
+  }, [tip.id])
+
   const handleAction = useCallback(() => {
     if (!actionRoute) return
-    // Count the click as engagement (distinct from dismiss) so cadence /
-    // analytics can tell "acted" from "closed". Fire-and-forget — navigation
-    // must not depend on the request.
-    api.tipsFeedback(tip.id, 'ack').catch(() => {})
+    ackClick()
     queryClient.setQueryData(['tips-next'], null)
     navigate(actionRoute)
     onDismiss()
-  }, [actionRoute, tip.id, navigate, onDismiss, queryClient])
+  }, [actionRoute, ackClick, navigate, onDismiss, queryClient])
 
   // A tip opens as a one-line pill (lightbulb, title, chevron, close) so it
   // never crowds the composer; the full card is one click away. The open state
@@ -222,7 +262,7 @@ export function TipCard({ tip, onDismiss }: TipCardProps) {
     ) : (
       <Glass
         variant="chip"
-        radius={12}
+        radius={COMPOSER_RADIUS}
         data-testid="tip-card"
         className="glass-shadow w-full flex"
         role="complementary"
@@ -266,6 +306,7 @@ export function TipCard({ tip, onDismiss }: TipCardProps) {
             {docHref && (
               <a
                 href={docHref}
+                onClick={ackClick}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1 text-[12px] text-accent hover:underline"
@@ -383,7 +424,8 @@ export function useTipTrigger(isRunning: boolean, suppressed = false, slotKey: s
 
   const { data: tipResponse } = useQuery({
     queryKey: ['tips-next'],
-    queryFn: api.tipsNext,
+    // A tip waits for the curated copy's load, so it shows localized from its first frame.
+    queryFn: () => Promise.all([api.tipsNext(), loadCuratedTips()]).then(([next]) => next),
     enabled: enabled && isRunning && !suppressed && !blocked && !shownThisTurnRef.current,
     staleTime: 20 * 60 * 1000,
     retry: false,

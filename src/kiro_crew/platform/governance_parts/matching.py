@@ -15,7 +15,7 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
-from typing import Callable, Dict, Tuple
+from typing import Callable, Dict, Sequence, Tuple
 
 from kiro_crew.platform.guest_paths import GuestPath, guest_norm
 
@@ -30,9 +30,13 @@ from kiro_crew.platform.guest_paths import GuestPath, guest_norm
 # Ordinal strictness scales, strictness-ASCENDING (loosest first → strictest
 # last).  ``approval`` and ``sandbox`` are verified against the live enforcers
 # (approval pipeline; ``sandbox_tiers.py`` level dirs off<standard<cc<strict).
+# ``command_chains`` is how a ``commands`` rule reads a shell chain: ``whole`` judges
+# the command as one string, ``each`` also judges every command of the chain
+# (``evaluator.command_chain_refusal``).
 _ORDINAL_SCALES: Dict[str, Tuple[str, ...]] = {
     "approval": ("yolo", "auto", "interactive"),
     "sandbox": ("off", "standard", "cc", "strict"),
+    "command_chains": ("whole", "each"),
 }
 
 
@@ -41,12 +45,43 @@ def _match_identifier(item: str, pattern: str) -> bool:
     return fnmatch.fnmatch(item.strip().casefold(), pattern.strip().casefold())
 
 
+class _Marker(str):
+    """A never-permittable item the evaluator mints, and the reason a refusal of it gives.
+
+    Its text stays the governed item, the one a rule is matched against and an audit
+    names; ``refusal`` is what an allow list's refusal says in its place, so a reader
+    learns why the call could not be checked and what to try.
+    """
+
+    refusal: str
+
+    def __new__(cls, text: str, refusal: str) -> "_Marker":
+        marker = super().__new__(cls, text)
+        marker.refusal = refusal
+        return marker
+
+    def __reduce__(self) -> Tuple[object, ...]:
+        # ``str``'s own reduce passes only the text, which ``__new__`` cannot take.
+        return (type(self), (str(self), self.refusal))
+
+
+class _UnmatchableCommand(_Marker):
+    """A ``commands`` item no pattern matches: a marker the evaluator mints.
+
+    A type of its own, so a real command is always matched on its text, even one
+    that spells the marker's characters.
+    """
+
+
 def _match_command(item: str, pattern: str) -> bool:
     """Case-sensitive fnmatch on a shell command body (deterministic per-OS).
 
     Uses ``fnmatchcase`` (not ``fnmatch``) so the decision does not depend on
     the host's filesystem case-folding — matching ``security``/``admission``.
+    An :class:`_UnmatchableCommand` matches no pattern, ``*`` included.
     """
+    if isinstance(item, _UnmatchableCommand):
+        return False
     return fnmatch.fnmatchcase(item, pattern)
 
 
@@ -110,7 +145,9 @@ def _match_path(item: str, pattern: str, *, any_case: bool = False) -> bool:
     if isinstance(item, GuestPath):
         norm = guest_norm(item)
         return norm is not None and fnmatch.fnmatchcase(norm, _expand(pattern))
-    return _match_local_path(_norm_item(item), _expand(pattern), any_case=any_case)
+    forms = _norm_items(item)
+    expanded = _expand(pattern)
+    return any(_match_local_path(f, expanded, any_case=any_case) for f in forms)
 
 
 def _match_denied_path(item: str, pattern: str) -> bool:
@@ -123,6 +160,19 @@ def _match_denied_path(item: str, pattern: str) -> bool:
     a directory the operator did not name, which fails closed.
     """
     return _match_path(item, pattern, any_case=True)
+
+
+def _path_allowed(item: str, patterns: Sequence[str]) -> bool:
+    """Whether an ALLOW list covers *item*: each spelling (``_norm_items``) meets an entry.
+
+    Elsewhere a path meets a pattern when any spelling does, since a match there
+    refuses or narrows. An allow admits, so it must cover the file the write lands
+    on whichever reading is right; separate entries may cover separate readings.
+    """
+    if isinstance(item, GuestPath):
+        return any(_match_path(item, p) for p in patterns)
+    expanded = [_expand(p) for p in patterns]
+    return all(any(_match_local_path(f, p) for p in expanded) for f in _norm_items(item))
 
 
 def _match_host(item: str, pattern: str) -> bool:
@@ -217,9 +267,9 @@ def _browser_origin(text: str) -> str:
     return t
 
 
-#: An enterprise ``dashboard_origins`` entry: a literal lower-case ASCII
+#: An LTS ``dashboard_origins`` entry: a literal lower-case ASCII
 #: ``scheme://host[:port]`` with no glob, path, userinfo or written-out default port.
-ENTERPRISE_ORIGIN_ENTRY_RE = re.compile(
+LTS_ORIGIN_ENTRY_RE = re.compile(
     r"^https?://(\[[0-9a-f:.]+\]|[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*)"
     r"(:[1-9][0-9]{0,4})?$"
 )
@@ -237,7 +287,7 @@ def _match_origin(item: str, pattern: str) -> bool:
     """
     from kiro_crew import edition
 
-    if edition.is_enterprise():
+    if edition.is_lts():
         # Exact set membership on the browser form. Entries were checked literal at
         # load (``parsing``), so no glob, IDNA or IP rewriting is applied here.
         return _browser_origin(item) == pattern
@@ -284,6 +334,22 @@ def _expand(path_str: str) -> str:
     return os.path.expanduser(os.path.expandvars(path_str))
 
 
+def _norm_items(path_str: str) -> list[str]:
+    """:func:`_norm_item` of *path_str*, plus the spelling the tool writes if it differs.
+
+    On Windows this host expands ``%VAR%`` and the tool does not
+    (``paths_resolver._expanded_spellings``), so a ``%VAR%\\..\\x`` item names two files. A deny
+    that meets either refuses and an allow must meet both
+    (``_path_allowed``), so the rule judges the
+    file the write lands on whichever reading is right.
+    """
+    from kiro_crew.security.paths_resolver import _expanded_spellings
+
+    forms = [_norm_item(path_str)]
+    forms += [_norm_expanded(s) for s in _expanded_spellings(path_str) if s != _expand(path_str)]
+    return forms
+
+
 def _norm_item(path_str: str) -> str:
     """Expand, absolutize, then lexically collapse ``.``/``..`` in a queried item.
 
@@ -314,9 +380,14 @@ def _norm_item(path_str: str) -> str:
     best-effort anchor; the resolved ``is_sensitive_path`` keystone remains the
     authoritative block for the trust-root / credential dirs.
     """
+    return _norm_expanded(_expand(path_str))
+
+
+def _norm_expanded(path_str: str) -> str:
+    """Steps 2-4 of :func:`_norm_item`, for a spelling already expanded."""
     from kiro_crew.security.paths_resolver import _fold_windows_alias
 
-    p = os.path.abspath(_fold_windows_alias(_expand(path_str)))
+    p = os.path.abspath(_fold_windows_alias(path_str))
     if p.startswith("//") and not p.startswith("///"):
         p = p[1:]
     return p

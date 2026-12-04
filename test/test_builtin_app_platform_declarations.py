@@ -3,7 +3,8 @@
 What `platform.os` IS, for a builtin, is a user-facing CLAIM: the sole non-test
 consumer of a builtin's value is `website/src/pages/AppDetailPage.tsx`, which
 renders it on the App Store detail page. What it is NOT is an enable gate.
-`apps/routes_enable.py` reads it once, through `_client_install_manifest()`, which
+The `onEnable` runner in `apps/routes_lifecycle.py` reads it, through
+`_client_install_manifest()`, which
 returns None unless `platform.installMode == "client"` — and no builtin sets
 that. `handle_enable_app`'s own docstring says it outright: "nothing else on the
 enable path consults that field". A builtin whose block is absent is therefore
@@ -53,6 +54,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from shipped_wheel_copies import census_drift
 
 from kiro_crew.apps.execution import _BUILTINS_DIR
 from kiro_crew.apps.manifest import PlatformConfig
@@ -62,10 +64,8 @@ from kiro_crew.apps.manifest import PlatformConfig
 #: `agent.sandbox_allow_unsandboxed_exec` — see this module's docstring.
 _NEEDS_BACKEND_CHILD_PROCESS = frozenset(
     {
-        "design_tweak",
         "dev_fleet",
         "file_explorer",
-        "md_notebook",
         "workflows",
     }
 )
@@ -99,7 +99,8 @@ def manifests() -> dict[str, dict]:
 
 def test_there_are_builtin_apps_to_check() -> None:
     """Guard the guard: an empty sweep would make every test below vacuous."""
-    assert len(_app_dirs()) >= 20
+    differs = census_drift(p.name.replace("_", "-") for p in _app_dirs())
+    assert not differs, differs
 
 
 @pytest.mark.parametrize("app", _app_ids())

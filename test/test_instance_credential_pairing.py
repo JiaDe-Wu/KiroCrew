@@ -221,20 +221,34 @@ class TestListenerKeyedCredentialFile:
         assert writes.count(listener_name) == 1, writes
 
     def test_the_second_loopback_family_is_the_only_counterpart(self) -> None:
-        # The pairing is between the two loopback LITERALS and nothing else. A
-        # wildcard, an interface-specific literal, or an operator's KIROCREW_BIND
-        # is one listener named on purpose, and gets no second socket.
+        # The two loopback LITERALS pair with each other, and the v4 wildcard,
+        # which already serves 127.0.0.1, takes ::1. Any other KIROCREW_BIND
+        # (::, an interface address) is one listener named on purpose.
         assert dashboard_server.SECONDARY_LOOPBACK_FOR == {
             "127.0.0.1": "::1",
             "::1": "127.0.0.1",
+            "0.0.0.0": "::1",
         }
+
+    @pytest.mark.asyncio
+    async def test_a_v4_wildcard_primary_asks_once_for_the_v6_loopback(self) -> None:
+        # A desktop gateway under KIROCREW_BIND=0.0.0.0 is dialled as localhost.
+        # Without ::1 the app's sign-in refuses; a held ::1 still degrades.
+        with mock.patch.object(
+            dashboard_server, "_bind_once", side_effect=OSError(errno.EADDRINUSE, "in use")
+        ) as bind:
+            assert (
+                await dashboard_server._start_secondary_loopback_site(mock.Mock(), 5476, "0.0.0.0")
+                is None
+            )
+        bind.assert_called_once_with("::1", 5476)
 
     @pytest.mark.asyncio
     async def test_no_second_site_for_a_primary_with_no_counterpart(self) -> None:
         # The early return is the whole guard: with no counterpart the helper must
-        # not bind anything, so a wildcard gateway is left exactly as it was.
+        # not bind anything, so such a gateway is left exactly as it was.
         with mock.patch.object(dashboard_server, "_bind_once") as bind:
-            for primary in ("0.0.0.0", "::", "192.168.1.5", ""):
+            for primary in ("::", "192.168.1.5", ""):
                 assert (
                     await dashboard_server._start_secondary_loopback_site(
                         mock.Mock(), 5476, primary
@@ -1718,7 +1732,7 @@ class TestHasListenerEntriesIsThreeValued:
         # The port-keyed and shared files are readable, but run/ enumeration
         # raises. Because absence of a covering listener entry is UNPROVEN, the
         # helper must refuse rather than downgrade to the readable-but-wrong
-        # port-keyed credential (GPT F1: an unreadable run/ must not open the
+        # port-keyed credential (an unreadable run/ must not open the
         # fallback).
         dashboard_server._write_secret_file(run_marker.secret_path(5476), "port-keyed")
         (home / ".local_secret").write_text("shared-secret", encoding="utf-8")
@@ -1765,7 +1779,7 @@ class TestSingleFamilyGatewayAuthenticatesTheV4LiteralDial:
 
         # A ::1-only gateway. A v4-literal dial finds the v4 family uncovered while
         # a listener MAP exists -> fail closed, no port-keyed fallback to a v4
-        # co-resident (GPT F1's disclosure scenario, closed).
+        # co-resident (the disclosure scenario).
         dashboard_server._write_secret_file(run_marker.secret_path(5476), "port-keyed")
         _publish_listener(home, 5476, "::1", "v6")
         assert read_local_secret(5476, dial_host="127.0.0.1") == ""

@@ -16,11 +16,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from lesson_write_outcome_helpers import (
-    _INJECTION,
-    _rule_of,
-    _store,
-)
+from lesson_write_outcome_helpers import _INJECTION, _rule_of, _store
 from named_cases_helpers import named_cases
 
 from kiro_crew.model_registry import MODEL_ID_LITERAL_PATTERN
@@ -949,3 +945,60 @@ class TestWriteLessonTruthValueIsTheOldBool:
         # matches on the rule alone so it never dedups one rule against another.
         assert LessonWriteOutcome.REFUSED.value == "refused"
         assert LessonWriteOutcome.DEDUPED.value == "deduped"
+
+
+class TestConsolidationSkipsANonStringRule:
+    """The model's ``lessons`` array is untyped. A ``rule`` that is not a string
+    is skipped, and it must not abort the pass and drop the lessons after it."""
+
+    BAD_THEN_GOOD = [
+        {"rule": ["prefer", "tabs"], "category": "tool"},
+        {"rule": 42, "category": "tool"},
+        {"rule": "run the linter before committing", "category": "tool"},
+    ]
+
+    def _consolidator(self, **stores):
+        from kiro_crew.history import HistoryConsolidator
+
+        return HistoryConsolidator(log=MagicMock(), memory=MagicMock(), **stores)
+
+    def test_jsonl_tier(self, tmp_path: Path) -> None:
+        from kiro_crew.learn import LessonStore
+
+        store = LessonStore(base_dir=tmp_path)
+        self._consolidator(lesson_store=store)._save_lessons(self.BAD_THEN_GOOD, vector_store=None)
+        assert [le.rule for le in store.load_all()] == ["run the linter before committing"]
+
+    def test_vector_tier(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        try:
+            self._consolidator()._save_lessons(
+                self.BAD_THEN_GOOD, vector_store=store, lesson_store=None
+            )
+            rules = [_rule_of(row) for row in store.get_lessons()]
+        finally:
+            store.close()
+        assert rules == ["run the linter before committing"]
+
+
+class TestWrittenKey:
+    """A write that changed the store names the row it landed on."""
+
+    def test_insert_and_enrich_name_the_row_and_a_refusal_names_none(self, tmp_path) -> None:
+        store = _store(tmp_path)
+        try:
+            inserted = store.write_lesson("always run the linter before pushing", "tool")
+            stored = [e["key"] for e in store.get_all_semantic() if e["key"].startswith("lesson.")]
+            assert inserted.outcome is LessonWriteOutcome.INSERTED
+            assert stored == [inserted.key]
+
+            enriched = store.write_lesson(
+                "always run the linter before pushing", "tool", negative="pushing unlinted code"
+            )
+            assert enriched.outcome is LessonWriteOutcome.ENRICHED
+            assert enriched.key == inserted.key
+
+            refused = store.write_lesson("The current model identity is gpt-5.6-sol.", "knowledge")
+            assert refused.key is None
+        finally:
+            store.close()

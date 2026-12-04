@@ -21,6 +21,7 @@ Instance fields read: ``_held_run_records``, ``_held_run_records_guard``,
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 from contextlib import ExitStack
 from typing import TYPE_CHECKING
@@ -45,17 +46,42 @@ logger = logging.getLogger("kiro_crew.cron")
 
 #: How often the reaper also removes stale per-run transcripts of stateless jobs.
 _RESIDUE_PRUNE_INTERVAL_SECS = 3600.0
+#: The wait before the first pass, and before the next one while a pass filled
+#: its cap: a pile left by an older build drains in minutes, not over days.
+_RESIDUE_PRUNE_SOON_SECS = 300.0
 
 
-async def _prune_run_residue(service: CronService, now: float) -> None:
-    """Remove stale per-run transcripts off the loop; never fail the reaper."""
-    from kiro_crew.cron_service.run_residue import prune_stale_run_transcripts
+class _LiveActiveKeys:
+    """The cron service's live keys, read again on every membership question.
 
-    active = service.active_session_keys()
+    The prune runs on a worker for as long as its scan takes, and a run can
+    register a key meanwhile; a snapshot taken before the hop would miss it.
+    """
+
+    def __init__(self, service: CronService) -> None:
+        self._service = service
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._service.active_session_keys()
+
+
+async def _prune_run_residue(service: CronService, now: float) -> bool:
+    """Remove stale per-run transcripts off the loop; never fail the reaper.
+
+    Returns True when the pass filled its cap, so more may be waiting.
+    """
+    from kiro_crew.cron_service.run_residue import (
+        RUN_TRANSCRIPT_PRUNE_CAP,
+        prune_stale_run_transcripts,
+    )
+
+    active = _LiveActiveKeys(service)
     try:
-        await asyncio.to_thread(prune_stale_run_transcripts, active_keys=active, now=now)
+        removed = await asyncio.to_thread(prune_stale_run_transcripts, active_keys=active, now=now)
     except Exception:
         logger.debug("Reaper: cron run transcript prune failed", exc_info=True)
+        return False
+    return removed >= RUN_TRANSCRIPT_PRUNE_CAP
 
 
 def start_reaper(self: CronService, sessions: SessionManager) -> None:
@@ -74,16 +100,17 @@ async def _reaper_loop(self: CronService) -> None:
     """
     from kiro_crew import cron as seams  # the facade holds the patched names; it imports us
 
-    # The first residue pass waits a full interval, so it never adds to the
+    # The first residue pass waits a few minutes, so it never adds to the
     # startup burst of a gateway restoring its sessions.
-    next_residue_prune = seams.time.monotonic() + _RESIDUE_PRUNE_INTERVAL_SECS
+    next_residue_prune = seams.time.monotonic() + _RESIDUE_PRUNE_SOON_SECS
     while True:
         await asyncio.sleep(seams._REAPER_INTERVAL)
         now = seams.time.time()
         now_mono = seams.time.monotonic()
         if now_mono >= next_residue_prune:
-            next_residue_prune = now_mono + _RESIDUE_PRUNE_INTERVAL_SECS
-            await _prune_run_residue(self, now)
+            backlog = await _prune_run_residue(self, now)
+            wait = _RESIDUE_PRUNE_SOON_SECS if backlog else _RESIDUE_PRUNE_INTERVAL_SECS
+            next_residue_prune = seams.time.monotonic() + wait
         # Snapshot the job list CACHE-ONLY — no store lock, no _sync, no
         # disk I/O on the loop (same rationale as list_jobs/get_job). The
         # batch-remove worker (remove_jobs → asyncio.to_thread) builds a
@@ -249,6 +276,7 @@ async def _force_reap(
             # merge, which re-derives the disk copy after _sync().
             job.last_status = "error"
             job.last_error = last_error
+            job.last_error_kind = ""
             job.last_run_ts = last_run_ts
             # A reaped one-shot is parked like a timed-out one, because the
             # finalizer skips the result merge and _execute's disable never
@@ -258,6 +286,9 @@ async def _force_reap(
             # not ``job``: a reload may have replaced ``job``, and
             # ``run_never_started`` and the other park inputs are runtime-only.
             ran = taken.job if taken.job is not None else job
+            # The run as it stood when it was killed, for its tab row: a later run
+            # of the job resets ``ran``'s runtime-only fields during the awaits below.
+            ending_run = copy.copy(ran)
             park_one_shot = taken.started_monotonic is not None and run_parks_one_shot(ran)
             if park_one_shot:
                 job.enabled = False
@@ -295,6 +326,9 @@ async def _force_reap(
             # Record timeout in history
             try:
                 record = CronRunRecord(
+                    # The run's marker token: a boot that finds its marker
+                    # left on disk sees the run is filed (``_file_cut_run``).
+                    run_id=taken.marker_run,
                     job_id=job_id,
                     trigger=reap_trigger,
                     started_at=reap_started_at,
@@ -310,7 +344,7 @@ async def _force_reap(
             except Exception:
                 logger.exception("Reaper: failed to record history for cron %s", job_id)
             if counted:
-                self._alert_timeout(job, last_error)
+                self._alert_timeout(job, last_error, ending_run)
 
         # SEL audit.
         try:
@@ -470,6 +504,7 @@ async def cancel(self: CronService, job_id: str) -> bool:
             # the locked merge is authoritative.
             job.last_status = "error"
             job.last_error = last_error
+            job.last_error_kind = ""
             job.last_run_ts = last_run_ts
             # A cancelled one-shot is parked, not left due: its run never
             # reaches _execute's one-shot disable. The hold is provisional:
@@ -569,6 +604,9 @@ async def cancel(self: CronService, job_id: str) -> bool:
                 pause_not_saved = seams.CronPauseNotSaved(message)
             try:
                 record = CronRunRecord(
+                    # The run's marker token: a boot that finds its marker
+                    # left on disk sees the run is filed (``_file_cut_run``).
+                    run_id=claim.marker_run,
                     job_id=job_id,
                     trigger=trigger,
                     started_at=started_at,

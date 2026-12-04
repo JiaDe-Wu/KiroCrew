@@ -29,6 +29,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
+from kiro_crew.acp import kas_memory
 from kiro_crew.acp.harness.base import (
     NotificationAliases,
     SessionExtras,
@@ -87,6 +88,10 @@ def _kiro_capabilities(agent_capabilities: dict[str, Any]) -> dict[str, Any]:
 
 class KasCloudSandboxHarness(KasHarness):
     """KAS, with every session it starts placed in a Kiro cloud sandbox."""
+
+    #: A cloud session's servers run in the sandbox, and no capture shows a view's
+    #: ``_kiro/mcp/callTool`` reaching one, so a cloud spawn declares no MCP Apps.
+    renders_mcp_apps = False
 
     def __init__(self, repositories: Iterable[str] = ()) -> None:
         self.repositories: tuple[str, ...] = tuple(str(r) for r in repositories)
@@ -165,6 +170,10 @@ class KasCloudSandboxHarness(KasHarness):
         session_key: str = "",
         worker_stub_names: frozenset[str] | None = None,
         engine_features: frozenset[str] = frozenset(),
+        session_cwd: str | Path | None = None,
+        ssh_auth_sock_forwarded: bool = False,
+        governance_app: str | None = None,
+        remote_workspace: bool = False,
     ) -> SessionExtras:
         """No agent definitions: the sandbox runs Kiro's own default agent."""
         return SessionExtras()
@@ -233,6 +242,8 @@ class KasCloudSandboxHarness(KasHarness):
             cloud["isEmptyWorkspace"] = True
         out = dict(params)
         meta = dict(out.get("_meta") or {})
-        meta["kiro"] = {**(meta.get("kiro") or {}), **cloud}
+        # The sandbox does not run Kiro Crew's native memory preview.
+        local = kas_memory.without_memory_settings(meta.get("kiro") or {})
+        meta["kiro"] = {**local, **cloud}
         out["_meta"] = meta
         return out, None

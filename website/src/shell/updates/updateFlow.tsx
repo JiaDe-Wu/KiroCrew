@@ -5,10 +5,12 @@ import { useAppSelector } from '../../store'
 import { api } from '../../api/client'
 import { updateAffordance } from '../../utils/updateAffordance'
 import { baseRelease, compareVersions, isNewSection, notesPredateRunningRelease } from '../../utils/releaseVersion'
-import { safeSetItem } from '../../utils/safeStorage'
+import { safeGetItem, safeSetItem } from '../../utils/safeStorage'
 import Clickable from '../../components/Clickable'
 import MarkdownRenderer from '../../components/MarkdownRenderer'
-import { InAppUpdateFlow } from '../../pages/settings/AboutPanel'
+import ErrorNotice from '../../components/ErrorNotice'
+import { reportForError, type ErrorReport } from '../../utils/errorReport'
+import { InAppUpdateFlow, InstalledRestartStep, useInstalledAndWaiting } from '../../pages/settings/AboutPanelUpdateFlow'
 import WhatsNewAutoUpdateToggle from '../../components/WhatsNewAutoUpdateToggle'
 import { i18nT } from '../../i18n/t'
 
@@ -29,6 +31,8 @@ export function useUpdateFlow() {
       || s.dashboard.status?.update_latest_version
       || '',
   )
+  // The raw build, for matching the status frame's installed or armed version.
+  const updateTargetRawVersion = useAppSelector(s => s.dashboard.status?.update_latest_version) || ''
   // Availability and capability are separate facts; `updateAffordance` is the one
   // place that combines them, so the modal and the nav badge cannot disagree.
   const affordance = updateAffordance({
@@ -51,7 +55,7 @@ export function useUpdateFlow() {
   const [updateError, setUpdateError] = useState('')
   // Close update modal when progress clears (simulation complete or cancelled)
   useEffect(() => {
-    if (!updateProgress && (updating || showUpdateModal)) {
+    if ((!updateProgress || updateProgress.step === 'done') && (updating || showUpdateModal)) {
       setUpdating(false)
       setShowUpdateModal(false)
     }
@@ -60,7 +64,7 @@ export function useUpdateFlow() {
   // Show changelog on first load after version change (auto-update)
   useEffect(() => {
     if (!version || version === '—') return
-    const lastSeen = localStorage.getItem('mc-last-version')
+    const lastSeen = safeGetItem('mc-last-version')
     if (lastSeen === version) return
     // First visit — no baseline to diff, just record current version
     if (!lastSeen) { safeSetItem('mc-last-version', version); return }
@@ -121,7 +125,9 @@ export function useUpdateFlow() {
     setUpdateError('')
     setUpdating(true)
     try {
+      // Arms the update for the next start: nothing installs or restarts now.
       await api.applyUpdate()
+      setUpdating(false)
     } catch (err: unknown) {
       setUpdating(false)
       let msg = i18nT('app.update_failed_2')
@@ -137,7 +143,7 @@ export function useUpdateFlow() {
     updating, setUpdating, showUpdateModal, setShowUpdateModal, changes, staleNotesFrom, showChangelog, setShowChangelog,
     fullChangelog,
     setFullChangelog, showFull, setShowFull, updateError, setUpdateError, handleUpdate, version, affordance,
-    updateCommand, updateTargetVersion,
+    updateCommand, updateTargetVersion, updateTargetRawVersion,
   }
 }
 
@@ -164,11 +170,42 @@ function ChangelogDialog({ flow, updateAvailable }: { flow: ReturnType<typeof us
     changes, staleNotesFrom, setShowChangelog,
     fullChangelog, setFullChangelog, showFull, setShowFull, handleUpdate, version, affordance, updateCommand,
     updateTargetVersion,
+    updateTargetRawVersion,
   } = flow
   const close = useCallback(() => { setShowChangelog(false); setShowFull(false) }, [setShowChangelog, setShowFull])
+  const waiting = useInstalledAndWaiting(updateTargetRawVersion || updateTargetVersion)
   // Escape closes like the X button; Tab stays inside; focus returns on close.
   const dialogRef = useRef<HTMLDivElement>(null)
   useDialogFocusTrap(dialogRef, close)
+  // One full-changelog fetch at a time: a second click while it is in flight
+  // starts none, so no later answer can reopen what the user hid. An answer
+  // that lands after the dialog closed is dropped too.
+  const fetchingFull = useRef(false)
+  const mounted = useRef(true)
+  const [fullError, setFullError] = useState<{ message: string; report?: ErrorReport } | null>(null)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
+  const toggleFull = async () => {
+    if (showFull) { setShowFull(false); return }
+    if (fullChangelog) { setShowFull(true); return }
+    if (fetchingFull.current) return
+    fetchingFull.current = true
+    setFullError(null)
+    try {
+      const d = await api.changelog()
+      if (!mounted.current) return
+      setFullChangelog(d.content || '')
+      setShowFull(true)
+    } catch (e) {
+      // The toggle itself is the retry. The report carries the request's
+      // details to the agent hand-off.
+      if (mounted.current) setFullError({ message: i18nT('app.couldn_t_load_full_changelog'), report: reportForError(e) })
+    } finally {
+      fetchingFull.current = false
+    }
+  }
   return (
     <Clickable className="fixed inset-0 z-[100] flex items-center justify-center bg-bg/60 backdrop-blur-xs animate-rise p-safe" onClick={e => { if (e && e.target === e.currentTarget) close() }}>
       {/* Sized for a real release, not a patch note: a minor's section runs
@@ -179,8 +216,11 @@ function ChangelogDialog({ flow, updateAvailable }: { flow: ReturnType<typeof us
           One width for both states, so "view full changelog" does not make
           the dialog jump; opening it pins the notes to a shorter box and
           gives the full changelog the rest of the dialog's height. */}
+      {/* The scrim is a `role="button"`, whose pointer cursor every child
+          inherits. `cursor-auto` gives the card the arrow and its notes the
+          text cursor; its own buttons keep the pointer. */}
       {/* eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- the handler only stops keystrokes reaching page shortcuts; it performs no action, so there is nothing for a keyboard user to reach */}
-      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label={i18nT('app.changelog')} data-testid="changelog-modal" onKeyDown={isolateKeys} className="bg-card border border-border rounded-xl p-6 w-full mx-4 max-w-3xl max-h-[85vh] overflow-y-auto flex flex-col shadow-xl">
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label={i18nT('app.changelog')} data-testid="changelog-modal" onKeyDown={isolateKeys} className="bg-card border border-border rounded-xl p-6 w-full mx-4 max-w-3xl max-h-[85vh] overflow-y-auto flex flex-col shadow-xl cursor-auto">
         <div className="flex justify-between items-center mb-4 shrink-0">
           <div className="text-sm font-bold text-text-strong"><Package className="lucide-inline" /> {i18nT('app.v')}{version}</div>
           <button aria-label={i18nT('app.close')} className="text-muted text-[13px] cursor-pointer hover:text-text" onClick={close}><X className="lucide-inline" /></button>
@@ -216,12 +256,15 @@ function ChangelogDialog({ flow, updateAvailable }: { flow: ReturnType<typeof us
         {updateAvailable ? (
           affordance === 'apply' ? (
             <button className="w-full py-2 rounded-lg text-[13px] font-medium cursor-pointer bg-accent text-accent-fg border-none hover:opacity-90 transition-opacity" onClick={handleUpdate}>
-              {i18nT('app.update_now')}
+              {i18nT('app.update_when_i_restart')}
             </button>
+          ) : affordance === 'arm' && waiting ? (
+            // Installed, or armed for the next start: only a restart is left.
+            <InstalledRestartStep version={updateTargetVersion} onHandoff={() => setShowChangelog(false)} />
           ) : affordance === 'arm' ? (
             <InAppUpdateFlow
               version={updateTargetVersion}
-              manualCommand=""
+              rawVersion={updateTargetRawVersion}
               onHandoff={() => setShowChangelog(false)}
             />
           ) : affordance === 'command' ? (
@@ -244,9 +287,10 @@ function ChangelogDialog({ flow, updateAvailable }: { flow: ReturnType<typeof us
             of it, and the dialog then scrolls rather than collapsing this
             box to zero height. */}
         <div className={`mt-3 pt-3 border-t border-border flex flex-col flex-1 ${showFull ? 'min-h-[10rem]' : 'min-h-0'}`}>
-          <button className="self-start shrink-0 text-[13px] text-muted cursor-pointer hover:text-text transition-colors bg-transparent border-none p-0 font-body" onClick={async () => {
-            if (!showFull) { if (!fullChangelog) { const d = await api.changelog(); setFullChangelog(d.content || '') }; setShowFull(true) } else { setShowFull(false) }
-          }}>{showFull ? i18nT('app.hide_full_changelog') : i18nT('app.view_full_changelog')}</button>
+          <button className="self-start shrink-0 text-[13px] text-muted cursor-pointer hover:text-text transition-colors bg-transparent border-none p-0 font-body" onClick={toggleFull}>{showFull ? i18nT('app.hide_full_changelog') : i18nT('app.view_full_changelog')}</button>
+          {fullError && (
+            <ErrorNotice variant="inline" className="mt-2" message={fullError.message} report={fullError.report} askAgent onHandoff={close} testId="changelog-full-error" />
+          )}
           {showFull && fullChangelog && (
             <div className="mt-2 bg-bg rounded-lg border border-border flex-1 min-h-0 flex flex-col" data-testid="changelog-full">
               <div className="p-3 pb-6 min-h-0 overflow-y-auto [mask-image:linear-gradient(to_bottom,black_calc(100%-1.5rem),transparent)]" data-testid="changelog-full-scroll">

@@ -228,8 +228,10 @@ def set_slack_link(self: SessionMap, key: str, thread_ts: str, channel_id: str |
             if thread_ts:
                 if evicted:
                     self._thread_to_session[thread_ts] = key
-                else:
-                    self._thread_to_session.setdefault(thread_ts, key)
+                elif thread_ts not in self._thread_to_session:
+                    self._thread_to_session[thread_ts] = key
+                    # Rebuilt at load, so nothing is written, but readers must see it move.
+                    self._touch()
             # Only the eviction is a mutation on this branch now. The pause
             # is deliberately NOT touched here — see the docstring.
             if evicted:
@@ -359,6 +361,24 @@ def is_slack_paused(self: SessionMap, key: str) -> bool:
 def get_session_for_thread(self: SessionMap, thread_ts: str) -> str | None:
     """Return the session key linked to a Slack thread_ts, or None."""
     return self._thread_to_session.get(thread_ts)
+
+
+@_guarded
+def slack_thread_owners(self: SessionMap, channel_id: str) -> list[str]:
+    """Return the session keys that own a Slack thread in *channel_id*.
+
+    Read off the same index as :func:`get_session_for_thread`, so a session is
+    listed while it still owns its thread, with or without a session ID and with
+    its dashboard tab open or closed. Under the map's lock, unlike that one-key
+    lookup: it reads the index and each owner's channel, and a thread handed from
+    one session to another in between must not read as owned by neither.
+    """
+    owners: list[str] = []
+    for key in list(self._thread_to_session.values()):
+        entry = self._data.get(key)
+        if entry and entry.get("slack_channel_id") == channel_id:
+            owners.append(key)
+    return owners
 
 
 # ── Channel-neutral outbound mirror binding (generalizes Slack linking) ──

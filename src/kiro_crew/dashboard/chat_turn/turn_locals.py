@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING
 _join_segments = "".join
 
 if TYPE_CHECKING:
-    from asyncio import Task
+    from asyncio import Task, TimerHandle
     from asyncio.locks import Lock
     from collections.abc import Awaitable, Callable
     from typing import Any
@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from kiro_crew.agent_sdk.spec_hooks import PostToolIdentity
     from kiro_crew.dashboard.chat_runner import (
         DashboardState,
+        LLMEvent,
         MonitorCompletionHook,
         RefusalInfo,
         ReplayFamily,
@@ -76,9 +77,20 @@ class _ChatTurn:
     _attachments: "tuple[str, ...] | list[str]"
     _attachment_meta: "dict[str, list[str]] | None"
     _synthetic_payload: "bool"
+    # The turn's text is not the person's (a gateway prompt), so its whole prompt
+    # goes out as injected context (``chat_runner._segment_user_span``).
+    _text_injected: "bool"
     _replay: "frozenset[ReplayFamily]"
     _synthetic_recovery_turn: "bool"
     _replays_completion: "bool"
+    # The sender line this turn's first attempt stamped, when this turn retries a
+    # person's request (``queue_drain`` from ``_queue_recovery``'s entry); else "".
+    _recovery_sender: "str"
+    # The sender line this turn's prompt carries, taken out of any requeued text.
+    _sender_stamp: "str"
+    # Look-alike sender tags are scrubbed from text people wrote (a Shared Crew,
+    # or a turn with a sender line): read by every later prepend.
+    _sender_tags: "bool"
     _steer_possibly_delivered: "bool"
     _responsive_human: "bool"
     _responsive_protected: "bool"
@@ -88,12 +100,21 @@ class _ChatTurn:
     _directive_self_wake: "bool"
     _directive_loop_id: "str"
     _directive_loop_gen: "int"
+    # The loop whose own cycle this turn is, for its fault counts: the delivered
+    # wake's, the one a recovery or requeued wake entry carried
+    # (``_recovered_wake``), or a steered wake's this turn took (``steer_queue``).
+    _wake_cycle: "tuple[str, int] | None"
     _skill_trigger_text: "str | None"
     _directive_channel_origin: "bool"
     _directive_source_channels: "tuple[str, ...]"
     _directive_owner_origin: "bool"
     _commands_off: "bool"
+    _expansions_off: "bool"
     _recovery_echo_owed: "bool"
+    _card_origin: "bool"
+    _prompt_on_channel: "bool"
+    _mirror_reply_only: "bool"
+    _slack_voice: "tuple[str, str, bool] | None"
     _turn_actor: "str"
     regenerate_hint: "str"
     _on_consumed: "Callable[[bool], None] | None"
@@ -134,6 +155,9 @@ class _ChatTurn:
     _compaction_text_offset: "int"
     _consumed_reported: "bool"
     _context_is_new: "bool"
+    # The last mid-turn context reading broadcast, as (used, window), and when.
+    _live_context_reading: "tuple[int, int] | None"
+    _live_context_at: "float"
     _crew_log_actor: "str"
     _crew_log_error: "str"
     _crew_log_sid: "str"
@@ -148,15 +172,33 @@ class _ChatTurn:
     died_notice: "_TurnDiedNote | None"
     _deferred_options_expiry: "bool"
     _deny_override: "DenyOverrideOffer | None"
+    # The web term an organisation's ``ask`` rule names for this request, or ""
+    # (``web_ask_rule.needs_person``); set with ``_deny_override``.
+    _web_ask: "str"
+    # No auto-approve answers this request: a card's turn, a held Bot limit or an
+    # organisation's web ``ask``; set with ``_web_ask``.
+    _no_auto_approve: "bool"
     _dir_consumed_out: "dict[str, str]"
     _dispatch_lock: "Lock"
     _dispatch_lock_held: "bool"
+    _drained_merge_contexts: "list[dict[str, Any]]"
+    # The sub-agent notices _turn_build_prompt took off the slot's queue, settled or
+    # put back in _turn_settle_debts. Set in __init__ so every exit can read it.
+    _drained_subagent_notices: "list[str]"
+    _empty_verdict_left_prompt_unanswered: "bool"
     _engine_fallback_walk: "EngineFallbackWalk"
     _escalation: "PoisonedConversationEscalation"
     _failed_write_calls: "set[str]"
     _first_turn_history_assembled: "bool"
     _had_empty_response_verdict: "bool"
+    _held_after_terminal: "list[Any]"
+    _echo_held: "list[tuple[Any, bool]]"
     _held_runs: "list[tuple[dict[str, Any], str, int | None, int]]"
+    # Harness notice rows ``(content, meta)`` held while a text segment is open,
+    # appended by ``_finish_harness_notices``. Set in __init__ so every exit can read it.
+    _held_harness_notices: "list[tuple[str, dict[str, Any] | None]]"
+    # Rows refused at ``session_events.MAX_HELD_HARNESS_NOTICES``, said at release.
+    _held_harness_notices_dropped: "int"
     _incoming_message: "str"
     _interrupted_turn_preamble: "str"
     _irreversible_consumption_reported: "bool"
@@ -171,17 +213,39 @@ class _ChatTurn:
     _local_turn_marker_generation: "int"
     _member_session_start_pending: "bool"
     _memory_preparation_admitted: "bool"
+    _merge_contexts_completed: "bool"
+    _message_without_merge_cards: "str"
     _mirror_active_task: "str"
     _mirror_active_task_title: "str"
+    # The ``tool_call`` the open step was titled from, so its refinement can rename the
+    # step; None when a purpose line titles it.
+    _mirror_refinable_call: "LLMEvent | None"
     _mirror_chan: "str | None"
     _mirror_post_ts: "str | None"
     _mirror_stream_ts: "str"
+    # ``messages_noted()`` count when the mirror's task stream was opened; None with none open.
+    _mirror_stream_messages_noted: "int | None"
+    # ``stream_clock()`` reading when the mirror's live task stream opened; 0.0 with none open.
+    _mirror_stream_started_at: "float"
+    # Held by whatever reads or changes the mirror's stream and running step
+    # (``chat_turn/mirror_stream_renewal.py``).
+    _mirror_stream_lock: "Lock"
+    # The timer renewing the mirror's stream before Slack's 10-minute limit; None until it opens.
+    _mirror_stream_renewal: "Task[None] | None"
     _mirror_task_counter: "int"
     _mirror_thread: "str | None"
     _mirror_stream_tried: "bool"
     _mirror_thinking_ts: "str"
     _mirror_echo_posted: "bool"
+    _mirror_owner_told: "bool"
     _msg: "str"
+    # Whether this turn's native cards are KAS engine sub-agents (``dashboard.engine_subagent_cards``);
+    # ``None`` until the turn's first roster reads it.
+    _engine_children: "bool | None"
+    # The task each engine dispatch named, by its call id, for its approval card.
+    _engine_dispatch_tasks: "dict[str, str]"
+    # The opaque key this turn's engine cards carry (``engine_subagent_cards.engine_turn_key``).
+    _engine_turn_key: "str"
     _native_card_output: "dict[str, list[str]]"
     _native_card_output_len: "dict[str, int]"
     _native_child_tc: "set[str]"
@@ -198,6 +262,12 @@ class _ChatTurn:
     _pending_tool_ids: "dict[str, PostToolIdentity]"
     _pending_tools: "dict[str, str]"
     _person_steered_turn: "bool"
+    # This attempt ran its UserPromptSubmit fire (``turn_dispatch_gates``). Set in
+    # __init__ so a turn that dies before the fire reads False.
+    _prompt_hooks_fired: "bool"
+    # The permission request being decided had its PreToolUse hooks fired by the
+    # gate and they passed; reset at the start of each request's decision.
+    _pre_tool_hooks_fired: "bool"
     _produced_visible_output: "bool"
     _provider_has_history: "bool"
     _recovering_compaction: "bool"
@@ -207,8 +277,18 @@ class _ChatTurn:
     _refusal_notices: "list[str]"
     _refusal_notices_settled: "int"
     _refusal_reasons: "list[tuple[str, str]]"
+    # The deny cause of a ``_refusal_reasons`` entry that is not a policy verdict,
+    # keyed by that entry (``tool_approval._fold_host_refusals`` is the writer).
+    _refusal_causes: "dict[tuple[str, str], str]"
+    # The ``_refusal_reasons`` entries the transport made past the recovery cap:
+    # they mark the turn as refused, and no recovery is owed for them.
+    _unowed_refusals: "list[tuple[str, str]]"
+    # The open segment a refusal hop dropped (``session_events._on_model_fallback``):
+    # its text and the slot's raw copy, until a model writes text after the hop.
+    _refused_segment: "tuple[str, str | None, Any, dict[str, str]] | None"
     _repeat_loop: "RepeatLoopTracker"
     _replay_accepted_this_turn: "bool"
+    _replay_admitted_incarnation: "object"
     _replay_pending: "bool"
     _reply_flushed: "bool"
     _reply_mids_snapshot: "list[str] | None"
@@ -221,12 +301,14 @@ class _ChatTurn:
     _saw_terminal_event: "bool"
     _saw_text_chunk: "bool"
     _seen_tool_identity: "dict[str, tuple[str, str]]"
+    _sel_tool_labels: "dict[str, tuple[str, str]]"
     _send_receipt_selectors: "dict[str, str]"
     _session_deny_waivers: "frozenset[str]"
     #: Built on the turn's first tool call (the provider is known by then).
     _undelivered_watch: "Any"
     _session_stop_gen_at_entry: "int"
     _shell_tool_calls: "set[str]"
+    _slim_resume_pending: "bool"
     _span_base_len: "int"
     _span_probe: "str"
     _prompt_segments: "tuple[Any, ...]"
@@ -258,7 +340,14 @@ class _ChatTurn:
     _ttft_quiet_text: "bool"
     _ttft_t0: "float | None"
     _ttft_visible: "_FirstVisibleClock"
+    # Stream open -> the stream's first event of any kind; never started on a turn
+    # that opens no timed prompt stream.
+    _first_event: "_FirstVisibleClock"
+    # The pending first-event notice (``session_events._arm_first_event_notice``).
+    _first_event_wait: "TimerHandle | None"
     _turn_billed: "bool"
+    _turn_cache_rewrite: "bool"
+    _turn_cache_likely: "bool"
     _turn_boundary_set: "bool"
     _turn_cost_usd: "float"
     _turn_credits: "float"
@@ -268,8 +357,10 @@ class _ChatTurn:
     _turn_footer_attached: "bool"
     _turn_is_completion: "bool"
     _turn_landed: "bool"
+    _turn_lands: "bool"
     _turn_model: "str"
     _turn_msg_boundary: "int"
+    _turn_native_activity: "bool"
     _turn_priority: "StartPriority"
     _turn_project: "str"
     _turn_refusal: "RefusalInfo | None"
@@ -324,6 +415,7 @@ class _ChatTurn:
     slot_ctx_blocks: "dict[str, int]"
     slot_ctx_omitted: "dict[str, dict[str, Any]]"
     slot_ctx_receipts: "dict[str, dict[str, Any]]"
+    slot_ctx_uses: "dict[int, Any]"
     slot_ctx_phase: "str"
     user_typed_len: "int"
     user_typed_message: "str"
@@ -339,9 +431,11 @@ class _ChatTurn:
         _attachments: "tuple[str, ...] | list[str]",
         _attachment_meta: "dict[str, list[str]] | None",
         _synthetic_payload: "bool",
+        _text_injected: "bool" = False,
         _replay: "frozenset[ReplayFamily]",
         _synthetic_recovery_turn: "bool",
         _replays_completion: "bool",
+        _recovery_sender: "str" = "",
         _steer_possibly_delivered: "bool",
         _responsive_human: "bool",
         _responsive_protected: "bool",
@@ -351,12 +445,18 @@ class _ChatTurn:
         _directive_self_wake: "bool",
         _directive_loop_id: "str",
         _directive_loop_gen: "int",
+        _recovered_wake: "tuple[str, int] | None",
         _skill_trigger_text: "str | None",
         _directive_channel_origin: "bool",
         _directive_owner_origin: "bool",
         _directive_source_channels: "tuple[str, ...]" = (),
         _commands_off: "bool",
+        _expansions_off: "bool",
         _recovery_echo_owed: "bool",
+        _card_origin: "bool",
+        _prompt_on_channel: "bool" = False,
+        _mirror_reply_only: "bool" = False,
+        _slack_voice: "tuple[str, str, bool] | None" = None,
         _turn_actor: "str",
         regenerate_hint: "str",
         _on_consumed: "Callable[[bool], None] | None",
@@ -373,9 +473,13 @@ class _ChatTurn:
         self._attachments = _attachments
         self._attachment_meta = _attachment_meta
         self._synthetic_payload = _synthetic_payload
+        self._text_injected = _text_injected
         self._replay = _replay
         self._synthetic_recovery_turn = _synthetic_recovery_turn
         self._replays_completion = _replays_completion
+        self._recovery_sender = _recovery_sender
+        self._sender_stamp = ""
+        self._sender_tags = False
         self._steer_possibly_delivered = _steer_possibly_delivered
         self._responsive_human = _responsive_human
         self._responsive_protected = _responsive_protected
@@ -385,12 +489,20 @@ class _ChatTurn:
         self._directive_self_wake = _directive_self_wake
         self._directive_loop_id = _directive_loop_id
         self._directive_loop_gen = _directive_loop_gen
+        self._wake_cycle = (
+            (_directive_loop_id, _directive_loop_gen) if _directive_self_wake else _recovered_wake
+        )
         self._skill_trigger_text = _skill_trigger_text
         self._directive_channel_origin = _directive_channel_origin
         self._directive_source_channels = tuple(_directive_source_channels)
         self._directive_owner_origin = _directive_owner_origin
         self._commands_off = _commands_off
+        self._expansions_off = _expansions_off
         self._recovery_echo_owed = _recovery_echo_owed
+        self._card_origin = _card_origin
+        self._prompt_on_channel = _prompt_on_channel
+        self._mirror_reply_only = _mirror_reply_only
+        self._slack_voice = _slack_voice
         self._turn_actor = _turn_actor
         self.regenerate_hint = regenerate_hint
         self._on_consumed = _on_consumed
@@ -400,9 +512,23 @@ class _ChatTurn:
         self._agent_started = _agent_started
         self._agent_turn_stream = None
         self._agent_cancel_owed = False
+        self._prompt_hooks_fired = False
         self._agent_cancel_event = None
         # No admission reservation until the context-builder branch opens one.
         self._admission_slot = None
+        # No mid-turn context reading sent yet (``turn_stats._broadcast_live_context``).
+        self._live_context_reading = None
+        self._live_context_at = float("-inf")
+        self._drained_subagent_notices = []
+        self._held_harness_notices = []
+        self._held_harness_notices_dropped = 0
+        self._first_event = _FirstVisibleClock(None)
+        self._first_event_wait = None
+        # Text chunks held while the open segment could still be the backend's
+        # alternation placeholder, with each one's ``released`` flag: dropped or
+        # replayed by ``stream_chunks._settle_echo_hold`` at the segment's end.
+        self._echo_held = []
+        self._refused_segment = None
 
     @property
     def assistant_text(self) -> str:

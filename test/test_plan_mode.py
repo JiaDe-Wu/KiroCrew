@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from kiro_crew.providers.base import LLMEvent
+from kiro_crew.task_planner import decompose_yaml
 from kiro_crew.taskrunner import Step, StepStatus, TaskRun, TaskRunner
 from kiro_crew.testing.wait import await_until
 
@@ -60,7 +61,7 @@ def _make_runner(tmp_path: Path, steps_json: list[dict] | None = None) -> TaskRu
 
     if steps_json is not None:
 
-        async def _mock_decompose(spec, work_dir="", task_id="", start_priority=None):
+        async def _mock_decompose(spec, work_dir="", task_id="", start_priority=None, agent=""):
             return runner._parse_tasks(json.dumps(steps_json))
 
         runner._decompose = _mock_decompose  # type: ignore[assignment]
@@ -792,6 +793,29 @@ class TestCrossGroupDependencyNormalization:
             )
         )
         assert steps[4].depends_on == [3, 4]
+
+    def test_expansion_adds_no_later_step_and_keeps_declared_deps(self, tmp_path: Path) -> None:
+        """A wave member indexed at or after the step is unrelated work, not a dep;
+        a declared dep (a YAML plan may name a later agent) is kept."""
+        runner = _make_runner(tmp_path)
+        steps = runner._parse_tasks(
+            json.dumps(
+                [
+                    {"title": "A", "depends_on": []},
+                    {"title": "B", "depends_on": [1]},
+                    {"title": "C", "depends_on": [1]},
+                    {"title": "D", "depends_on": [2]},  # wave {2, 3, 5}
+                    {"title": "E", "depends_on": [1]},
+                ]
+            )
+        )
+        assert steps[3].depends_on == [2, 3]
+        assert all(d < s.index for s in steps for d in s.depends_on)
+        yaml_steps = decompose_yaml(
+            "agents:\n  a:\n    prompt: x\n    depends_on: [c]\n"
+            "  b:\n    prompt: x\n  c:\n    prompt: x\n"
+        )
+        assert yaml_steps[0].depends_on == [3]
 
     @pytest.mark.asyncio
     async def test_update_plan_preserves_user_deps(self, tmp_path: Path) -> None:

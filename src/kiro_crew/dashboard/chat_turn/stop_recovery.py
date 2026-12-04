@@ -22,6 +22,7 @@ from kiro_crew.dashboard.state import (
     build_tool_stall_recovery_prompt,
 )
 from kiro_crew.recovery.ladder import L1_TOOL_CALL, SESSION_RECOVERY_MAX_ATTEMPTS, default_ladder
+from kiro_crew.timed_out_call import is_silence_timeout
 
 if TYPE_CHECKING:
     from kiro_crew.dashboard.chat_runner import (
@@ -46,8 +47,14 @@ if TYPE_CHECKING:
         _turn_retry_outcomes,
     )
     from kiro_crew.dashboard.chat_turn.steer_queue import _has_user_queued_followup
+    from kiro_crew.dashboard.chat_turn.tool_approval import _owed_refusal_reasons
+    from kiro_crew.dashboard.chat_turn.turn_context import _record_consumed_merge_contexts
     from kiro_crew.dashboard.chat_turn.turn_entry import _stop_pressed
-    from kiro_crew.dashboard.chat_turn.turn_ledgers import _queue_recovery
+    from kiro_crew.dashboard.chat_turn.turn_ledgers import (
+        _queue_recovery,
+        _replay_owes_delivery,
+        _requeue_owed_completion,
+    )
     from kiro_crew.dashboard.chat_turn.turn_locals import _ChatTurn, _Flow
     from kiro_crew.dashboard.chat_turn.turn_marker import _retire_local_turn_marker
     from kiro_crew.dashboard.chat_turn.turn_reply_seams import (
@@ -60,7 +67,44 @@ if TYPE_CHECKING:
     from kiro_crew.dashboard.chat_turn.turn_stats import (
         _attach_turn_stats,
         _emit_recovery_outcome,
+        _merge_cards_reached_the_model,
         _turn_outcome,
+    )
+
+
+def _user_intent_blocks_replay(turn: _ChatTurn) -> bool:
+    """Whether the person's newer intent forbids replaying this turn's message.
+
+    A replay lands at queue index 0, so it would run before anything the person
+    did since: a live stop, a stop that completed during this turn, a pending
+    steer, a steer the session already took, or a message they queued.
+    """
+    slot = turn.slot
+    return (
+        _should_suppress_requeue(slot)
+        or _stop_pressed(turn)
+        or bool(getattr(slot, "_pending_steers", None))
+        or turn._person_steered_turn
+        or _has_user_queued_followup(slot)
+    )
+
+
+def _stale_probe_replays(turn: _ChatTurn) -> bool:
+    """Whether a stall probe of this turn re-sends its message instead of a continue:
+    it streamed nothing, not even a native sub-agent's activity."""
+    return not (turn._turn_emitted or turn._turn_native_activity)
+
+
+def _stale_replay_vetoed(turn: _ChatTurn) -> bool:
+    """Whether the person's newer intent cancels this turn's stall replay, so it gives up.
+
+    An owed sub-agent completion is exempt. ``_on_complete`` labels the turn from this
+    too, so its metric names the give-up ``_turn_stop_recovery`` takes.
+    """
+    return (
+        _stale_probe_replays(turn)
+        and not _replay_owes_delivery(turn)
+        and _user_intent_blocks_replay(turn)
     )
 
 
@@ -82,7 +126,6 @@ async def _turn_stop_recovery(turn: _ChatTurn) -> Literal[_Flow.END] | None:
     _stop_reason = turn._stop_reason
     _turn_emitted = turn._turn_emitted
     client = turn.client
-    message = turn.message
     needs_session_reset = turn.needs_session_reset
     slot = turn.slot
 
@@ -95,8 +138,8 @@ async def _turn_stop_recovery(turn: _ChatTurn) -> Literal[_Flow.END] | None:
     # wedge (a done-but-missing-frame turn would have acked and completed
     # normally). Reset the session (kill the wedged runtime + session/load
     # resume in _turn_release_session, chat_turn/session_reset.py) and re-queue a
-    # continue-nudge so the turn finishes IN PLACE, on this same slot, with NO
-    # user message required —
+    # continue-nudge (or, when nothing streamed, the message itself) so the turn
+    # finishes IN PLACE, on this same slot, with NO user message required —
     # the dequeue in _run_chat's finally re-dispatches it against the resumed session,
     # which restores the prior committed work so the model continues rather
     # than restarts. Bounded so a permanently-broken session surfaces a clean
@@ -110,16 +153,47 @@ async def _turn_stop_recovery(turn: _ChatTurn) -> Literal[_Flow.END] | None:
         # never writes. Keep it as the interrupted reply, with its footer,
         # above the recovery card.
         await _persist_partial_reply(turn, _stop_reason)
+        # Either kiro-cli acked the probe's cancel (a cancelled prompt it
+        # discards, as on a Stop) or it never did and the reset kills the
+        # wedged runtime mid-answer: the model did not answer this prompt,
+        # so the resumed native session lacks it and a drained merge card
+        # goes back to the queue (``_native_session_lacks_the_prompt``
+        # derives that from the reset and this terminal).
 
-        if _requeues and slot._stale_recovery_retries < STOP_RECOVERY_MAX_RETRIES:
+        # A probed turn that streamed nothing, not even a native sub-agent's
+        # activity, is sent again verbatim: the agent may not have kept a
+        # prompt it never answered, so a continue would have nothing to
+        # continue. A verbatim replay yields to the person's newer intent, as
+        # the compaction-failure replay below does, except an owed sub-agent
+        # completion: it is queued as the completion it is, which nothing the
+        # person does since cancels.
+        _replays = _stale_probe_replays(turn)
+        _owed = _replays and _replay_owes_delivery(turn)
+        _intent_blocks = _stale_replay_vetoed(turn)
+        if (
+            _requeues
+            and not _intent_blocks
+            and slot._stale_recovery_retries < STOP_RECOVERY_MAX_RETRIES
+        ):
             slot._stale_recovery_retries += 1
-            _queue_recovery(
-                turn,
-                0,
-                f"{STALE_RECOVERY_PREFIX}\n{build_stale_recovery_prompt()}",
-                kind=SYNTHETIC_RECOVERY_KIND,
-                payload=RecoveryPayload.CONTINUATION,
-            )
+            if _owed:
+                _requeue_owed_completion(turn)
+            elif _replays:
+                _queue_recovery(
+                    turn,
+                    0,
+                    turn._message_without_merge_cards,
+                    kind=SYNTHETIC_RECOVERY_KIND,
+                    payload=payload_for_replay(_is_synthetic),
+                )
+            else:
+                _queue_recovery(
+                    turn,
+                    0,
+                    f"{STALE_RECOVERY_PREFIX}\n{build_stale_recovery_prompt()}",
+                    kind=SYNTHETIC_RECOVERY_KIND,
+                    payload=RecoveryPayload.CONTINUATION,
+                )
             _emit_stale(
                 turn,
                 gn.GATEWAY_TURN_STALLED_RECOVERING_TEXT,
@@ -140,9 +214,10 @@ async def _turn_stop_recovery(turn: _ChatTurn) -> Literal[_Flow.END] | None:
             _emit_stale(turn, gn.GATEWAY_SESSION_STUCK_TEXT, notice=gn.GATEWAY_NOTICE_SESSION_STUCK)
             turn.died_notice = "chat_stopped_stalled"
         else:
-            # depth>0 (nested turn) with budget remaining: reset the session
-            # but don't re-queue (mirrors the pipe-death depth>0 handling);
-            # surface feedback so the nested turn doesn't fail silently.
+            # depth>0 (nested turn) with budget remaining, or a replay the
+            # person's newer intent overrides: reset the session but don't
+            # re-queue (mirrors the pipe-death depth>0 handling); surface
+            # feedback so the turn doesn't fail silently.
             _emit_stale(
                 turn,
                 gn.GATEWAY_TURN_STALLED_GIVE_UP_TEXT,
@@ -165,6 +240,8 @@ async def _turn_stop_recovery(turn: _ChatTurn) -> Literal[_Flow.END] | None:
 
         _idle_m = re.search(r"idle_secs=(\d+)", _stall_evidence or "")
         _idle_secs = int(_idle_m.group(1)) if _idle_m else 0
+        _terminated_m = re.search(r"processes_terminated=(\d+)", _stall_evidence or "")
+        _terminated = int(_terminated_m.group(1)) if _terminated_m else 0
         # Typed first: an execution-layer / oracle ``waiting_input`` status
         # is the verdict; the evidence-text marker stays as the fallback for
         # a provider that forwards no status object.
@@ -178,6 +255,8 @@ async def _turn_stop_recovery(turn: _ChatTurn) -> Literal[_Flow.END] | None:
                 _idle_secs,
                 command=_stall_command,
                 stuck_input=_stuck,
+                processes_terminated=_terminated,
+                timed_out=is_silence_timeout(_stall_evidence or ""),
             )
             _queue_recovery(
                 turn,
@@ -232,6 +311,9 @@ async def _turn_stop_recovery(turn: _ChatTurn) -> Literal[_Flow.END] | None:
         needs_session_reset = True  # checked in _turn_release_session (chat_turn/session_reset.py)
         turn.needs_session_reset = needs_session_reset
         await _persist_partial_reply(turn, _stop_reason)
+        # The reset under a synthetic completion also returns a drained
+        # merge card to the queue: the model never answered this prompt,
+        # so the resumed session lacks it (``_native_session_lacks_the_prompt``).
         if (
             # Attribute, not a stop-reason variant: the reason is the ACP
             # layer's to classify, and both client classes record it.
@@ -249,18 +331,16 @@ async def _turn_stop_recovery(turn: _ChatTurn) -> Literal[_Flow.END] | None:
             and _requeues
             and slot._compaction_failed_retries < _COMPACTION_FAILED_RETRIES
             # The USER'S INTENT WINS over this recovery. A requeue lands at
-            # queue index 0, so without these four checks a message the user
+            # queue index 0, so without these checks a message the user
             # has since stopped or replaced would run BEFORE the correction
             # they typed. Same hazard and same guard as the promise-only
             # continuation in _turn_ending_chain: a live stop (`_should_suppress_requeue` /
             # `_stopping`), a stop that COMPLETED during this turn (both
             # flags snap back to idle, so only the monotonic generation
-            # counter sees it), a pending steer, or a user-authored queue
-            # entry each mean the turn must stay abandoned.
-            and not _should_suppress_requeue(slot)
-            and not _stop_pressed(turn)
-            and not bool(getattr(slot, "_pending_steers", None))
-            and not _has_user_queued_followup(slot)
+            # counter sees it), a pending steer, a steer the session already
+            # took, or a user-authored queue entry each mean the turn must
+            # stay abandoned.
+            and not _user_intent_blocks_replay(turn)
         ):
             slot._compaction_failed_retries += 1
             # No reason interpolated here: each arming site already logs the
@@ -281,7 +361,7 @@ async def _turn_stop_recovery(turn: _ChatTurn) -> Literal[_Flow.END] | None:
             _queue_recovery(
                 turn,
                 0,
-                message,
+                turn._message_without_merge_cards,
                 kind=SYNTHETIC_RECOVERY_KIND,
                 # Verbatim replay, so ORIGINAL only when the incoming text
                 # was the user's own — on a recovery turn it is the
@@ -317,6 +397,10 @@ async def _turn_stop_recovery(turn: _ChatTurn) -> Literal[_Flow.END] | None:
         _rc_suffix = f" (exit {_rc})" if _rc is not None else ""
         # The localized copy shows the exit code from the notice args.
         _rc_args: dict = {"exit_code": _rc} if _rc is not None else {}
+        # The process died mid-answer, so kiro-cli never wrote this prompt
+        # to its log and the respawned session is loaded without it: a
+        # drained merge card goes back to the queue, requeued or not
+        # (``_native_session_lacks_the_prompt`` reads this stop class).
 
         # Attribution, as in the AcpProcessDied handler: a process this slot
         # shared dying is not this slot's failure, so it advances the
@@ -335,7 +419,7 @@ async def _turn_stop_recovery(turn: _ChatTurn) -> Literal[_Flow.END] | None:
             else:
                 runtime_death.note_shared_death(slot.key)
             _requeue_text, _requeue_payload = build_recovery_requeue(
-                message,
+                turn._message_without_merge_cards,
                 _turn_emitted,
                 cause=ResetCause.CONNECTION_LOST,
                 message_is_synthetic=_is_synthetic,
@@ -425,8 +509,11 @@ async def _turn_persist_and_settle(turn: _ChatTurn) -> None:
             turn_boundary=_turn_msg_boundary,
             model=_turn_model,
             ttft_ms=_ttft_visible.ms,
+            first_event_ms=turn._first_event.ms,
             turn_start_mid=_turn_start_mid,
             retries=sum(slot._turn_retries.values()) if _prompt_depth == 0 else 0,
+            cache_rewrite=turn._turn_cache_rewrite,
+            cache_likely=turn._turn_cache_likely,
         )
         turn._turn_footer_attached = True
         if _prompt_depth == 0 and _stats_attached:
@@ -458,6 +545,18 @@ async def _turn_persist_and_settle(turn: _ChatTurn) -> None:
         # shutdown check in _run_chat's finally must still see the marker to preserve it.
         if _stop_reason != STOP_REASON_CANCELLED:
             _retire_local_turn_marker(slot, _local_turn_marker_generation)
+        # Record consumption in the process guard and durable stamp before
+        # this save, so neither a restart nor a later drain replays context
+        # the native session already holds. The guard is registered first
+        # but proves nothing durable: only the stamp's own result completes
+        # the cards, and a stamp that did not land leaves the turn
+        # uncompleted for the tracked retry in _run_chat's finally. The hold
+        # itself goes only when a full save proves its row.
+        if _merge_cards_reached_the_model(turn):
+            turn._merge_contexts_completed = await _record_consumed_merge_contexts(
+                state, turn._drained_merge_contexts
+            )
+            slot._inflight_merge_contexts = []
         # Save to history and trigger memory consolidation
         await save_slot_off_loop(state, slot)
         # A crewmate's answer in its DM thread is one notification per
@@ -584,11 +683,13 @@ async def _turn_persist_and_settle(turn: _ChatTurn) -> None:
         # Not a user stop: the backend aborted the turn on the rejected tool
         # (codex answers its only reject option, `cancel`, this way). Logged
         # apart from the user case so an operator reading "cancelled by user"
-        # is not sent looking for a Stop press that never happened.
+        # is not sent looking for a Stop press that never happened. A refusal
+        # the transport made counts even past its recovery cap.
         logger.info(
-            "Turn for slot %s aborted by the backend after a policy-blocked tool "
-            "call (stopReason=cancelled, no Stop pressed) -- refusal recovery follows",
+            "Turn for slot %s aborted by the backend after a refused tool call "
+            "(stopReason=cancelled, no Stop pressed) -- %s",
             slot.key,
+            "refusal recovery follows" if _owed_refusal_reasons(turn) else "no recovery is owed",
         )
     elif _stop_reason == STOP_REASON_CANCELLED:
         logger.info("Turn cancelled by user for slot %s", slot.key)

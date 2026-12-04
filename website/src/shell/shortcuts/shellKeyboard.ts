@@ -3,11 +3,11 @@ import { agentCycleTarget } from '../../lib/crewMode'
 import { useMutation, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { useAppSelector, useAppDispatch, useAppStore, store } from '../../store'
 import { changeApprovalMode, updateSlot } from '../../store/dashboardSlice'
-import { requestSlotFolderOpen, setAgentSwitchNotice } from '../../store/chatSlice'
+import { requestSlotFolderOpen, selectActiveSlotProject, setAgentSwitchNotice } from '../../store/chatSlice'
 import { isStaleProjectDirError } from '../../utils/folderAgent'
 import type { ChatFolder } from '../../types'
 import { newChatShortcutArgs } from './newChatArgs'
-import { createChatForView, showCreatedChat } from '../../lib/createdChatView'
+import { createChatForView, reportCreateFailure, showCreatedChat } from '../../lib/createdChatView'
 import { useAskingNavigate } from '../../components/NavigationLeaveGuard'
 import { pendingSlotSwitch, pendingSlotSwitchTarget, performSlotSwitch } from '../../lib/slotSwitch'
 import { performAgentSlotSwitch } from '../../lib/agentSwitch'
@@ -27,7 +27,7 @@ import { modelsQueryKey } from '../../hooks/useAvailableModels'
 import { i18nT } from '../../i18n/t'
 import { modelSupportsEffort } from '../../lib/effort'
 import { useAgents } from '../../hooks/useAgents'
-import { SESSION_FOLDER_UNAVAILABLE_EVENT } from '../../lib/sessionFolderNotice'
+import { PREVIOUS_PROJECT_UNAVAILABLE, SESSION_FOLDER_UNAVAILABLE_EVENT } from '../../lib/sessionFolderNotice'
 
 const REASONING_EFFORT_LEVELS = ['', 'low', 'medium', 'high', 'xhigh', 'max']
 
@@ -51,14 +51,13 @@ const APPROVAL_MODE_LEVELS = ['normal', 'trust_reads', 'trust', 'yolo']
  * on the active session (and the notice a failed switch leaves), the panel
  * toggles, and the instance-pane and auto-connect hooks registered once here.
  */
-export function useShellKeyboard({ toggleFocusMode, toggleNav, terminalEnabled, isPopout, isEmbed, terminalPoppedOut, activeSlotProject }: {
+export function useShellKeyboard({ toggleFocusMode, toggleNav, terminalEnabled, isPopout, isEmbed, terminalPoppedOut }: {
   toggleFocusMode: () => void
   toggleNav: () => void
   terminalEnabled: boolean
   isPopout: boolean
   isEmbed: boolean
   terminalPoppedOut: boolean
-  activeSlotProject: string | undefined
 }) {
   // The new-chat create can take seconds, so its navigate asks when it runs.
   const navigate = useAskingNavigate()
@@ -79,9 +78,11 @@ export function useShellKeyboard({ toggleFocusMode, toggleNav, terminalEnabled, 
       // The one failure a folder create adds: the folder's project directory
       // is gone. The folder "+" says so under the folder header; the shortcut
       // has no header, so it uses the shell's transient notice, as an error
-      // like the folder's own.
+      // like the folder's own. Any other failure goes there too.
       if ('project' in args && args.project && isStaleProjectDirError(err)) {
         dispatch(setAgentSwitchNotice({ message: i18nT('pages.chatSidebar.folder_project_dir_missing', { path: args.project }), error: true }))
+      } else {
+        reportCreateFailure(dispatch, err)
       }
     },
     onSuccess: (view) => {
@@ -106,8 +107,8 @@ export function useShellKeyboard({ toggleFocusMode, toggleNav, terminalEnabled, 
       requestAnimationFrame(() => queryComposerOrExpand(focusComposerElement))
     },
   })
-  const refreshTrigger = useAppSelector(s => s.dashboard.refreshTrigger)
-  const { agents: installedAgents, defaultAgent } = useAgents(refreshTrigger)
+  const catalogRefreshTrigger = useAppSelector(s => s.dashboard.catalogRefreshTrigger)
+  const { agents: installedAgents, defaultAgent } = useAgents(catalogRefreshTrigger)
   const provider = useProvider()
   // The model a slot runs before it reports: its own pick, else what the composer resolved its crew
   // to -- the composer's own key (composerChips), app included, so the cache entry it wrote is read.
@@ -117,17 +118,26 @@ export function useShellKeyboard({ toggleFocusMode, toggleNav, terminalEnabled, 
   useEffect(() => {
     // A notice that offers a new chat stays until the user dismisses it or uses
     // the offer: expiring it would unmount the banner while its create runs and
-    // hide a failed create.
-    if (!agentSwitchNotice || agentSwitchNotice.newChatAgent) return
+    // hide a failed create. A notice that offers to open a session started in
+    // the background stays too: it is the one place that names that session,
+    // and the banner drops a plain one once the user is on it. A popout or embed frame
+    // shows no such offer, so there it expires like plain status.
+    if (!agentSwitchNotice || agentSwitchNotice.newChatAgent || (agentSwitchNotice.openSlot && !isPopout && !isEmbed)) return
     const timer = window.setTimeout(() => dispatch(setAgentSwitchNotice(null)), 6000)
     return () => window.clearTimeout(timer)
-  }, [agentSwitchNotice, dispatch])
-  // A new chat that could not get its own session folder opened on the default
-  // project; the API client announces it for every create path (see
-  // lib/sessionFolderNotice), and it shares this transient notice. The folder
-  // create failed on the gateway, so it is an error, not status.
+  }, [agentSwitchNotice, dispatch, isPopout, isEmbed])
+  // A new chat that could not get its own session folder, or could not use the
+  // previous chat's working directory, opened where new chats start; the API client
+  // announces it for every create path with the notice's value (see
+  // lib/sessionFolderNotice), and it shares this transient notice. Each value keeps
+  // its own sentence. The gateway could not use the directory, so it is an error.
   useEffect(() => {
-    const onFolderUnavailable = () => dispatch(setAgentSwitchNotice({ message: i18nT('store.chatSlice.session_folder_unavailable'), error: true }))
+    const onFolderUnavailable = (event: Event) => dispatch(setAgentSwitchNotice({
+      message: (event as CustomEvent<unknown>).detail === PREVIOUS_PROJECT_UNAVAILABLE
+        ? i18nT('store.chatSlice.previous_project_unavailable')
+        : i18nT('store.chatSlice.session_folder_unavailable'),
+      error: true,
+    }))
     window.addEventListener(SESSION_FOLDER_UNAVAILABLE_EVENT, onFolderUnavailable)
     return () => window.removeEventListener(SESSION_FOLDER_UNAVAILABLE_EVENT, onFolderUnavailable)
   }, [dispatch])
@@ -207,6 +217,8 @@ export function useShellKeyboard({ toggleFocusMode, toggleNav, terminalEnabled, 
             return r?.reasoning_effort ?? level
           },
           (value) => store.dispatch(updateSlot({ key: activeSlot, reasoning_effort: value })))
+        // The chip names the level that runs from this answer; ask again for the new pick.
+        void queryClient.invalidateQueries({ queryKey: ['slot-selection-capabilities', activeSlot] })
       } catch (e) {
         store.dispatch(setAgentSwitchNotice(agentSwitchErrorNotice(e)))
         // eslint-disable-next-line no-console -- failure diagnostic; the notice above already told the user
@@ -234,6 +246,8 @@ export function useShellKeyboard({ toggleFocusMode, toggleNav, terminalEnabled, 
             return r?.reasoning_effort ?? level
           },
           (value) => store.dispatch(updateSlot({ key: activeSlot, reasoning_effort: value })))
+        // The chip names the level that runs from this answer; ask again for the new pick.
+        void queryClient.invalidateQueries({ queryKey: ['slot-selection-capabilities', activeSlot] })
       } catch (e) {
         store.dispatch(setAgentSwitchNotice(agentSwitchErrorNotice(e)))
         // eslint-disable-next-line no-console -- failure diagnostic; the notice above already told the user
@@ -345,13 +359,13 @@ export function useShellKeyboard({ toggleFocusMode, toggleNav, terminalEnabled, 
     // in a popout reads it: a chord there would flip a flag nothing renders,
     // and with an empty tab list would mint a shell into the shared list.
     onToggleTerminal: terminalEnabled && !isPopout && !isEmbed
-      ? () => { if (terminalPoppedOut) focusTerminalPopout(); else toggleTerminalByChord(activeSlotProject) }
+      ? () => { if (terminalPoppedOut) focusTerminalPopout(); else toggleTerminalByChord(selectActiveSlotProject(appStore.getState())) }
       : undefined,
     // VS Code's Create New Terminal: open the docked panel if needed and add a
     // tab in the active session's project. Same gating as the toggle above, and
     // a popped-out panel is focused rather than grown from out of sight.
     onNewTerminal: terminalEnabled && !isPopout && !isEmbed
-      ? () => { if (terminalPoppedOut) focusTerminalPopout(); else newTerminalByChord(activeSlotProject) }
+      ? () => { if (terminalPoppedOut) focusTerminalPopout(); else newTerminalByChord(selectActiveSlotProject(appStore.getState())) }
       : undefined,
     onCloseTerminalTab: terminalTabChord('close'),
     onPrevTerminalTab: terminalTabChord('prev'),

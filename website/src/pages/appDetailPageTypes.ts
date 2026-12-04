@@ -17,9 +17,10 @@ import type {
   MessageActionGrantRow,
   RegistryApp,
   SelectionActionGrantRow,
+  StagedGrantRows,
 } from '../components/appstore/types'
 
-type AppInfo = Pick<RegistryApp, '_registry' | 'provenance'> & {
+type AppInfo = Pick<RegistryApp, '_registry' | 'provenance'> & StagedGrantRows & {
   catalogListed?: boolean
   name: string
   displayName: string
@@ -70,7 +71,7 @@ type AppInfo = Pick<RegistryApp, '_registry' | 'provenance'> & {
   installedVersion?: string
   enabled?: boolean
   sessionApprovalConsentPending?: boolean
-  approvedGrants?: { api?: string[]; events?: string[] }
+  approvedGrants?: { api?: string[]; events?: string[]; bots?: string[] }
   linkPreviewGrant?: LinkPreviewGrantRow
   messageActionGrant?: MessageActionGrantRow
   linkOpenGrant?: LinkOpenGrantRow
@@ -113,6 +114,24 @@ interface AppPermissions {
   network?: boolean
   memory?: boolean | string
   sessionApproval?: boolean
+  memberThreads?: boolean
+  workerAutoApprove?: boolean
+  chatSlots?: boolean
+  hiddenSessions?: boolean
+  chatLaunch?: unknown
+  reachableByUserSessions?: string[]
+  desktopCapabilities?: string[]
+  /** `permissions.browser` verbs, `"view"`, `"read"` and `"act"`. */
+  browser?: string[]
+  webhookSource?: boolean
+  /** `permissions.mcpInventory`: the person's MCP server and tool names, and a probe. */
+  mcpInventory?: boolean
+  /** `permissions.awsCli`: the AWS CLI operations it runs with the person's profiles. */
+  awsCli?: string[]
+  /** `permissions.hostData`: the gateway's own records it reads or edits (profiles, artifacts). */
+  hostData?: string[]
+  /** Bot scopes, `"read"` and `"wake"`. */
+  bots?: string[]
   [key: string]: unknown
 }
 
@@ -166,8 +185,10 @@ interface AppManifest {
   crons?: { name: string }[]
   mcpServers?: Record<string, McpServerConfig>
   permissions?: AppPermissions
+  /** The manifest `agentTools` block, as written: the install card lists its tools. */
+  agentTools?: unknown
   minKiroCrewVersion?: string
 }
 
 // `AppDetailPage.tsx` builds and renders these.
-export type { AppInfo, NormalizedRegistryEntry, RegistryEntry }
+export type { AppInfo, McpServerConfig, NormalizedRegistryEntry, RegistryEntry }

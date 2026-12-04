@@ -40,8 +40,9 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:5476/api/sessions   # 
 
 ## The interface — pod tools if you are an agent, the CLI if you are a human
 
-**If you are an agent session, reach for the `pod_up` / `pod_restart` / `pod_down`
-/ `pod_status` / `pod_ls` MCP tools before a shell.** A pod is a systemd `--user` unit, so every
+**If you are an agent session, reach for the `pod_up` / `pod_restart`
+/ `pod_down` / `pod_status` / `pod_ls` / `pod_api` / `pod_provision_start` / `pod_provision_status`
+MCP tools before a shell.** A pod is a systemd `--user` unit, so every
 pod verb needs the systemd user bus. Whether your shell can reach that bus depends
 on the sandbox your session runs behind: under Kiro Crew's own sandbox it can (see
 `security.md`, "Scoped user-bus locator forward"), but behind an outer sandbox with
@@ -54,17 +55,78 @@ denies you the bus.
 ```
 pod_up     {"worktree": "<wt>"}   -> prose: port, base_url, checkout, token (+ its two limits)
            (+ optional "memory": "16G", "cpu": "800%"; defaults 4G / 200%)
+           (+ optional "env": ["KIROCREW_KIRO_BIN=/abs/fake-kiro-cli"])
 pod_restart {"worktree": "<wt>"}  -> same handle, HOME KEPT (apps, config, models)
 pod_status {"worktree": "<wt>"}   -> status + port + health
 pod_ls     {}                     -> every pod active on this host
+pod_api    {"worktree": "<wt>", "method": "GET", "path": "/api/health"}
+                                  -> HTTP status + body; the token never reaches you
+           (+ "data": "<json>", "allow_write": true for anything but GET/HEAD)
+pod_provision_start  {"worktree": "<wt>"}             -> run_id (venv + SPA build)
+pod_provision_status {"worktree": "<wt>", "run_id": …} -> running / exit code + tail
 pod_down   {"worktree": "<wt>"}   -> stopped, HOME reclaimed
 ```
 
-Provisioning is not one of them: a cold venv plus an SPA build is minutes of work,
-and a single blocking tool call for that dies to any timeout with no way to learn
-the outcome. An unbuilt worktree is refused with the CLI's own remedy in the
-message; run `kirocrew pod provision <wt>` or use the Dev Fleet page's Provision
-button, which streams its output.
+**`pod_api` instead of a token.** It is `kirocrew pod api` as a tool: the gateway
+mints the pod token, spends it on one request over the pod's private socket and
+scrubs it from the reply, so an API test has no 5-minute window to race. GET and
+HEAD go through as they are; any other method needs `"allow_write": true`, and every
+call is in the Security Event Log. Playwright still needs the `pod_up` token: use it
+straight away.
+
+**Configuring a pod from the tool.** To test Crew's own engine (the bundle route):
+
+1. Start it with `pod_up {"worktree": "<wt>"}`.
+2. Set the config field with `pod_api {"worktree": "<wt>", "method": "PATCH",
+   "path": "/api/config/kirocrew", "data": "{\"path\": \"agent.kas_bundle\", \"value\": true}",
+   "allow_write": true}`. PATCH takes one dotted `path` and its `value`, not a
+   nested config object.
+3. Call `pod_restart {"worktree": "<wt>"}`. It keeps the pod's data directory,
+   so `config.json` survives and a restart-marked key such as `agent.kas_bundle`
+   takes effect.
+4. Confirm with `pod_api {"worktree": "<wt>", "method": "GET",
+   "path": "/api/config/kirocrew"}`.
+
+Windows has no `pod_restart`: the tool is refused there. `pod_down` then `pod_up`
+starts a fresh home and loses the config, so it cannot preserve this configuration.
+A source pod otherwise runs KAS through kiro-cli's relay.
+
+**Signing a pod in to Kiro (bundle route).** A pod's Crew sign-in lives in the
+pod's own data directory, and the pod's gateway serves the same sign-in endpoints
+the dashboard card uses, so `pod_api` does it without any host credential:
+
+```
+pod_api {"worktree": "<wt>", "method": "GET",  "path": "/api/kas-login"}
+        -> "authenticated": true/false
+pod_api {"worktree": "<wt>", "method": "POST", "path": "/api/kas-login/device",
+         "data": "{\"provider\": \"builder_id\"}", "allow_write": true}
+        -> verification_uri_complete, user_code, login_id, expires_at
+# give the user the link and the code, then every ~5 s until it is not "pending":
+pod_api {"worktree": "<wt>", "method": "POST", "path": "/api/kas-login/poll",
+         "data": "{\"login_id\": \"<login_id>\"}", "allow_write": true}
+```
+
+When you hand the user the link, say that **this sign-in is for pod `<wt>`**, not
+for their own Kiro Crew: the pod runs the worktree's code, which can read the
+sign-in it stores. Ask which provider to use rather than guessing: `builder_id`
+for AWS Builder ID, or `idc` with the company `start_url` (and `region`) in `data`.
+The poll only stores the sign-in when it is called after approval, so keep polling
+until it answers `authorized` (or `choose_profile`: poll again with
+`"profile_arn"` set to the `selected` value it returns).
+
+**Reproducing an agent error state.** A pod starts from the service manager's
+clean environment, so a `KIROCREW_KIRO_BIN` you export never reaches it. To see
+how the UI shows a broken kiro-cli (say one that prints `error: unexpected
+argument '--auth-method' found`), write a small executable script that prints that
+line to stderr and exits 2, then `pod_up` with `"env": ["KIROCREW_KIRO_BIN=<its
+absolute path>"]` (CLI: `kirocrew pod up <wt> --env KIROCREW_KIRO_BIN=<path>`).
+The pod boots even though that child cannot start, and the journal says so. Only
+`KIROCREW_KIRO_BIN` is accepted. The next `pod_up` without `env` clears it.
+
+Provisioning is minutes of work, so it is not one blocking call: `pod_up` refuses
+an unbuilt worktree, `pod_provision_start` starts the build and returns a run id,
+and `pod_provision_status` reports it until it ends. The Dev Fleet page's Provision
+button and `kirocrew pod provision <wt>` do the same build.
 
 Everything after step 1 below -- curl against the handle, drive the SPA with
 Playwright, read the screenshots -- is unaffected: those are ordinary loopback
@@ -99,23 +161,28 @@ drive the pod with the session: keep curl's cookie jar from that first request
 the window is refused with `403 token expired`; `pod_up` (or `kirocrew pod token
 <wt>`) on the running pod leaves it running and returns a fresh token.
 
-**Showing a pod to the user.** The pod binds loopback only, so its URL works only
-on the host it runs on. The dashboard's Browser panel (the `web-preview` marker)
-loads that URL in the *user's* browser: when the pod runs on a remote dev box and
-the user browses from a laptop, the preview stays blank even though the pod
-answers 200. In that case hand the user two steps instead of a marker: an SSH
-tunnel (`ssh -L <port>:127.0.0.1:<port> <host>`), then a fresh token link opened
-within its 5-minute window. An agent cannot mint that link from its shell: the
-safety policy blocks `kirocrew pod token` from agent sessions by design, so the
-agent's only source is `pod_up`. If `pod_up` is not available in the session, ask
-the user to run `kirocrew pod token <wt>` themselves; do not look for another way
-to mint it. When the user only needs to *see* the states, show the committed
-evidence frames inline instead.
+**Showing a pod to the user.** Do not emit a `web-preview` marker for a pod. The
+dashboard's Preview tab frames the URL, and a pod's gateway refuses to be framed
+by any other origin (`X-Frame-Options: SAMEORIGIN`, CSP `frame-ancestors 'self'`),
+so the tab stays blank even when the pod answers 200 on the same host. Hand the
+user a link to open in a browser tab instead: the `open:` line `pod_up` prints,
+with the `token:` line's value put in place of `<token>` (the line leaves it out),
+opened within its 5-minute window. The pod binds loopback only, so when it runs on
+a remote dev box and the user browses from a laptop, give them an SSH tunnel to
+start first (`ssh -L <port>:127.0.0.1:<port> <host>`). An agent cannot mint that
+link from its shell: the safety policy blocks `kirocrew pod token` from agent
+sessions by design, so the agent's only source is `pod_up`. If `pod_up` is not
+available in the session, ask the user to open the pod themselves: the **Open**
+button on its Dev Fleet row, or `kirocrew pod up <wt>` run on the pod's host,
+which leaves a running pod running and prints an `open` line with the link
+(`kirocrew pod token <wt>` prints the bare token only). Do not look for another
+way to mint it. When the user only needs to *see* the states, show the harness's
+screenshots from `ARTIFACT_DIR` inline instead.
 
 Other verbs: `ls` (list running pods) · `status <wt>` · `token <wt>` · `url <wt>`
 · `logs <wt>` · `provision <wt>`. Run `kirocrew pod --help` for the full list.
-`token`, `url`, `logs` and `provision` have no tool of their own yet: `pod_up`
-already returns the token and url, and pod logs stay a human-facing read.
+`token`, `url` and `logs` have no tool of their own: `pod_up` already returns the
+token and url, `pod_api` covers API calls, and pod logs stay a human-facing read.
 
 **Isolation guarantees** (enforced by the pod runtime):
 own `KIROCREW_HOME`, own port, **no tunnel** (can't grab the real Slack identity),
@@ -487,11 +554,35 @@ kirocrew pod provision <wt> --venv-only
 Every failure teaches the next step: no worktree → create one; no venv → auto;
 no dist → build-or-`--provision`.
 
-`<wt>` is a pod name (letters, digits, `.`, `_`, `-`; no `/`) that names a
-worktree `git worktree list` shows: its directory **basename** (for
-`git worktree add ../KiroCrew-wt-foo`, it is `KiroCrew-wt-foo`), or a branch
-without a slash (`foo` also matches branch `feat/foo`). A path or a name with a
-slash, such as `feat/foo`, fails as "invalid pod name". The lookup runs
+**Create a pod worktree under `<repo>/.worktrees/<name>`, never under
+`$KIROCREW_SCRATCH`.** Dev Fleet runs its git in the agent sandbox, which hides
+every session's scratch directory, so a worktree there reads as missing and
+`pod_up` refuses it with an error naming the scratch path and the commands that
+recreate it. To recreate one yourself, commit first, then remove and re-add it
+(`git worktree move` fails across the sandbox's scratch mount). Run it only from
+the session that owns that scratch directory: anywhere else the path is hidden,
+and `worktree remove` on a missing path succeeds and drops the owner's record.
+
+```bash
+# Stop if this shell cannot see the path; removal refuses uncommitted work.
+test -d <scratch path> && \
+  git -C <repo> worktree remove <scratch path> && \
+  git -C <repo> worktree add <repo>/.worktrees/<name> <branch>
+```
+
+A detached scratch tree needs a branch first (`git -C <scratch path> switch -c
+<branch>`): removing it deletes its HEAD, which would orphan your new commit. A
+locked one (`git worktree list` marks it `locked`) needs `git -C <repo> worktree
+unlock <scratch path>` after the `test -d`, since `worktree remove` refuses a locked
+tree.
+
+`<wt>` is a pod name (up to 61 letters, digits, `.`, `_`, `-`, starting with a
+letter or digit; no `/`) that names a worktree `git worktree list` shows: its
+directory **basename** (for `git worktree add ../KiroCrew-wt-foo`, it is
+`KiroCrew-wt-foo`), or a branch without a slash. `foo` also matches branch
+`feat/foo`, the only prefix tried, so a worktree on `docs/foo` is found by its
+basename alone. A path or a name with a slash, such as `feat/foo`, fails as
+"invalid pod name". The lookup runs
 `git worktree list` from `KIROCREW_POD_REPO`, else the current directory, so
 "no git worktree '<name>'" also appears when the command runs outside a checkout
 with `KIROCREW_POD_REPO` unset, even though the worktree exists. Check the name

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import logging
 from typing import Any, Callable
@@ -10,8 +11,10 @@ from typing import Any, Callable
 from aiohttp import web
 
 from kiro_crew._sqlite_compat import sqlite3
+from kiro_crew.embeddings import enter_work_phase
 from kiro_crew.executors import run_in_embed_pool
 from kiro_crew.memory_recall import bound_recall_payload, recall_json, recall_terms
+from kiro_crew.memory_recall_filters import parse_filters as parse_recall_filters
 from kiro_crew.metrics.feature_usage import recall_payload_hit, record_memory_recalled
 from kiro_crew.session_surface import dashboard_surfaced_keys
 
@@ -27,6 +30,7 @@ from ._shared import (
     require_owner_dashboard_request,
     resolve_lesson_memory_store,
     resolve_requested_memory_store,
+    resolve_session_memory_mode,
     vector_memory_for_store,
 )
 from .cron import _is_temporary_transcript, _recognize_session
@@ -67,7 +71,7 @@ def _error(message: str, code: str, status: int = 400) -> web.Response:
 
 async def _private_tier(request: web.Request, name: str) -> tuple[Any, web.Response | None]:
     if not name:
-        return None, _error("Select a member's V2 memory.", "member_memory_required")
+        return None, _error("Choose a bot's memory.", "member_memory_required")
     try:
         tier = await vector_memory_for_store(request.app["state"], name)
     except (ValueError, OSError, sqlite3.Error):
@@ -76,15 +80,20 @@ async def _private_tier(request: web.Request, name: str) -> tuple[Any, web.Respo
         return None, _store_unavailable(name)
     if tier.algorithm_version != "v2":
         return None, _error(
-            "This memory is V1. Create member memory first; no migration was performed.",
+            "This action is not available for this memory.",
             "member_memory_required",
             409,
         )
     return tier, None
 
 
+def _owner_dashboard_open(state: Any) -> bool:
+    """Whether an owner dashboard socket is open right now."""
+    return any(not ws.closed for ws in list(state._owner_ws_clients))
+
+
 def _memory_recall_keep(
-    session_key: str, query: str, pending: list, store: str | None = None
+    state: Any, session_key: str, query: str, pending: list, store: str | None = None
 ) -> "Callable | None":
     """The ``memory.recall`` keep hook for this recall, or ``None`` to return every hit.
 
@@ -114,9 +123,12 @@ def _memory_recall_keep(
     ever be shown". It is wrong here: a retained or archived slot keeps its key and has no
     open tab, so the prefix would send recalled memory for a conversation nobody is
     looking at and stamp a receipt on a reply nobody reads. The published set is emptied
-    of a slot the moment it leaves ``state._slots``, which is exactly the liveness this
-    needs -- and an empty set before the dashboard publishes fails CLOSED, which is the
-    safe direction for an egress gate.
+    of a slot the moment it leaves ``state._slots`` -- and an empty set before the
+    dashboard publishes fails CLOSED, which is the safe direction for an egress gate.
+
+    Membership alone is not a viewer, though: boot restores and publishes slots before any
+    browser connects, and they stay published after the last one closes. So the test also
+    needs an open owner dashboard socket (:func:`_owner_dashboard_open`).
 
     THIS coroutine's loop is captured for the point, because the point runs on the
     executor thread ``run_in_embed_pool`` puts ``recall`` on and submits its one
@@ -126,14 +138,18 @@ def _memory_recall_keep(
     """
     if not session_key or not query.strip():
         return None
+
+    def watched() -> bool:
+        return session_key in dashboard_surfaced_keys() and _owner_dashboard_open(state)
+
     # Checked twice, for two different jobs. HERE it is a cheap refusal that keeps a
     # request the seam will not serve from paying for the gate's import graph at all.
     # The check that GATES the egress is the predicate handed to the hook below, which
     # the point re-reads on the worker thread just before it would send anything: this
-    # coroutine runs before the search, and a tab closed during the search takes the
-    # slot out of the published set while a decision built on this answer is still in
+    # coroutine runs before the search, and a tab or the last owner dashboard closed
+    # during the search ends the watch while a decision built on this answer is still in
     # flight. An egress gate has to be read at the moment of egress.
-    if session_key not in dashboard_surfaced_keys():
+    if not watched():
         return None
     # Function-local by design, not by habit: `decisions/__init__.py` asks callers to
     # import the package inside the function that uses it, so a request the seam refuses
@@ -150,16 +166,96 @@ def _memory_recall_keep(
         session_key=session_key,
         loop=loop,
         owner_turn=True,
-        still_watched=lambda: session_key in dashboard_surfaced_keys(),
+        still_watched=watched,
         pending=pending,
         store=store,
     )
+
+
+async def _record_recall_outcome(
+    state: Any, session: str, store: str, payload: dict, lessons: list[str]
+) -> None:
+    """Write the recall outcome line the shadow report joins on; never raises.
+
+    Only the delivered facts' memory keys and the session's tag, never the query or
+    any row text, and only while a memory stage is on. An incognito or temporary
+    session writes nothing.
+    """
+    from kiro_crew import injection_receipts
+    from kiro_crew import memory_shadow_trace as trace
+
+    try:
+        ids = trace.recall_ids(payload, lessons)
+        if not ids or not trace.observing():
+            return
+        mode = await resolve_session_memory_mode(state, session)
+        if not injection_receipts.records_session(mode):
+            return
+        injection_receipts.schedule_write(
+            injection_receipts.build_outcome_line(
+                injection_receipts.RECALL, session_key=session, store=store, ids=ids
+            )
+        )
+    except Exception:  # noqa: BLE001 -- an observation must never fail the recall
+        logger.debug("recall outcome not recorded", exc_info=True)
+
+
+async def _record_recall_use(state: Any, session: str, uses: dict, payload: dict) -> None:
+    """Pass the memories an agent's recall returned to the usage buffer; never raises.
+
+    Only rows the final *payload* still carries count: a provider's or the notebook's
+    hits merged in can push Crew rows off the bounded tail. The session's own memory
+    mode decides, as for the outcome line: an incognito or temporary session records
+    nothing.
+    """
+    from collections import Counter
+
+    from kiro_crew import memory_usage
+
+    if not uses:
+        return
+    try:
+        retrieval = payload.get("retrieval") or {}
+        returned = {
+            row.get("id")
+            for row in (*(retrieval.get("facts") or ()), *(retrieval.get("episodes") or ()))
+        }
+        lessons = bool(payload.get("lessons_context"))
+
+        def sent(ident: str) -> bool:
+            return ident in returned or (lessons and ident.startswith("key:lesson."))
+
+        uses = {
+            key: (store, Counter({i: n for i, n in counts.items() if sent(i)}))
+            for key, (store, counts) in uses.items()
+        }
+        memory_usage.keep(uses, await resolve_session_memory_mode(state, session))
+    except Exception:  # noqa: BLE001 -- an observation must never fail the recall
+        logger.debug("recall use not recorded", exc_info=True)
 
 
 #: Context budget for the recall response. Named because the bounding runs TWICE on this
 #: path -- once before the receipt is committed and once inside the serializer -- and two
 #: literals could drift into a receipt bounded to a different budget than the response.
 _RECALL_CONTEXT_CAP = 3000
+
+
+async def _commit_and_record_recall(session: str, pending: list, payload: dict) -> None:
+    """Commit the recall decision receipt for the finished *payload*, then count the recall.
+
+    Both recall paths (Crew's own memory and a provider that replaces it) end here.
+    """
+    if pending:
+        from kiro_crew.decisions.points.memory_recall import commit_receipt
+
+        # ONE writer, handed the finished response. Every condition a receipt depends on
+        # -- something held, something delivered, a request still live -- is checked
+        # inside it rather than here, because three separate call sites have leaked a
+        # receipt for a recall nobody received and each time the guard sat beside the
+        # call instead of in it. There is nothing left to get right at this line.
+        await asyncio.to_thread(commit_receipt, session, pending, payload=payload)
+    # After the answer is final; never changes it (record_* swallows its own errors).
+    record_memory_recalled("tool", hit=recall_payload_hit(payload))
 
 
 @memory_recall_deadline
@@ -194,6 +290,40 @@ async def api_memory_recall(request: web.Request) -> web.Response:
     query = request.query.get("q", "").strip()
     if not query or len(query) > MAX_RECALL_QUERY:
         return _error("A query of 1–2000 characters is required.", "invalid_memory_query")
+    filters, filter_warning = parse_recall_filters(request.query)
+    from kiro_crew.memory_provider import chokepoints as _memory_provider
+    from kiro_crew.memory_provider import recall as _provider_recall
+
+    session = request.headers.get("X-Session-Key", "")
+    memory_route = await asyncio.to_thread(_memory_provider.session_route, name, session or None)
+    if memory_route.replaces:
+        # Every candidate comes from the provider; Crew's stores are not opened.
+        project = requesting_slot_project(state, session)
+        provider_pending: list = []
+        result = await _provider_recall.replace_result(
+            memory_route,
+            name,
+            query,
+            session,
+            str(project) if project else None,
+            _memory_recall_keep(state, session, query, provider_pending, name),
+            filters,
+        )
+        if filter_warning:
+            result["warning"] = filter_warning
+        payload = bound_recall_payload(
+            _redact_memory_field({"store": name, **result}),
+            context_cap=_RECALL_CONTEXT_CAP,
+            ensure_ascii=False,
+        )
+        await _commit_and_record_recall(session, provider_pending, payload)
+        return web.json_response(
+            payload,
+            dumps=lambda body: recall_json(
+                body, ensure_ascii=False, context_cap=_RECALL_CONTEXT_CAP
+            ),
+        )
+    enter_work_phase("store_open")
     try:
         vector_unavailable = False
         try:
@@ -232,21 +362,62 @@ async def api_memory_recall(request: web.Request) -> web.Response:
         # discarded -- and a retried recall would leave two rows for one tool call.
         decision_pending: list = []
         session = request.headers.get("X-Session-Key", "")
-        result = (
-            await run_in_embed_pool(
-                tier.recall,
-                query,
-                cap=3000,
-                project_dir=str(project) if project else None,
-                keep=_memory_recall_keep(session, query, decision_pending, name),
-                conversation_id=session,
+        enter_work_phase("admission")
+        # A private collection names the lessons the recall rendered for the shadow
+        # trace's outcome line and for the owner's memory graph; it is read only by
+        # those two, and opened only while a stage is on or an owner dashboard is
+        # open, so a recall with neither pays nothing for it.
+        from kiro_crew import injection_receipts, memory_graph_activity
+        from kiro_crew import memory_shadow_trace as trace
+        from kiro_crew import memory_usage
+
+        tracing = bool(session) and tier is not None and trace.observing()
+        watched = tier is not None and memory_graph_activity.owner_watching(state)
+        filter_kwargs: dict[str, Any] = {} if filters is None else {"filters": filters}
+        with (
+            (
+                injection_receipts.collect() if tracing or watched else contextlib.nullcontext({})
+            ) as sink,
+            memory_usage.collect() as uses,
+        ):
+            result = (
+                await run_in_embed_pool(
+                    tier.recall,
+                    query,
+                    cap=3000,
+                    project_dir=str(project) if project else None,
+                    keep=_memory_recall_keep(state, session, query, decision_pending, name),
+                    conversation_id=session,
+                    **filter_kwargs,
+                )
+                if tier is not None
+                else {}
             )
-            if tier is not None
-            else {}
+        recalled_lessons = list(
+            (sink.get(injection_receipts.RECALLED_LESSONS) or {}).get("ids") or ()
         )
         if vector_unavailable:
             result["vector_status"] = "unavailable"
-        if markdown is not None and markdown._memory_version == 1:
+        if filter_warning:
+            result["warning"] = filter_warning
+        if memory_route.augments:
+            # A read-only provider's hits follow Crew's own, under the same cap.
+            result = await _provider_recall.augment_result(
+                result,
+                memory_route,
+                name,
+                query,
+                session,
+                str(project) if project else None,
+                filters,
+            )
+        if (
+            markdown is not None
+            and markdown._memory_version == 1
+            # Notebook pages carry no dates, so a timed or non-fact query skips them.
+            and (filters is None or filters.wants_notebook)
+        ):
+            enter_work_phase("notebook")
             rows = []
             index_count = await asyncio.to_thread(markdown.index_row_count)
             if not index_count:
@@ -316,6 +487,7 @@ async def api_memory_recall(request: web.Request) -> web.Response:
             result["retrieval"] = retrieval
     except (ValueError, OSError, sqlite3.Error):
         return _store_unavailable(name)
+    enter_work_phase("respond")
     # Bounded BEFORE the commit, not inside the serializer, because bounding is the last
     # thing that changes what the caller receives. `bound_recall_payload` clips the
     # largest text and then drops whole rows off the tail to hold the transport budget,
@@ -324,22 +496,33 @@ async def api_memory_recall(request: web.Request) -> web.Response:
     # here and handing the RESULT to the response keeps one payload: `recall_json` bounds
     # an already-bounded payload to itself, which is the same second pass the bounding
     # walk's own comment describes for the post-redaction call.
+    kept: dict[str, list[int]] = {}
     payload = bound_recall_payload(
         _redact_memory_field({"store": name, **result}),
         context_cap=_RECALL_CONTEXT_CAP,
         ensure_ascii=False,
+        kept=kept,
     )
-    if decision_pending:
-        from kiro_crew.decisions.points.memory_recall import commit_receipt
-
-        # ONE writer, handed the finished response. Every condition a receipt depends on
-        # -- something held, something delivered, a request still live -- is checked
-        # inside it rather than here, because three separate call sites have leaked a
-        # receipt for a recall nobody received and each time the guard sat beside the
-        # call instead of in it. There is nothing left to get right at this line.
-        await asyncio.to_thread(commit_receipt, session, decision_pending, payload=payload)
-    # After the answer is final; never changes it (record_* swallows its own errors).
-    record_memory_recalled("tool", hit=recall_payload_hit(payload))
+    await _commit_and_record_recall(session, decision_pending, payload)
+    if session and request.get("internal_auth") is True and "store" not in request.query:
+        await _record_recall_outcome(state, session, name or "", payload, recalled_lessons)
+        # Only an agent's own recall counts; a dashboard search or Test recall does not.
+        await _record_recall_use(state, session, uses, payload)
+    if watched:
+        # The graph keys a node by its stored id, so the frame takes the stored ids of
+        # the rows the reply kept, by position: two stored ids can redact to one text.
+        # The activity worker redacts them for the browser.
+        source = result.get("retrieval") or {}
+        delivered = {group: [source[group][i] for i in at] for group, at in kept.items()}
+        stored = memory_graph_activity.recalled_ids({"retrieval": delivered})
+        # Bounding can drop the whole lesson block; its lessons then never reached the caller.
+        lessons = list(recalled_lessons) if payload.get("lessons_context") else []
+        memory_graph_activity.announce(
+            state,
+            name or "",
+            memory_graph_activity.RECALL,
+            lessons + stored,
+        )
     return web.json_response(
         payload,
         dumps=lambda body: recall_json(body, ensure_ascii=False, context_cap=_RECALL_CONTEXT_CAP),
@@ -376,6 +559,11 @@ async def api_memory_seed(request: web.Request) -> web.Response:
             )
         selections.append((kind, identity))
     target, refusal = await _admin_store(request, "memory.seed", body)
+    if refusal is not None:
+        return refusal
+    from kiro_crew.dashboard.handlers.memory_provider import provider_active_refusal
+
+    refusal = await provider_active_refusal(target or "")
     if refusal is not None:
         return refusal
     if not isinstance(body.get("source_store"), str) or not body["source_store"].strip():

@@ -106,7 +106,6 @@ from kiro_crew.work_vocab import (
 #   ``ask_question_card`` -- the ``ask_question`` bounds, schema and payload validator
 #   ``core_turn_schemas`` -- core tools: messages, skills, project, tags, follow-ups, workflows
 #   ``artifact_schemas`` -- artifact tools, and the artifact and chat folder / tag tools
-#   ``app_schemas`` -- the builtin apps' agent tools
 #   ``cron_schemas`` -- the ``kirocrew-cron`` tools and ``MCP_CRON_SCHEMAS``
 #   ``dashboard_route_schemas`` -- the dashboard's hook and file route bodies
 #   ``messaging_session_schemas`` -- messaging, crews, knowledge, history and session control
@@ -124,7 +123,6 @@ _OWNERS = (
     "kiro_crew.validation_parts.ask_question_card",
     "kiro_crew.validation_parts.core_turn_schemas",
     "kiro_crew.validation_parts.artifact_schemas",
-    "kiro_crew.validation_parts.app_schemas",
     "kiro_crew.validation_parts.cron_schemas",
     "kiro_crew.validation_parts.dashboard_route_schemas",
     "kiro_crew.validation_parts.messaging_session_schemas",
@@ -141,35 +139,6 @@ _sys.modules[__name__].__class__ = _facade_mirror.MirroredModule
 #: What a star import binds: every public name of the unsplit module's namespace.
 __all__ = sorted(n for n in set(globals()) | set(_EXPORTS) if not n.startswith("_"))
 if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and IDEs
-    from kiro_crew.validation_parts.app_schemas import (  # noqa: F401
-        _GIT_SHA_RE,
-        _ISSUE_RADAR_CREW_CLEARABLE_FIELDS,
-        _ISSUE_RADAR_CREW_EVENT_KINDS,
-        _ISSUE_RADAR_CREW_PHASES,
-        _ISSUE_RADAR_CREW_SKIP_SCOPES,
-        _ISSUE_RADAR_ITEM_KINDS,
-        _ISSUE_RADAR_MAX_ITEM_NUMBER,
-        _ISSUE_RADAR_PROVIDERS,
-        _ISSUE_RADAR_STATUSES,
-        _OMC_API_METHODS,
-        _OMC_API_PATHS,
-        _OMC_MAX_BODY,
-        _OMC_QUERY_RE,
-        _POD_LIMIT_MAX_LEN,
-        _POD_WORKTREE_MAX_LEN,
-        ISSUE_RADAR_CREW_READ_SCHEMA,
-        ISSUE_RADAR_CREW_RECORD_SCHEMA,
-        ISSUE_RADAR_RECORD_INVESTIGATION_SCHEMA,
-        OPS_MISSION_CONTROL_ALLOWED_CALLS,
-        OPS_MISSION_CONTROL_API_SCHEMA,
-        POD_DOWN_SCHEMA,
-        POD_LS_SCHEMA,
-        POD_RESTART_SCHEMA,
-        POD_STATUS_SCHEMA,
-        POD_UP_SCHEMA,
-        _validate_crew_record_couples_phase_to_an_event,
-        _validate_omc_api,
-    )
     from kiro_crew.validation_parts.artifact_schemas import (  # noqa: F401
         _ARTIFACT_COMMENT_ID_RE,
         _ARTIFACT_FOLDER_NAME_MAX,
@@ -263,6 +232,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
     )
     from kiro_crew.validation_parts.core_agent_schemas import (  # noqa: F401
         _BACKEND_NAME_RE,
+        _MONITOR_ALSO_WAKE_ON_FIELD,
         _MONITOR_WATCH_FIELD,
         _WATCH_WORK_LEDGER,
         AUTONUDGE_STOP_SCHEMA,
@@ -272,6 +242,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         LEARN_ADD_SCHEMA,
         LEARN_LIST_SCHEMA,
         LEARN_REMOVE_SCHEMA,
+        LEARN_UPDATE_SCHEMA,
         MAX_JUDGE_CRITERION_CHARS,
         MAX_JUDGE_TARGET_CHARS,
         MAX_JUDGE_TARGETS,
@@ -289,6 +260,8 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         SPAWN_RELEASE_SCHEMA,
         SPAWN_RUN_SCHEMA,
         SPAWN_RUN_TASK_ITEM_SCHEMA,
+        SPAWN_STATUS_LIMIT_MAX,
+        SPAWN_STATUS_OFFSET_MAX,
         SPAWN_STATUS_SCHEMA,
         SPAWN_STEER_SCHEMA,
         SPAWN_SUB_AGENTS_SCHEMA,
@@ -301,6 +274,8 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _ABSOLUTE_PATH_RE,
         _GIT_RESERVED_REFS,
         _WF_RUN_ID_RE,
+        APP_STORE_SEARCH_SCHEMA,
+        CHAT_RENAME_SCHEMA,
         CHAT_TAG_SCHEMA,
         DELETE_MESSAGE_SCHEMA,
         FOLLOWUP_BRANCH_RE,
@@ -345,6 +320,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         FILE_WRITE_SCHEMA,
         HOOK_CREATE_SCHEMA,
         HOOK_UPDATE_SCHEMA,
+        _refuse_verbatim_only_path,
         _reject_null_enabled,
         _validate_hook_create,
         _validate_hook_has_action,
@@ -352,12 +328,14 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _validate_hook_update,
     )
     from kiro_crew.validation_parts.field_engine import (  # noqa: F401
+        _ACCEPTED_FIELDS_MAX_CHARS,
         _CLAMP_NOTE,
         _CLAMP_NOTE_RE,
         _MAX_EXACT_INT,
         FieldSpec,
         ToolSchema,
         ValidationError,
+        _accepted_fields_hint,
         _coerce_number_to_string_for_string_field,
         clamp_report,
         clamp_to_max_len,
@@ -379,6 +357,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         ALLOWED_LESSON_SCOPES,
         ALLOWED_SCHEDULE_KINDS,
         ARTIFACT_SLUG_RE,
+        BEDROCK_MODEL_ARN_PATTERN,
         BROADCAST_RESPONSE_MARGIN_SECS,
         BROADCAST_TARGET_ALLOWANCE_SECS,
         CHANNEL_ID_RE,
@@ -401,6 +380,8 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         MAX_SESSION_STATUS_TITLE_CHARS,
         MAX_SKILL_KEY_CHARS,
         MAX_TOOL_NAME_LEN,
+        MAX_TRIGGER_SKILL_KEY_LEN,
+        MAX_TRIGGER_SKILLS,
         MODEL_ID_RE,
         MODEL_NAME_HINT,
         MODEL_PICKER_HIDDEN_MODEL_ID_RE,
@@ -447,6 +428,9 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _SEND_MESSAGE_SESSION_RE,
         _SLACK_TS_RE,
         _TARGET_ID_RE,
+        _TOOL_CALL_ID_CHARS,
+        _TRIGGER_SKILLS_FIELD,
+        CREW_LIST_SCHEMA,
         DISMISS_NOTIFICATION_SCHEMA,
         GET_CHAT_SESSION_SCHEMA,
         KNOWLEDGE_ADD_DOCUMENT_SCHEMA,
@@ -454,6 +438,8 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         KNOWLEDGE_LIST_SOURCES_SCHEMA,
         LIST_SESSIONS_SCHEMA,
         LOCAL_KNOWLEDGE_SEARCH_SCHEMA,
+        MCP_SERVER_WAIT_SCHEMA,
+        QUEUE_ENTRY_ID_MAX_CHARS,
         READ_SLACK_HISTORY_SCHEMA,
         READ_SLACK_PROFILE_SCHEMA,
         REGISTER_HOOK_SCHEMA,
@@ -474,21 +460,26 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         SESSION_HANDOFF_SCHEMA,
         SESSION_HISTORY_LIST_SCHEMA,
         SESSION_PALETTE_SIZE,
+        SESSION_QUEUE_SCHEMA,
         SESSION_READ_MESSAGE_SCHEMA,
         SESSION_RELEASE_SCHEMA,
         SESSION_RELOAD_SCHEMA,
         SESSION_RENAME_SCHEMA,
         SESSION_RETRY_SCHEMA,
         SESSION_REVIVE_SCHEMA,
+        SESSION_RUN_QUEUED_SCHEMA,
         SESSION_SEND_SCHEMA,
         SESSION_SET_COLOR_SCHEMA,
         SESSION_SET_MODEL_SCHEMA,
+        SESSION_SET_NOTE_SCHEMA,
         SESSION_STATUS_SCHEMA,
         SESSION_STOP_SCHEMA,
         SESSION_SUMMARY_SCHEMA,
         WAIT_SCHEMA,
         WORK_DISPATCH_SCHEMA,
+        WORKER_CAPABILITIES_SCHEMA,
         _validate_channel_routing,
+        _validate_get_chat_session,
         _validate_session_set_model,
     )
     from kiro_crew.validation_parts.opt_in_server_schemas import (  # noqa: F401
@@ -541,6 +532,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         WORK_REPORT_SCHEMA,
         _validate_dashboard_write_tool,
         _validate_work_artifacts,
+        _validate_work_record,
         _validate_work_report,
     )
     from kiro_crew.validation_parts.server_registries import (  # noqa: F401
@@ -566,6 +558,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         JSONRPC_PARSE_ERROR,
         JsonRpcEnvelopeError,
         McpTextContent,
+        TextWithImage,
         build_tool_response,
         validate_api_body,
         validate_jsonrpc_request,

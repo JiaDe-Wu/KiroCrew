@@ -139,6 +139,7 @@ from kiro_crew.history_files import (  # noqa: F401 - facade re-exports
     _safe_key,
     _safe_mtime,
     _sessions_dir,
+    archive_segments_of,
     can_hold_tab_id_index_entry,
     transcript_lock_stems,
     transcript_stem,
@@ -150,6 +151,7 @@ from kiro_crew.history_locks import (  # noqa: F401 - facade re-exports
     _FLOCK_POLL_INTERVAL_S,
     HistoryLockTimeout,
 )
+from kiro_crew.history_metadata_line import METADATA_READ_ATTEMPTS, METADATA_READ_RETRY_SECS
 from kiro_crew.history_offload import (  # noqa: F401 - facade re-exports
     _ON_LOOP_FALSY,
     _ON_LOOP_TRUTHY,
@@ -306,13 +308,10 @@ _SESSION_MAX_BYTES = 10 * 1024 * 1024  # 10MB
 _SESSION_KEEP_LINES = 200
 
 
-# Metadata reads retry briefly before reporting "no metadata": on Windows a
-# just-written session file can be transiently unopenable while an indexer or AV
-# scanner holds it (ERROR_SHARING_VIOLATION -> PermissionError). Those holds are
-# measured in milliseconds, and the caller that matters here (the open-tab
-# restore) treats an empty result as "session never existed" and drops the tab.
-_METADATA_READ_ATTEMPTS = 3
-_METADATA_READ_RETRY_SECS = 0.02
+# How often, and how far apart, a metadata read retries before reporting "no
+# metadata". Defined with the line's reader; these names stay the patch seam.
+_METADATA_READ_ATTEMPTS = METADATA_READ_ATTEMPTS
+_METADATA_READ_RETRY_SECS = METADATA_READ_RETRY_SECS
 
 
 class ConversationLog:
@@ -640,6 +639,15 @@ class ConversationLog:
         """
         return self._listing_index.has_messages(key)
 
+    def listing_identities(self) -> dict[str, CacheIdentity] | None:
+        """The listing index's cache identity per transcript stem, else None.
+
+        For the rows :meth:`list_sessions_indexed` just returned: as current as those
+        rows and costs no ``stat``. A caller passes one to
+        :meth:`read_file_change_messages` as ``identity``.
+        """
+        return self._listing_index.identities()
+
     def session_mtime(self, key: str) -> float | None:
         """Return the session file's mtime, or None if it can't be stat'd.
 
@@ -713,8 +721,23 @@ class ConversationLog:
         """
         return self._listing_index.list_sessions()
 
+    def warm_listing_index(self, should_stop: Callable[[], bool] | None = None) -> bool:
+        """Build the :meth:`list_sessions_indexed` index now; True when it is built.
+
+        Blocking; the gateway runs it on a worker thread at boot. False without
+        waiting when a listing holds the index, and False when *should_stop* answered
+        True. A build that stops or raises leaves the index for the next listing to
+        build (``SessionListingIndex.warm``).
+        """
+        return self._listing_index.warm(should_stop)
+
     def list_sessions_status(self) -> tuple[list[dict], bool]:
-        return self._catalog_projection.list_sessions_status()
+        """:meth:`list_sessions_indexed` plus whether the listing is complete.
+
+        Both answer as the direct scan answers them (see
+        ``SessionListingIndex.list_sessions_status``), as current as :meth:`list_sessions_indexed`.
+        """
+        return self._listing_index.list_sessions_status()
 
     def newest_session_stems(self, max_entries: int) -> tuple[list[tuple[str, float]], bool]:
         return self._catalog_projection.newest_session_stems(max_entries)
@@ -723,9 +746,23 @@ class ConversationLog:
         return self._catalog_projection.agent_usage()
 
     def search_sessions(
-        self, query: str, limit: int = 50, *, keys: Container[str] | None = None
+        self,
+        query: str,
+        limit: int = 50,
+        *,
+        keys: Container[str] | None = None,
+        snippets: bool = True,
+        by_meaning: bool = True,
+        meaning_accept: Callable[[dict], bool] | None = None,
     ) -> list[dict]:
-        return self._catalog_projection.search_sessions(query, limit, keys=keys)
+        return self._catalog_projection.search_sessions(
+            query,
+            limit,
+            keys=keys,
+            snippets=snippets,
+            by_meaning=by_meaning,
+            meaning_accept=meaning_accept,
+        )
 
     def warm_search(self) -> None:
         self._catalog_projection.warm_search()
@@ -744,8 +781,10 @@ class ConversationLog:
     ) -> tuple[int, str] | None:
         return self._catalog_projection._build_folded(key, identity, gen)
 
-    def _iter_message_texts(self, key: str) -> Iterator[str]:
-        return self._catalog_projection._iter_message_texts(key)
+    def _iter_message_texts(
+        self, key: str, *, roles: AbstractSet[str] | None = None
+    ) -> Iterator[str]:
+        return self._catalog_projection._iter_message_texts(key, roles=roles)
 
     _SNIPPET_LEAD = SessionCatalogProjection._SNIPPET_LEAD
     _SNIPPET_TRAIL = SessionCatalogProjection._SNIPPET_TRAIL
@@ -765,8 +804,10 @@ class ConversationLog:
     def read_messages(self, key: str) -> list[dict]:
         return self._read_projection.read_messages(key)
 
-    def read_file_change_messages(self, key: str) -> list[dict]:
-        return self._read_projection.read_file_change_messages(key)
+    def read_file_change_messages(
+        self, key: str, *, identity: CacheIdentity | None = None
+    ) -> list[dict]:
+        return self._read_projection.read_file_change_messages(key, identity=identity)
 
     def read_messages_chained(self, key: str) -> list[dict]:
         return self._read_projection.read_messages_chained(key)
@@ -777,6 +818,24 @@ class ConversationLog:
         See ``TranscriptReadProjection.read_messages_chained_tail``.
         """
         return self._read_projection.read_messages_chained_tail(key, limit)
+
+    def read_newest_first(
+        self, key: str, consume: Callable[[Iterator[dict]], Any], *, chained: bool = False
+    ) -> Any:
+        """``consume`` over the rows newest first, decoding a long transcript only as far back as it reads.
+
+        See ``TranscriptReadProjection.read_newest_first``.
+        """
+        return self._read_projection.read_newest_first(key, consume, chained=chained)
+
+    def read_oldest_first(
+        self, key: str, consume: Callable[[Iterator[dict]], Any], *, chained: bool = False
+    ) -> Any:
+        """``consume`` over the rows oldest first, holding a long transcript one line at a time.
+
+        See ``TranscriptReadProjection.read_oldest_first``.
+        """
+        return self._read_projection.read_oldest_first(key, consume, chained=chained)
 
     def read_messages_chained_full(self, key: str) -> list[dict]:
         """Chained transcript INCLUDING each key's size-rotated archive head.
@@ -825,18 +884,28 @@ class ConversationLog:
         self._read_projection.note_tab_id(key, tab_id)
 
     @overload
-    def delete_session(self, key: str, *, skip_pinned: Literal[False] = ...) -> bool: ...
+    def delete_session(
+        self, key: str, *, skip_pinned: Literal[False] = ..., keep_archive: bool = ...
+    ) -> bool: ...
 
     @overload
-    def delete_session(self, key: str, *, skip_pinned: Literal[True]) -> bool | None: ...
+    def delete_session(
+        self, key: str, *, skip_pinned: Literal[True], keep_archive: bool = ...
+    ) -> bool | None: ...
 
-    def delete_session(self, key: str, *, skip_pinned: bool = False) -> bool | None:
+    def delete_session(
+        self, key: str, *, skip_pinned: bool = False, keep_archive: bool = False
+    ) -> bool | None:
         transcript = self._path(key)
         with self.delete_in_flight_window(key):
             if skip_pinned:
-                deleted = self._metadata_projection.delete_session(key, skip_pinned=True)
+                deleted = self._metadata_projection.delete_session(
+                    key, skip_pinned=True, keep_archive=keep_archive
+                )
             else:
-                deleted = self._metadata_projection.delete_session(key, skip_pinned=False)
+                deleted = self._metadata_projection.delete_session(
+                    key, skip_pinned=False, keep_archive=keep_archive
+                )
         if deleted:
             # A deleted session's restart-surviving vouch goes with it, so the
             # vouched-executions/ files track live sessions, not every one ever made.
@@ -846,6 +915,23 @@ class ConversationLog:
             # And its persisted page index, so the sidecars track live transcripts.
             self._read_projection.forget_page_index(transcript)
         return deleted
+
+    def delete_if_metadata_only(self, key: str, guard: Callable[[dict], bool]) -> bool:
+        """Delete *key*'s transcript only while it is one metadata line *guard* accepts.
+
+        For a create withdrawing the record line it wrote: a plain :meth:`delete_session`
+        could remove a conversation another writer started on the file meanwhile. Under
+        the transcript lock, a file that holds any message row, a line that cannot be
+        read, and a line *guard* refuses are all kept. True when the file was deleted.
+        Blocking; an unreadable file raises ``OSError``.
+        """
+        with self._locked(key):
+            if not self._path(key).exists() or self.has_messages(key):
+                return False
+            metadata, readable = self.get_metadata_status(key)
+            if not readable or not guard(metadata):
+                return False
+            return bool(self.delete_session(key))
 
     def delete_memory_consolidation_session(self, key: str, expected_store: str) -> bool:
         """Delete every artifact of one retired generated consolidation turn."""
@@ -866,9 +952,8 @@ class ConversationLog:
 
         removed = bool(deleted)
         archive_dir = _archive_dir(self._dir)
-        stem = _safe_key(key) + ARCHIVE_SEGMENT_DELIMITER
         if archive_dir.exists():
-            for archived in archive_dir.glob(f"{stem}*.jsonl"):
+            for archived in archive_segments_of(archive_dir, _safe_key(key)):
                 archived.unlink()
                 removed = True
         lock_path = self._lock_path(key)
@@ -970,6 +1055,9 @@ class ConversationLog:
 
     def last_row_ts(self, key: str) -> str | None:
         return self._read_projection.last_row_ts(key)
+
+    def last_speech_row_ts(self, key: str) -> str | None:
+        return self._read_projection.last_speech_row_ts(key)
 
     @staticmethod
     def _cache_key_identities(key: str) -> tuple[str, ...]:
@@ -1085,6 +1173,11 @@ class ConversationLog:
     derive_messages = _history_derivation.derive_messages
     derive_messages_chained = _history_derivation.derive_messages_chained
     derive_messages_chained_with_keys = _history_derivation.derive_messages_chained_with_keys
+    derive_messages_chained_full_with_keys = (
+        _history_derivation.derive_messages_chained_full_with_keys
+    )
+    _read_messages_with_rotated_head = _history_derivation._read_messages_with_rotated_head
+    _derive_settled_chain_rows = _history_derivation._derive_settled_chain_rows
     derive_recent = _history_derivation.derive_recent
 
     # -- Reply-thread sidecar (``history_threads``).
@@ -1107,6 +1200,7 @@ class ConversationLog:
     _persist_inline_attachments = _history_append._persist_inline_attachments
     append = _history_append.append
     append_if_absent = _history_append.append_if_absent
+    store_ingested_images = _history_append.store_ingested_images
     _holds_identical_row = _history_append._holds_identical_row
 
     # -- Consolidation marker and retry ledger (``history_marker``).
@@ -1115,6 +1209,8 @@ class ConversationLog:
     _sub_offset_for_generation = staticmethod(_history_marker._sub_offset_for_generation)
     mark_consolidated = _history_marker.mark_consolidated
     advance_consolidation_sub_offset = _history_marker.advance_consolidation_sub_offset
+    prefs_position = _history_marker.prefs_position
+    mark_prefs_consolidated = _history_marker.mark_prefs_consolidated
     unconsolidated_count = _history_marker.unconsolidated_count
     consolidation_counts = _history_marker.consolidation_counts
     consolidated_offset = _history_marker.consolidated_offset
@@ -1124,6 +1220,9 @@ class ConversationLog:
     record_consolidation_failure = _history_marker.record_consolidation_failure
     record_consolidation_environment_failure = (
         _history_marker.record_consolidation_environment_failure
+    )
+    clear_consolidation_environment_backoff = (
+        _history_marker.clear_consolidation_environment_backoff
     )
 
 

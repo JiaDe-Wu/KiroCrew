@@ -106,6 +106,46 @@ class TestLazyLoadDefault:
         assert "## Available Skills" not in text
 
 
+class TestShortEntryStatesItsCount:
+    def test_short_entry_says_how_many_of_how_many(self, tmp_path, opened):
+        """Eight names of twelve: the entry says so, and points at skill_search.
+
+        Without the count the eight-name entry reads as the whole catalog, so a
+        skill it hides is never looked for.
+        """
+        skills_dir = tmp_path / "skills"
+        for n in range(12):
+            _skill(skills_dir, f"web-{n}")
+        loader = _loader(tmp_path, opened=opened)
+        text = loader.get_context(budget=4000, discovery_only=True)
+        assert "8 of 12 skills listed here; skill_search reaches the rest." in text
+        counts: dict[str, int] = {}
+        loader.get_context(budget=4000, discovery_only=True, index_counts_out=counts)
+        assert counts == {"listed": 8, "total": 12}
+
+    def test_short_entry_that_names_everything_states_no_count(self, tmp_path, opened):
+        skills_dir = tmp_path / "skills"
+        for n in range(3):
+            _skill(skills_dir, f"web-{n}")
+        loader = _loader(tmp_path, opened=opened)
+        counts: dict[str, int] = {}
+        text = loader.get_context(budget=4000, discovery_only=True, index_counts_out=counts)
+        assert "skills listed here" not in text
+        assert counts == {"listed": 3, "total": 3}
+
+    def test_count_outranks_the_family_hint_under_pressure(self, tmp_path, opened):
+        """A budget with room for one of the two keeps the count."""
+        skills_dir = tmp_path / "skills"
+        for n in range(12):
+            _skill(skills_dir, f"web-{n}")
+        loader = _loader(tmp_path, opened=opened)
+        full = loader.get_context(budget=4000, discovery_only=True)
+        assert "More families" in full
+        tight = loader.get_context(budget=len(full) - 10, discovery_only=True)
+        assert "More families" not in tight
+        assert "8 of 12 skills listed here" in tight
+
+
 class TestFamiliesInTheIndex:
     def test_truncated_index_names_the_families_it_drops(self, tmp_path, opened):
         """A count says how much is missing; a family says what it is about.
@@ -358,7 +398,7 @@ class TestScopedDiscovery:
         loader = _loader(tmp_path, opened=opened)
         state = SimpleNamespace(sessions=None)
         monkeypatch.setattr(prompts, "_read_session_key", lambda request: "dashboard:scoped")
-        monkeypatch.setattr(prompts, "_deny_foreign_app_skill_slot", lambda *args: None)
+        monkeypatch.setattr(prompts, "_deny_foreign_app_skill_slot", lambda *args, **kwargs: None)
         monkeypatch.setattr(prompts, "_get_skills", lambda state: loader)
         monkeypatch.setattr(prompts, "requesting_slot_project", lambda *args: None)
         monkeypatch.setattr(prompts, "_named_slot", lambda *args: SimpleNamespace(agent="custom"))
@@ -408,7 +448,7 @@ class TestScopedDiscovery:
             _skill(root, f"team/s{n}")
         loader = _loader(tmp_path, opened=opened)
         monkeypatch.setattr(prompts, "_read_session_key", lambda request: "dashboard:scoped")
-        monkeypatch.setattr(prompts, "_deny_foreign_app_skill_slot", lambda *args: None)
+        monkeypatch.setattr(prompts, "_deny_foreign_app_skill_slot", lambda *args, **kwargs: None)
         monkeypatch.setattr(prompts, "_get_skills", lambda state: loader)
         monkeypatch.setattr(prompts, "requesting_slot_project", lambda *args: None)
         monkeypatch.setattr(prompts, "_named_slot", lambda *args: SimpleNamespace(agent="custom"))
@@ -577,7 +617,7 @@ async def test_installed_post_exact_read_long_keys_and_scope_errors(tmp_path, mo
     monkeypatch.setattr(prompts, "requesting_slot_project", lambda *args: None)
     monkeypatch.setattr(prompts, "_named_slot", lambda *args: SimpleNamespace(agent="custom"))
     monkeypatch.setattr(prompts, "session_skill_globs", lambda *args, **kw: scope)
-    monkeypatch.setattr(prompts, "_deny_foreign_app_skill_slot", lambda *args: None)
+    monkeypatch.setattr(prompts, "_deny_foreign_app_skill_slot", lambda *args, **kwargs: None)
 
     def read(key, *, only, project_dir, offset, limit, capacity):
         seen.append((key, only, project_dir))
@@ -651,7 +691,7 @@ async def test_installed_post_exact_read_long_keys_and_scope_errors(tmp_path, mo
             monkeypatch.setattr(
                 prompts,
                 "_deny_foreign_app_skill_slot",
-                lambda *args: web.json_response({"code": "foreign_slot"}, status=403),
+                lambda *args, **kwargs: web.json_response({"code": "foreign_slot"}, status=403),
             )
             assert (await client.post("/api/skills/-/discover", json=payload)).status == 403
             assert len(seen) == 1
@@ -684,7 +724,7 @@ async def test_installed_exact_read_credits_the_usage_ledger(tmp_path, monkeypat
     monkeypatch.setattr(prompts, "requesting_slot_project", lambda *args: None)
     monkeypatch.setattr(prompts, "_named_slot", lambda *args: SimpleNamespace(agent="custom"))
     monkeypatch.setattr(prompts, "session_skill_globs", lambda *args, **kw: None)
-    monkeypatch.setattr(prompts, "_deny_foreign_app_skill_slot", lambda *args: None)
+    monkeypatch.setattr(prompts, "_deny_foreign_app_skill_slot", lambda *args, **kwargs: None)
     app = web.Application()
     app["state"] = SimpleNamespace(sessions=None)
     app["allowed_origins"] = set()
@@ -715,6 +755,67 @@ async def test_installed_exact_read_credits_the_usage_ledger(tmp_path, monkeypat
         assert _BODY_MARKER in (await legacy.json())["matches"][0]["content"]
 
     assert {key: hits for key, (hits, _seen) in loader._usage.snapshot().items()} == {"alpha": 2}
+
+
+@pytest.mark.asyncio
+async def test_app_reads_a_skill_from_its_own_projectless_slot(tmp_path, monkeypatch, opened):
+    """An app chat slot has no project, and its own skill_search still reads.
+
+    The real slot gate runs: the app's own projectless slot gets the body with
+    no project, and a foreign app's slot still gets the uniform 404.
+    """
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from kiro_crew.dashboard.handlers import prompts
+    from kiro_crew.dashboard.routes import skills as routes
+
+    _skill(tmp_path / "skills", "alpha")
+    loader = _loader(tmp_path, opened=opened)
+    loader._usage._last_flush = time.time()
+    scopes = []
+
+    def globs(session_key, agent, *, project_dir, provider_type):
+        scopes.append(project_dir)
+        return None
+
+    monkeypatch.setattr(prompts, "_get_skills", lambda state: loader)
+    monkeypatch.setattr(prompts, "session_skill_globs", globs)
+    monkeypatch.setattr(prompts, "_sel", MagicMock)
+
+    @web.middleware
+    async def app_token(request, handler):
+        request["app"] = "app-a"
+        return await handler(request)
+
+    app = web.Application(middlewares=[app_token])
+    app["state"] = SimpleNamespace(
+        sessions=None,
+        _slots={
+            "own": SimpleNamespace(project="", _app="app-a", agent="app-agent"),
+            "foreign": SimpleNamespace(project=str(tmp_path), _app="app-b", agent="x"),
+        },
+    )
+    app["allowed_origins"] = set()
+    routes.register(app)
+    read = {"scope": "installed", "action": "read", "key": "alpha"}
+    async with TestClient(TestServer(app)) as client:
+        own = await client.post(
+            "/api/skills/-/discover", json=read, headers={"X-Session-Key": "own"}
+        )
+        assert own.status == 200
+        assert _BODY_MARKER in (await own.json())["matches"][0]["content"]
+        assert scopes == [None]
+
+        foreign = await client.post(
+            "/api/skills/-/discover", json=read, headers={"X-Session-Key": "foreign"}
+        )
+        assert foreign.status == 404
+        assert (await foreign.json())["code"] == "slot_not_found"
+        assert scopes == [None]
 
 
 def test_external_provider_target_keeps_global_budget_and_admitted_root(

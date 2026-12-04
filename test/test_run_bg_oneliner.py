@@ -114,22 +114,20 @@ class _ResettingSessions(_FakeSessions):
 
 @pytest.mark.asyncio
 async def test_the_background_owner_is_pinned_before_the_call_not_after_it(monkeypatch):
-    """The spend must stay with the session that ordered the work.
+    """The spend stays charged to the session that ordered the work.
 
-    ``run_bg_oneliner`` writes its ledger entry in the teardown, and the resolver
-    answers which unit a slot's work is landing in NOW -- so resolving there would
-    file this call's cost against a successor session that never incurred it,
-    silently, in an append-only file. The registry double flips its answer between
-    the two moments, so only a pre-call resolution can pass.
+    The owner is resolved before the call. The registry double flips its answer
+    between the two moments, as a slot reset does, so the entry goes to the newest
+    unit: an older unit never grows.
     """
     from kiro_crew.crew_log import emit
 
     monkeypatch.setenv(emit.CREW_LOG_ENV, "1")
-    recorded: list[str] = []
+    recorded: list[tuple[str, str]] = []
     monkeypatch.setattr(
         emit,
         "on_background_completed",
-        lambda session_id, **_kw: recorded.append(session_id),
+        lambda session_id, **kw: recorded.append((session_id, kw.get("newer_unit", False))),
     )
     session = _FakeSession(
         [
@@ -145,7 +143,9 @@ async def test_the_background_owner_is_pinned_before_the_call_not_after_it(monke
         crew_log_kind="title",
         crew_log_session_key="dashboard:chat-7",
     )
-    assert recorded == ["owner-sid"], "the entry must name the unit that ordered the work"
+    assert recorded == [
+        ("successor-sid", True)
+    ], "the entry goes to the newest unit, held until that unit's crew log exists"
 
 
 @pytest.mark.asyncio
@@ -164,14 +164,69 @@ async def test_accumulates_text_and_sets_model_and_destroys():
 
 
 @pytest.mark.asyncio
-async def test_image_paths_in_the_prompt_are_not_sent_as_attachments(tmp_path):
+async def test_confirmation_runs_after_model_selection_and_before_prompt():
+    order = []
+
+    class OrderedSession(_FakeSession):
+        async def set_model(self, model):
+            await super().set_model(model)
+            order.append("model")
+
+        async def prompt(self, prompt, **kwargs):
+            order.append("prompt")
+            async for event in super().prompt(prompt, **kwargs):
+                yield event
+
+    sess = OrderedSession([SimpleNamespace(kind=EVENT_TEXT_CHUNK, text="reply")])
+
+    async def confirm(session):
+        assert session.served_model == "chosen-model"
+        order.append("confirm")
+
+    result = await run_bg_oneliner(
+        _FakeSessions(sess), "p", model="chosen-model", strict_model=True, confirm_session=confirm
+    )
+    assert result == "reply"
+    assert order == ["model", "confirm", "prompt"]
+    assert sess.destroyed is True
+
+
+@pytest.mark.asyncio
+async def test_a_refused_session_is_sent_nothing_and_destroyed():
+    sess = _FakeSession([SimpleNamespace(kind=EVENT_TEXT_CHUNK, text="leak")])
+    prompted: list = []
+    real_prompt = sess.prompt
+
+    def _prompt(*args, **kwargs):
+        prompted.append(args)
+        return real_prompt(*args, **kwargs)
+
+    sess.prompt = _prompt
+    seen: list = []
+
+    async def _refuse(session):
+        seen.append(session)
+        raise RuntimeError("mounts a tool")
+
+    with pytest.raises(RuntimeError, match="mounts a tool"):
+        await run_bg_oneliner(
+            _FakeSessions(sess), "secret", model="chosen-model", confirm_session=_refuse
+        )
+    assert seen == [sess]
+    assert prompted == []
+    assert sess.model == "chosen-model"
+    assert sess.destroyed is True
+
+
+@pytest.mark.asyncio
+async def test_image_paths_in_the_prompt_are_not_sent_as_attachments():
     """A one-liner quotes session history; a pasted screenshot's path in it must
     reach the builder as the history marker, never as a readable path it would
     inline as an image block (a text-only model rejects the whole request)."""
     from kiro_crew.image_refs import STRIPPED_IMAGE_MARKER
 
-    shot = tmp_path / "pasted-image-1.png"
-    shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+    # Nothing reads it: a fixed path, since a bare path holding a space is kept as prose.
+    shot = pathlib.Path(os.path.abspath(os.sep)) / "r" / "pasted-image-1.png"
     sent: list[str] = []
 
     class _Capturing(_FakeSession):
@@ -261,7 +316,7 @@ async def test_permission_denial_is_sel_logged_even_without_sel_source(monkeypat
             SimpleNamespace(kind=EVENT_COMPLETE, text=""),
         ]
     )
-    # No sel_source passed — mirrors chat_title / _summarize_one call sites.
+    # No sel_source passed: the generic default applies.
     out = await run_bg_oneliner(_FakeSessions(sess), "p")
     assert out == ""
     assert sess.rejected == ["r1"]
@@ -309,15 +364,15 @@ async def test_background_helpers_do_not_start_while_memory_is_critical(monkeypa
     waits on (FOREGROUND) still starts, and so does background work once memory frees.
     """
     import kiro_crew.resource_status as resource_status
-    from kiro_crew.llm_helpers import background_turn
+    from kiro_crew.llm_helpers import BackgroundAdmissionRefused, background_turn
     from kiro_crew.start_priority import StartPriority
 
     sessions = _AcquireRecorder()
     monkeypatch.setattr(resource_status, "_read_available_gb", lambda: 0.5)
     with caplog.at_level("INFO", logger="kiro_crew.llm_helpers"):
-        with pytest.raises(RuntimeError, match="'chat_title' not started"):
+        with pytest.raises(BackgroundAdmissionRefused, match="'chat_title' not started"):
             await run_bg_oneliner(sessions, "p", sel_source="chat_title")
-        with pytest.raises(RuntimeError, match="'consolidation' not started"):
+        with pytest.raises(BackgroundAdmissionRefused, match="'consolidation' not started"):
             async with background_turn(sessions, task="consolidation", session_key="_consolidate"):
                 pass
     assert sessions.acquired == []
@@ -639,6 +694,72 @@ async def test_the_turn_duration_reaches_the_row(usage_shards):
     assert [r["duration_ms"] for r in _usage_rows(usage_shards)] == [250]
 
 
+class _CutSession(_FakeSession):
+    """A handle whose backend bills a prompt only as it ends.
+
+    The prompt starts and is then cut the way ``timeout`` cuts it; the handle's
+    declared ``close_abandoned_turn`` ends it, delivering ``late_credits``.
+    """
+
+    def __init__(self, late_credits: float) -> None:
+        super().__init__([])
+        self._late_credits = late_credits
+        self._open = False
+        self.closes: list[tuple[bool, bool]] = []
+
+    async def prompt(self, _prompt, *, allow_image=True):
+        self.last_prompt_stats = SimpleNamespace(credits=0.0)
+        self._open = True
+        raise asyncio.TimeoutError
+        yield  # pragma: no cover - makes this an async generator, as prompt() is
+
+    async def close_abandoned_turn(self) -> None:
+        self.closes.append((self._open, self.destroyed))
+        if self._open:
+            self._open = False
+            self.last_prompt_stats.credits += self._late_credits
+
+
+@pytest.mark.asyncio
+async def test_a_cut_turn_bills_its_late_credits_once_before_destroy(usage_shards):
+    sess = _CutSession(late_credits=1.5)
+
+    with pytest.raises(asyncio.TimeoutError):
+        await run_bg_oneliner(_FakeSessions(sess), "p", sel_source="tip")
+
+    assert sess.closes == [(True, False)], "the close ran after destroy(), or not at all"
+    assert [(r["surface"], r["credits"]) for r in _usage_rows(usage_shards)] == [("bg:tip", 1.5)]
+    assert sess.destroyed is True
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_during_the_close_still_records_the_row(usage_shards):
+    class _CancelledWhileClosing(_CutSession):
+        async def close_abandoned_turn(self) -> None:
+            await super().close_abandoned_turn()
+            raise asyncio.CancelledError
+
+    sess = _CancelledWhileClosing(late_credits=1.5)
+
+    with pytest.raises(asyncio.CancelledError):
+        await run_bg_oneliner(_FakeSessions(sess), "p", sel_source="tip")
+
+    assert [(r["surface"], r["credits"]) for r in _usage_rows(usage_shards)] == [("bg:tip", 1.5)]
+    assert sess.destroyed is True
+
+
+@pytest.mark.asyncio
+async def test_a_cut_turn_whose_close_reports_nothing_records_nothing(usage_shards):
+    sess = _CutSession(late_credits=0.0)
+
+    with pytest.raises(asyncio.TimeoutError):
+        await run_bg_oneliner(_FakeSessions(sess), "p", sel_source="tip")
+
+    assert sess.closes == [(True, False)]
+    assert _usage_rows(usage_shards) == []
+    assert sess.destroyed is True
+
+
 class _ClaudeSeamStats:
     """Mirrors AcpPromptStats on the claude seam: ``credits`` stays 0 and the
     billing dimensions travel through ``to_turn_usage()`` (the
@@ -795,7 +916,7 @@ async def test_the_suggestions_prompt_carries_no_image(attachment, monkeypatch):
         suggestions.ContextBuilder, "get_memory_for", MagicMock(side_effect=RuntimeError)
     )
     log = SimpleNamespace(
-        list_sessions=lambda: [{"key": "k", "title": "Screenshots"}],
+        list_sessions_indexed=lambda: [{"key": "k", "title": "Screenshots"}],
         derive_recent=lambda key, max_messages: [{"role": "user", "content": attachment}],
     )
     state = SimpleNamespace(conversation_log=log, crons=SimpleNamespace(list_jobs=lambda: []))

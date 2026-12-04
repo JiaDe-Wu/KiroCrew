@@ -33,7 +33,7 @@ import math
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import MINYEAR, date, datetime
 from difflib import SequenceMatcher
 
 from kiro_crew.sel import sel
@@ -125,6 +125,29 @@ _MONTH_NAME_RE = re.compile(
     r"(?P<gap>\s*)(?P<n1>\d{1,4})?(?:[\s,]+(?P<n2>\d{2,4}))?",
     re.IGNORECASE)
 
+# A second, stricter reading of the same names, used ONLY as an extra gate after
+# the match above has passed, so it can reject a pair and never admit one. The
+# patterns above take a month as its first three letters followed by any
+# letters, so "Marketing", "Decision", "Novel" or "Marché" read as months: the
+# word is stripped from the stem and taken as a date both names share, which
+# can open the date gate for a monthly series or merge two different titles.
+# Here a month is a real spelling that ends at a letter boundary.
+_REAL_MONTH = (
+    r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?"
+    r"|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+    r"(?![^\W\d_])"
+)
+_REAL_DATE_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:\d{4}[-_./]?\d{2}[-_./]?\d{2}"
+    r"|\d{1,2}[-_./]\d{1,2}(?:[-_./]\d{2,4})?"
+    r"|" + _REAL_MONTH + r"\.?\s*\d{0,4})"
+    r"(?![A-Za-z0-9])",
+    re.IGNORECASE)
+_REAL_MONTH_NAME_RE = re.compile(
+    r"(?<![A-Za-z0-9])(" + _REAL_MONTH + r")\.?"
+    r"(?P<gap>\s*)(?P<n1>\d{1,4})?(?:[\s,]+(?P<n2>\d{2,4}))?",
+    re.IGNORECASE)
+
 
 def _norm_year(value: int) -> int:
     """Map a 2-digit year to 20xx; leave 4-digit years untouched."""
@@ -178,7 +201,27 @@ class DocRef:
         return (self.source_id, self.file_path or self.content_hash or "")
 
 
-def normalize_filename(name: str) -> str:
+def _collapse_whitespace_runs(text: str) -> str:
+    """Replace each maximal run of whitespace characters with one space.
+
+    ``_COPY_MODIFIER_RE`` holds two adjacent whitespace quantifiers, so its cost
+    grows with the cube of a whitespace run. After this pass no run is longer
+    than one character, which bounds that work for any document name.
+    """
+    out: list[str] = []
+    in_run = False
+    for ch in text:
+        if ch.isspace():
+            if not in_run:
+                out.append(" ")
+                in_run = True
+        else:
+            out.append(ch)
+            in_run = False
+    return "".join(out)
+
+
+def normalize_filename(name: str, date_re: re.Pattern[str] = _DATE_TOKEN_RE) -> str:
     """Lowercase, drop the extension, strip copy/date modifiers, collapse separators.
 
     Dates are stripped (not placeheld) so the stem captures only the title; the
@@ -190,14 +233,16 @@ def normalize_filename(name: str) -> str:
     stem = name.replace("\\", "/").rsplit("/", 1)[-1]
     if "." in stem:
         stem = stem.rsplit(".", 1)[0]
-    stem = stem.lower()
+    stem = _collapse_whitespace_runs(stem.lower())
     stem = _COPY_MODIFIER_RE.sub(" ", stem)
-    stem = _DATE_TOKEN_RE.sub(" ", stem)
+    stem = date_re.sub(" ", stem)
     stem = _SEP_RE.sub(" ", stem).strip()
     return stem
 
 
-def _extract_dates(name: str) -> list[tuple[int | None, int, int | None]]:
+def _extract_dates(
+    name: str, month_re: re.Pattern[str] = _MONTH_NAME_RE
+) -> list[tuple[int | None, int, int | None]]:
     """Pull every date-like token from a filename as (year|None, month, day|None).
 
     Used ONLY to block a fuzzy filename match when two otherwise-similar names
@@ -233,7 +278,7 @@ def _extract_dates(name: str) -> list[tuple[int | None, int, int | None]]:
         if 1 <= nmonth <= 12 and 1 <= nday <= 31:
             out.append((nyear, nmonth, nday))
 
-    for m in _MONTH_NAME_RE.finditer(stem):
+    for m in month_re.finditer(stem):
         mmonth = _MONTH_MAP[m.group(1).lower()[:3]]
         n1, n2, gap = m.group("n1"), m.group("n2"), m.group("gap")
         myear: int | None = None
@@ -265,15 +310,20 @@ def _date_distance_days(d1: tuple[int | None, int, int | None],
         ry1 = 2000
     if ry2 is None:
         ry2 = 2000
+    # A four-digit run read as an ISO date can name year 0000 (a zero-padded
+    # counter such as "Scan_00000105"), which `date()` refuses; clamp so the
+    # distance still compares month and day instead of failing the whole sweep.
+    ry1 = max(ry1, MINYEAR)
+    ry2 = max(ry2, MINYEAR)
     day1 = min(dd1 or 15, 28)
     day2 = min(dd2 or 15, 28)
     return abs((date(ry1, m1, day1) - date(ry2, m2, day2)).days)
 
 
-def _dates_compatible(a: str, b: str) -> bool:
+def _dates_compatible(a: str, b: str, month_re: re.Pattern[str] = _MONTH_NAME_RE) -> bool:
     """False only when BOTH names carry dates and the closest pair is more than
     _DATE_MATCH_MAX_DAYS apart. If either name has no date, dates don't block."""
-    da, db = _extract_dates(a), _extract_dates(b)
+    da, db = _extract_dates(a, month_re), _extract_dates(b, month_re)
     if not da or not db:
         return True
     closest = min(_date_distance_days(x, y) for x in da for y in db)
@@ -305,8 +355,29 @@ def _stems_near_match(na: str, nb: str, a: str, b: str) -> bool:
     if not na or not nb:
         return False
     if na == nb or SequenceMatcher(None, na, nb).ratio() >= _FILENAME_RATIO_FLOOR:
-        return _dates_compatible(a, b)
+        # The real-month check runs second and can only reject, so dedup never
+        # merges a pair the existing match keeps apart: a merge deletes the
+        # loser's items. One corrected grammar in place of the existing one
+        # would merge pairs it keeps apart today, since its over-broad month
+        # match strips words like "Marketing" and so shortens their stems.
+        return _dates_compatible(a, b) and _real_month_gate(a, b)
     return False
+
+
+def _real_month_gate(a: str, b: str) -> bool:
+    """The same filename and date test with only real month spellings read as
+    months (see ``_REAL_MONTH``).
+
+    Runs only after the test above has passed, so it can only reject a pair:
+    the merges it allows are a subset of what that test allows on its own.
+    """
+    ra = normalize_filename(a, _REAL_DATE_TOKEN_RE)
+    rb = normalize_filename(b, _REAL_DATE_TOKEN_RE)
+    if not ra or not rb:
+        return False
+    if ra != rb and SequenceMatcher(None, ra, rb).ratio() < _FILENAME_RATIO_FLOOR:
+        return False
+    return _dates_compatible(a, b, _REAL_MONTH_NAME_RE)
 
 
 def _cosine(a: list[float] | None, b: list[float] | None) -> float:
@@ -352,20 +423,38 @@ def _doc_embedding(store, doc: DocRef) -> list[float] | None:
     return pooled
 
 
-def _build_doc(store, *, source_id, source_type, filename, item_ids, file_path,
-               recency, inlines=False) -> DocRef | None:
+ItemMeta = dict[str, tuple[str | None, str | None, str]]
+
+
+def _item_meta(store, item_ids: list[str] | None = None) -> ItemMeta:
+    """``item_id -> (content_hash, embedding_sig, created_at)`` in one read.
+
+    With no *item_ids* it covers every item, which is what ``enumerate_docs``
+    needs: one query for the whole Library instead of one per document.
+    """
+    sql = "SELECT id, content_hash, embedding_sig, created_at FROM items"
+    args: list[str] = []
+    if item_ids is not None:
+        if not item_ids:
+            return {}
+        sql += f" WHERE id IN ({','.join('?' * len(item_ids))})"
+        args = list(item_ids)
+    return {r["id"]: (r["content_hash"], r["embedding_sig"], r["created_at"])
+            for r in store.db.execute(sql, args)}
+
+
+def _build_doc(*, source_id, source_type, filename, item_ids, file_path,
+               recency, meta: ItemMeta, inlines=False) -> DocRef | None:
     if not item_ids:
         return None
-    placeholders = ",".join("?" * len(item_ids))
-    rows = store.db.execute(
-        f"SELECT content_hash, embedding_sig, created_at FROM items "  # noqa: S608
-        f"WHERE id IN ({placeholders})",
-        item_ids).fetchall()
+    # Sorted ids give the order the former ``WHERE id IN (...)`` read returned
+    # rows in (the primary-key index), so the first non-empty hash is the same.
+    rows = [meta[i] for i in sorted(set(item_ids)) if i in meta]
     if not rows:
         return None
-    content_hash = next((r["content_hash"] for r in rows if r["content_hash"]), None)
-    embedding_sig = next((r["embedding_sig"] for r in rows if r["embedding_sig"]), None)
-    resident_since = min((_iso_to_epoch(r["created_at"]) for r in rows), default=0.0)
+    content_hash = next((h for h, _, _ in rows if h), None)
+    embedding_sig = next((s for _, s, _ in rows if s), None)
+    resident_since = min((_iso_to_epoch(c) for _, _, c in rows), default=0.0)
     return DocRef(
         source_id=source_id, source_type=source_type, filename=filename,
         item_ids=list(item_ids), content_hash=content_hash, embedding_sig=embedding_sig,
@@ -403,6 +492,7 @@ def _doc_labels(store) -> dict[str, str]:
             rows = store.db.execute(
                 f"SELECT item_ids, name FROM {table}").fetchall()  # noqa: S608
         except Exception:
+            # A table that cannot be read adds no labels; the loop goes on to the next.
             continue
         for r in rows:
             if not r["name"]:
@@ -420,6 +510,7 @@ def enumerate_docs(store) -> list[DocRef]:
     """Build the de-dup unit list: one DocRef per DOCUMENT."""
     docs: list[DocRef] = []
     folder_source_ids: set[str] = set()
+    meta = _item_meta(store)
     folder_rows = store.db.execute(
         "SELECT ffs.source_id, ffs.file_path, ffs.item_ids, ffs.mtime, s.source_type "
         "FROM folder_file_state ffs JOIN sources s ON s.id = ffs.source_id "
@@ -429,9 +520,9 @@ def enumerate_docs(store) -> list[DocRef]:
         folder_source_ids.add(r["source_id"])
         item_ids = json.loads(r["item_ids"] or "[]")
         doc = _build_doc(
-            store, source_id=r["source_id"], source_type=r["source_type"],
+            source_id=r["source_id"], source_type=r["source_type"],
             filename=r["file_path"].rsplit("/", 1)[-1], item_ids=item_ids,
-            file_path=r["file_path"], recency=r["mtime"],
+            file_path=r["file_path"], recency=r["mtime"], meta=meta,
             inlines=(r["source_id"], r["file_path"]) in includers)
         if doc:
             docs.append(doc)
@@ -480,9 +571,9 @@ def enumerate_docs(store) -> list[DocRef]:
                 # either, until the document's next add replaces the group.
                 continue
             doc = _build_doc(
-                store, source_id=r["source_id"], source_type=r["source_type"],
+                source_id=r["source_id"], source_type=r["source_type"],
                 filename=(r["label"] or r["slug"]), item_ids=ids, file_path=None,
-                recency=_iso_to_epoch(r["updated_at"]))
+                recency=_iso_to_epoch(r["updated_at"]), meta=meta)
             if doc:
                 docs.append(doc)
 
@@ -504,9 +595,9 @@ def enumerate_docs(store) -> list[DocRef]:
             continue
         filename = next((labels[i] for i in item_ids if i in labels), r["source_name"])
         doc = _build_doc(
-            store, source_id=r["source_id"], source_type=r["source_type"],
+            source_id=r["source_id"], source_type=r["source_type"],
             filename=filename, item_ids=item_ids, file_path=None,
-            recency=_iso_to_epoch(r["updated_at"]))
+            recency=_iso_to_epoch(r["updated_at"]), meta=meta)
         if doc:
             docs.append(doc)
     return docs
@@ -954,10 +1045,13 @@ def _collapse_doc(store, loser: DocRef, winner: DocRef) -> None:
                 continue
             if not ids or not set(ids) & set(loser.item_ids):
                 continue
+            # The row takes the hash of the items it gave up, which is what its claim
+            # is matched by: a row can name its items under another hash (a kept read).
             store.db.execute(
                 f"UPDATE {table} SET status = 'deduped', item_ids = '[]', "  # noqa: S608
-                "merged_into_source_id = ? WHERE source_id = ? AND slug = ?",
-                (winner.source_id, loser.source_id, r["slug"]))
+                "merged_into_source_id = ?, content_hash = COALESCE(?, content_hash) "
+                "WHERE source_id = ? AND slug = ?",
+                (winner.source_id, loser.content_hash, loser.source_id, r["slug"]))
     store.db.commit()
     if _source_is_now_empty(store, loser.source_id):
         store.delete_source_cascade(loser.source_id)
@@ -1056,11 +1150,12 @@ def _build_doc_for(store, source_id: str, file_path: str | None,
             "WHERE source_id = ? AND file_path = ?", (source_id, file_path)).fetchone()
         if not row:
             return None
+        item_ids = json.loads(row["item_ids"] or "[]")
         return _build_doc(
-            store, source_id=source_id, source_type=s["source_type"],
-            filename=file_path.rsplit("/", 1)[-1],
-            item_ids=json.loads(row["item_ids"] or "[]"),
+            source_id=source_id, source_type=s["source_type"],
+            filename=file_path.rsplit("/", 1)[-1], item_ids=item_ids,
             file_path=file_path, recency=row["mtime"],
+            meta=_item_meta(store, item_ids),
             inlines=(source_id, file_path) in _includers(store, source_id))
     if not content_hash:
         row = store.db.execute(
@@ -1078,8 +1173,9 @@ def _build_doc_for(store, source_id: str, file_path: str | None,
     labels = _doc_labels(store)
     filename = next((labels[i] for i in item_ids if i in labels), s["name"])
     return _build_doc(
-        store, source_id=source_id, source_type=s["source_type"], filename=filename,
-        item_ids=item_ids, file_path=None, recency=_iso_to_epoch(s["updated_at"]))
+        source_id=source_id, source_type=s["source_type"], filename=filename,
+        item_ids=item_ids, file_path=None, recency=_iso_to_epoch(s["updated_at"]),
+        meta=_item_meta(store, item_ids))
 
 
 def dedup_document(store, source_id: str, *, file_path: str | None = None,

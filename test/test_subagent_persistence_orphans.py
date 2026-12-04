@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from redaction_structured_cases import github_classic
 from subagent_persistence_helpers import (  # noqa: F401 -- the fixture is requested by name
     agent_root_fixture,
 )
@@ -213,7 +214,7 @@ class TestOrphanReconciliation:
         # straddles the 80-char boundary would otherwise be cut into a fragment too
         # short for the PAT rule, which the later whole-message redaction cannot
         # match, and its prefix would ship in the notice and the digest DM.
-        token = "ghp_" + "a" * 40
+        token = github_classic(seed=25)
         with patch.object(
             manager, "_try_inject_orphan_notification", AsyncMock(return_value=False)
         ):
@@ -409,6 +410,9 @@ class TestOrphanReconciliation:
 # ── Slice 8: Notification — injection + Slack DM fallback ────────────
 
 
+_STALE_TAIL = "Any file or step still in progress may be incomplete; verify the artifact."
+
+
 class TestOrphanNotification:
     """Verify orphan notification with injection attempt and Slack DM fallback."""
 
@@ -507,6 +511,48 @@ class TestOrphanNotification:
         assert "finished before gateway restart" in msg
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("close_subagent_managers")
+    @pytest.mark.parametrize(
+        ("stale", "expected"),
+        [
+            (95.0, "stopped producing output for 95 seconds, so the watchdog ended the turn"),
+            (None, None),
+            # state.json is agent-writable: only a finite, non-negative number counts.
+            ("95", None),
+            (True, None),
+            (float("nan"), None),
+            (-1.0, None),
+            (10**400, None),
+        ],
+    )
+    async def test_whole_result_notice_keeps_the_watchdog_warning(
+        self, agent_root, stale, expected
+    ):
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from kiro_crew.subagent import SubagentManager
+        from kiro_crew.subagent_persistence import create_agent_folder, write_result_chunk
+
+        manager = SubagentManager(sessions=MagicMock(), ctx_builder=MagicMock())
+        create_agent_folder("notif_stale", task="stale task", parent_session="dashboard:default")
+        write_result_chunk("notif_stale", "Work in progress")
+        state = {"id": "notif_stale", "task": "stale task", "result_complete": True}
+        if stale is not None:
+            state["stale_idle_secs"] = stale
+
+        with patch.object(
+            manager, "_try_inject_orphan_notification", new_callable=AsyncMock, return_value=False
+        ):
+            msg = await manager._notify_orphan("notif_stale", state, True)
+
+        assert msg is not None and "completed: finished before gateway restart" in msg
+        warnings = [line for line in msg.splitlines() if "watchdog" in line]
+        if expected is None:
+            assert warnings == []
+        else:
+            assert warnings == [f"Warning: Agent `notif_stale` {expected}. {_STALE_TAIL}"]
+
+    @pytest.mark.asyncio
     async def test_msg_redacted_before_injection_path(self, agent_root):
         """msg must be redacted before _try_inject_orphan_notification (not just Slack DM)."""
         from unittest.mock import MagicMock, patch
@@ -558,10 +604,22 @@ class TestOrphanNotification:
     @pytest.mark.parametrize(
         "whole, has_result, header, outcome, tail",
         [
-            (True, True, "✅ finished before gateway restart", "ok", "Use the read tool"),
-            (True, False, "✅ finished before gateway restart", "ok", "without writing any text"),
-            (False, True, "⚠️ cut off mid-turn by gateway restart", "interrupted", "fragment"),
-            (False, False, "❌ lost to gateway restart", "failed", "No result was captured"),
+            (True, True, "completed: finished before gateway restart", "ok", "Use the read tool"),
+            (
+                True,
+                False,
+                "completed: finished before gateway restart",
+                "ok",
+                "without writing any text",
+            ),
+            (
+                False,
+                True,
+                "interrupted: cut off mid-turn by gateway restart",
+                "interrupted",
+                "fragment",
+            ),
+            (False, False, "failed: lost to gateway restart", "failed", "No result was captured"),
         ],
     )
     async def test_the_notice_follows_the_run_record(

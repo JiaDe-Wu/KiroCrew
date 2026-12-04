@@ -25,6 +25,7 @@ from kiro_crew.agent_sdk.elicitation import (
     ELICITATION_DECLINE,
     ElicitationContentError,
 )
+from kiro_crew.security import refuses
 
 if TYPE_CHECKING:
     from kiro_crew.dashboard.chat_runner import (
@@ -75,6 +76,11 @@ def _redact_display(text: Any) -> str:
     return safe
 
 
+def _value_tainted(value: str) -> bool:
+    """Whether redaction would change *value*, or a URL in it is flagged: a safety decision."""
+    return refuses(value, _redact_display)
+
+
 def _redact_fields_for_display(fields: Any) -> tuple[list[dict[str, Any]], bool]:
     """Fields with their display text redacted, and whether a VALUE was tainted.
 
@@ -95,7 +101,7 @@ def _redact_fields_for_display(fields: Any) -> tuple[list[dict[str, Any]], bool]
                 safe[key] = _redact_display(safe[key])
         for key in _VALUE_KEYS:
             value = safe.get(key)
-            if isinstance(value, str) and _redact_display(value) != value:
+            if isinstance(value, str) and _value_tainted(value):
                 tainted = True
         options = safe.get("options")
         if isinstance(options, list):
@@ -104,7 +110,7 @@ def _redact_fields_for_display(fields: Any) -> tuple[list[dict[str, Any]], bool]
                 if not isinstance(option, dict):
                     continue
                 value = option.get("value")
-                if isinstance(value, str) and _redact_display(value) != value:
+                if isinstance(value, str) and _value_tainted(value):
                     tainted = True
                 safe_options.append({**option, "label": _redact_display(option.get("label", ""))})
             safe["options"] = safe_options
@@ -113,11 +119,32 @@ def _redact_fields_for_display(fields: Any) -> tuple[list[dict[str, Any]], bool]
 
 
 async def _on_elicitation_request(turn: _ChatTurn, event) -> None:
-    """Put the elicitation to the user: the card, the wait and what the answer does."""
-    client = turn.client
-    session_key = turn.session_key
-    slot = turn.slot
-    state = turn.state
+    """Put the elicitation a turn yielded to the user, named by the call it interrupts."""
+    # WHO is asking: the server and tool of the call this ask belongs to, read
+    # from the trusted identity the turn recorded for that call (the same
+    # ``_meta.kiro`` pair the permission row carries), never from the server's
+    # own text.
+    identity = turn._seen_tool_identity.get(event.tool_call_id or "")
+    await _put_elicitation(turn.state, turn.slot, turn.session_key, turn.client, event, identity)
+
+
+async def _put_elicitation(
+    state: Any,
+    slot: Any,
+    session_key: str,
+    client: Any,
+    event: Any,
+    identity: tuple[str, str] | None,
+    *,
+    cancelled_reason: str = "turn_cancelled",
+) -> None:
+    """Put the elicitation to the user: the card, the wait and what the answer does.
+
+    No turn is needed: an MCP App view's call (``handlers/kas_app_calls.py``) asks
+    through here too. *client* is what answers (``answer_elicitation``), and
+    *identity* the trusted server and tool pair the card names, or None.
+    *cancelled_reason* is the SEL reason recorded when the wait is cancelled.
+    """
     request_id = str(event.request_id)
     payload = dict(event.elicitation or {})
     # The server's opaque URL-ask token is wire detail the card never reads and
@@ -137,7 +164,7 @@ async def _on_elicitation_request(turn: _ChatTurn, event) -> None:
             "MCP elicitation %r carries a value display redaction would change; declining",
             request_id,
         )
-        _audit_runner_decline(turn, event, "tainted_value")
+        _audit_runner_decline(session_key, slot, event, "tainted_value")
         await client.answer_elicitation(event.request_id, ELICITATION_DECLINE, None, person=False)
         return
     meta: dict[str, Any] = {
@@ -146,12 +173,8 @@ async def _on_elicitation_request(turn: _ChatTurn, event) -> None:
         "tool_call_id": event.tool_call_id or "",
         "message": safe_message,
     }
-    # WHO is asking: the server and tool of the call this ask belongs to, read
-    # from the trusted identity the turn recorded for that call (the same
-    # ``_meta.kiro`` pair the permission row carries), never from the server's
-    # own text. A URL ask sends the person off the app, and a card that cannot
-    # name the sender is one the person rightly refuses to follow.
-    identity = turn._seen_tool_identity.get(event.tool_call_id or "")
+    # A URL ask sends the person off the app, and a card that cannot name the
+    # sender is one the person rightly refuses to follow.
     if identity:
         server_name, tool_name = identity
         if server_name:
@@ -161,14 +184,14 @@ async def _on_elicitation_request(turn: _ChatTurn, event) -> None:
     if "fields" in payload:
         meta["fields"] = fields
     if isinstance(meta.get("url"), str):
-        safe_url = _redact_display(meta["url"])
-        if safe_url != meta["url"]:
-            # A URL the redactor rewrites is one the person must not be sent to.
+        if _value_tainted(meta["url"]):
+            # A URL the redactor rewrites, or the exfiltration scan flags, is one the
+            # person must not be sent to.
             logger.warning(
                 "MCP elicitation %r names a URL display redaction would change; declining",
                 request_id,
             )
-            _audit_runner_decline(turn, event, "tainted_url")
+            _audit_runner_decline(session_key, slot, event, "tainted_url")
             await client.answer_elicitation(
                 event.request_id, ELICITATION_DECLINE, None, person=False
             )
@@ -199,7 +222,7 @@ async def _on_elicitation_request(turn: _ChatTurn, event) -> None:
                 request_id,
             )
         else:
-            reason = "turn_cancelled"
+            reason = cancelled_reason
             outcome = await asyncio.wait_for(fut, timeout=window)
             # The endpoint wrote the validated answer onto the row; re-read it.
             try:
@@ -227,6 +250,13 @@ async def _on_elicitation_request(turn: _ChatTurn, event) -> None:
             # MCP's ``cancel`` (dismissed without a choice), the answer every
             # other turn boundary sends, never a ``decline``.
             action, answer = ELICITATION_CANCEL, None
+        if answer:
+            # Someone's typed answer now reaches the turn, so a linked turn a
+            # shared Slack user opened answers to the owner alone from here on.
+            # Imported here: this body runs on the chat runner module's globals.
+            from kiro_crew.slack.turn_requester import forget_turn_requester
+
+            forget_turn_requester(slot)
         try:
             await client.answer_elicitation(event.request_id, action, answer)
         except ElicitationContentError:
@@ -289,11 +319,11 @@ async def _on_elicitation_request(turn: _ChatTurn, event) -> None:
 ELICITATION_AUDIT_TOOL = "mcp_elicitation"
 
 
-def _audit_runner_decline(turn: _ChatTurn, event, reason: str) -> None:
+def _audit_runner_decline(session_key: str, slot: Any, event, reason: str) -> None:
     """SEL record for a decline this runner made before any card existed."""
     sel().log_tool_invocation(
-        session_key=turn.session_key,
-        agent=turn.slot.agent or "kirocrew",
+        session_key=session_key,
+        agent=slot.agent or "kirocrew",
         source="dashboard",
         tool_name=ELICITATION_AUDIT_TOOL,
         outcome=ELICITATION_DECLINE,

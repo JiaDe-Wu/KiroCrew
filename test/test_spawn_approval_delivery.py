@@ -32,11 +32,13 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from redaction_structured_cases import github_classic
 
 # Reuse the channel fixtures the existing Telegram suite uses (fake client,
 # fake sessions, dispatcher factory) so this suite exercises the SAME doubles.
 from test_telegram import _cfg, _dispatcher, _prime_live  # noqa: E402
 
+from kiro_crew.constants import DENY_CAUSE_APPROVAL_TIMEOUT
 from kiro_crew.messaging import spawn_approval_delivery as seam
 from kiro_crew.messaging.display_safety import canonicalize_display
 from kiro_crew.messaging.link import (
@@ -49,7 +51,7 @@ from kiro_crew.messaging.session_trust import (
     clear_trusted_sessions,
     is_session_trusted,
 )
-from kiro_crew.subagent import SpawnApprovalUnreachable
+from kiro_crew.subagent import HostSpawnDecision, SpawnApprovalUnreachable
 from kiro_crew.telegram.renderer import TelegramApprovalDecider
 from kiro_crew.testing.wait import async_wait_until, await_until
 
@@ -237,9 +239,9 @@ class TestWrappedSpawnApproval:
         wiring = Path(gateway_mod.__file__).with_name("gateway_runtime") / "subagent_wiring.py"
         src = wiring.read_text(encoding="utf-8")
         consult = src.index("deliver_spawn_approval(")
-        fallback = src.index("return await _approve_spawn_gate(event, parent_session_key)")
+        fallback = src.index("approved = await _approve_spawn_gate(event, parent_session_key)")
         assert consult < fallback, "the channel seam must be consulted before the fallback gate"
-        assert "return await _approve_spawn_gate(event, parent_session_key)" in src
+        assert "approved = await _approve_spawn_gate(event, parent_session_key)" in src
 
 
 # ── (c) the Telegram delivery hook ──────────────────────────────────────────
@@ -302,7 +304,7 @@ class TestTelegramDeliveryHook:
         """
         d, cli, _sess = _dispatcher({7})
         session_key = d._session_key(("direct", "7"))
-        secret = "AKIA" + "IOSFODNN7EXAMPLE"
+        secret = github_classic()
         split = secret[:6] + "​" + secret[6:]
 
         async def _go() -> str:
@@ -428,19 +430,31 @@ class TestTelegramDeliveryHook:
         # rotation between spawn and press bumps the generation, so the recomputed
         # key does not match the armed one: the press resolves nothing and the
         # prompt deny-by-defaults at the timeout. Pin that coupling here.
+        #
+        # The window runs on THIS loop's own clock, which the test moves by hand
+        # once the press has landed. A real-clock window would expire whenever the
+        # runner paused longer than it before the test first looked, and the
+        # prompt would be gone before the press it is meant to ignore.
         import kiro_crew.telegram.renderer as renderer_mod
 
-        monkeypatch.setattr(renderer_mod, "_APPROVAL_TIMEOUT_S", 0.2)
+        window_s = renderer_mod._APPROVAL_TIMEOUT_S
         d, cli, _sess = _dispatcher({7})
         route = ("direct", "7")
         session_key = d._session_key(route)  # gen0
 
-        async def _go() -> bool:
+        async def _go() -> object:
+            loop = asyncio.get_running_loop()
+            real_loop_time = loop.time
+            skipped_s = 0.0
+            monkeypatch.setattr(loop, "time", lambda: real_loop_time() + skipped_s)
             task = asyncio.ensure_future(
                 d.deliver_spawn_approval("spawn:abc", "spawn_run(build)", session_key)
             )
             key = TelegramApprovalDecider.key(session_key, "spawn:abc")
-            await async_wait_until(lambda: key in TelegramApprovalDecider._REGISTRY)
+            # The wait owns the key from the step that arms its timer, so the
+            # window is running once the key is awaited.
+            await async_wait_until(lambda: key in TelegramApprovalDecider._AWAITED)
+            armed = TelegramApprovalDecider._REGISTRY[key]
             nonce = TelegramApprovalDecider._NONCES[key]
             # Rotate the parent conversation's generation AFTER arming.
             d._conv.bump_gen(route)
@@ -458,10 +472,16 @@ class TestTelegramDeliveryHook:
             )
             await d.on_callback(cb)
             # The armed prompt is still pending — the press landed on a different
-            # key — so it deny-by-defaults when the (shortened) timeout elapses.
-            return await task
+            # key — so it deny-by-defaults when the timeout elapses, and nobody
+            # pressed it, so the deny is the host's.
+            assert not armed.done(), "the rotated press resolved the gen0 prompt"
+            assert not task.done(), "the prompt ended before its window elapsed"
+            skipped_s = window_s + 1.0
+            finished, _pending = await asyncio.wait({task}, timeout=60.0)
+            assert finished, "the prompt outlived its window on the loop clock"
+            return task.result()
 
-        assert asyncio.run(_go()) is False
+        assert asyncio.run(_go()) == HostSpawnDecision(False, DENY_CAUSE_APPROVAL_TIMEOUT)
 
     def test_a_cancelled_awaiting_decider_leaks_no_registry_or_nonce_entry(self) -> None:
         # The prompt posts and the hook awaits the press, but the awaiting task is

@@ -308,7 +308,7 @@ class TestBackgroundTurnCap:
         await t1
 
     def test_config_can_widen_the_cap_but_never_unbound_it(self, tmp_path, monkeypatch) -> None:
-        """Same clamp shape as code_review_sage's MAX_CONCURRENT_CEIL.
+        """A configured cap widens up to its ceiling and never past it.
 
         Patches ``state._raw_config``: ``state`` imports it at module scope, so
         patching ``config.loader._raw_config`` would not be seen.
@@ -428,7 +428,7 @@ class TestBackgroundTurnCap:
 
         assert "run_background_turn" in inspect.getsource(chat_handlers._api_chat_send)
         assert "run_background_turn" in inspect.getsource(
-            gw.GatewayOrchestrator._fire_dashboard_nudge
+            gw.GatewayOrchestrator._start_dashboard_wake_turn
         )
 
 

@@ -17,6 +17,13 @@
 // here driveable as real role="option" nodes.
 vi.mock('@radix-ui/react-select', async () => await import('./__mocks__/@radix-ui/react-select'))
 
+// The phone-layout case flips this; every other case is a desktop window.
+const layout = vi.hoisted(() => ({ phone: false }))
+vi.mock('../hooks/useIsMobile', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../hooks/useIsMobile')>()),
+  useIsMobile: () => layout.phone,
+}))
+
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -33,6 +40,7 @@ const BASE_DASH = {
   quick_send: false,
   session_grid: false,
   tail_fork_enabled: false,
+  fork_inherits_pin: true,
   link_previews: false,
   mcp_app_panel: false,
   folder_suggestions_enabled: true,
@@ -102,10 +110,12 @@ vi.mock('../api/client', () => ({
 }))
 
 import { ChatPanel } from '../pages/settings/ChatPanel'
+import { i18nT } from '../i18n/t'
 import { ApiError } from '../api/apiError'
 import { markModelsAuthRequired, markModelsDegraded } from '../providers/modelListHealth'
+import { setTerminalEnabledFlag } from '../utils/terminalRegistry'
 import { resolveDefaultMemoryMode } from '../api/queryClient'
-import { MAX_MESSAGE_FONT_SIZE } from '../pages/chat/ChatSettings'
+import { CONTENT_WIDTH, MAX_MESSAGE_FONT_SIZE } from '../pages/chat/ChatSettings'
 import { DURABLE_PREF_KEYS } from '../lib/uiPrefs'
 import { useSettingHighlight } from '../hooks/useSettingHighlight'
 
@@ -212,6 +222,7 @@ beforeEach(() => {
   )
   markModelsAuthRequired('acp', false)
   markModelsDegraded('acp', false)
+  setTerminalEnabledFlag(false)
   dashboardConfigMock.mockImplementation(() => Promise.resolve({ ...BASE_DASH }) as never)
   updateDashboardConfigMock.mockImplementation(() => Promise.resolve({}) as never)
   patchConfigMock.mockImplementation(() => Promise.resolve({}) as never)
@@ -273,7 +284,7 @@ describe('ChatPanel — load failures', () => {
     expect(screen.getAllByRole('button', { name: 'Retry' })).toHaveLength(2)
   })
 
-  it('says to run kiro-cli login when the model list is degraded by expired auth', async () => {
+  it('offers the in-app kiro-cli sign-in when the model list is degraded by expired auth', async () => {
     // /api/models answers 503 with the sign-in code (expired kiro-cli login).
     // The acp adapter reads that code where the fetch error forms and flags the
     // provider auth-required; the banner must then show the one actionable
@@ -284,11 +295,30 @@ describe('ChatPanel — load failures', () => {
       JSON.stringify({ error: 'kiro-cli login', code: 'kiro_prerequisite_required' }),
     )
     modelsMock.mockImplementation(() => Promise.reject(authErr) as never)
+    setTerminalEnabledFlag(true)
     wrap()
     expect(
-      await screen.findByText(/Run 'kiro-cli login' in your terminal, then click Retry\./i),
+      await screen.findByText(i18nT('pages.settings.chatPanel.failed_to_load_config_kiro_signed_out')),
     ).toBeInTheDocument()
     expect(screen.queryByText('Failed to load config.')).not.toBeInTheDocument()
+    // The way out is in the app: no terminal to open, no command to type.
+    expect(screen.queryByText(/in your terminal/i)).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: i18nT('components.kiroCliSignInInTerminal.sign_in') }))
+    expect(screen.getByText('kiro-cli login')).toBeInTheDocument()
+  })
+
+  it('explains how to copy the sign-in command when the terminal is off', async () => {
+    const authErr = new ApiError(
+      503,
+      'model list unavailable',
+      JSON.stringify({ error: 'kiro-cli login', code: 'kiro_prerequisite_required' }),
+    )
+    modelsMock.mockImplementation(() => Promise.reject(authErr) as never)
+    wrap()
+    expect(await screen.findByRole('button', { name: i18nT('components.kiroCliSignInInTerminal.copy_sign_in') })).toBeInTheDocument()
+    expect(screen.getByText("Kiro CLI isn't signed in or its login has expired. Copy the sign-in command, run it in a terminal, then click Retry.")).toBeInTheDocument()
+    expect(screen.queryByText(/Click Sign in/)).not.toBeInTheDocument()
+    expect(screen.queryByText('model list unavailable')).not.toBeInTheDocument()
   })
 
   it('keeps the generic config banner, with the fetch error under it, when /api/models is degraded for a non-auth reason', async () => {
@@ -301,6 +331,7 @@ describe('ChatPanel — load failures', () => {
     expect(await screen.findByText('Failed to load config.')).toBeInTheDocument()
     expect(await screen.findByText('model list timed out')).toBeInTheDocument()
     expect(screen.queryByText(/kiro-cli login/i)).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: i18nT('components.kiroCliSignInInTerminal.sign_in') })).not.toBeInTheDocument()
   })
 })
 
@@ -439,6 +470,31 @@ describe('ChatPanel — Messages', () => {
     await waitFor(() => expect(storedChat().contentWidth).toBe('full'))
   })
 
+  it('in the phone layout keeps the Content Width control and shows the phone line under it', async () => {
+    layout.phone = true
+    try {
+      wrap()
+      const group = await screen.findByRole('radiogroup', { name: 'Content Width' })
+      // The control stays: the choice still applies when this browser is in the desktop layout.
+      const widths = Object.keys(CONTENT_WIDTH)
+      expect(widths.length).toBeGreaterThan(0)
+      const radios = within(group).getAllByRole('radio')
+      expect(radios).toHaveLength(widths.length)
+      for (const width of widths) {
+        expect(within(group).getByRole('radio', { name: i18nT(`pages.settings.chatPanel.${width}`) })).toBeVisible()
+      }
+      expect(screen.getByText(i18nT('pages.settings.chatPanel.content_width_phone_desc'))).toBeInTheDocument()
+    } finally {
+      layout.phone = false
+    }
+  })
+
+  it('off the phone layout shows no phone line', async () => {
+    wrap()
+    await screen.findByRole('radiogroup', { name: 'Content Width' })
+    expect(screen.queryByText(i18nT('pages.settings.chatPanel.content_width_phone_desc'))).toBeNull()
+  })
+
   it('steps the message font size up and down from the default', async () => {
     wrap()
     await screen.findByText('Message Font Size')
@@ -462,6 +518,7 @@ describe('ChatPanel — Messages', () => {
     ['Pin the latest turn', 'pinLastPrompt', false],
     ['Simplified Tool Call Names', 'simplifiedToolNames', false],
     ['Tool calls start expanded', 'toolCallsStartExpanded', true],
+    ['Reasoning starts expanded', 'reasoningStartsExpanded', true],
     ['Show Context Percentage', 'showContextPct', true],
   ])('stores %s locally when flipped', async (label, key, expected) => {
     wrap()
@@ -482,6 +539,22 @@ describe('ChatPanel — Messages', () => {
     expect(DURABLE_PREF_KEYS).not.toContain('mc-chat-copy-on-select')
     fireEvent.click(sw)
     await waitFor(() => expect(localStorage.getItem('mc-chat-copy-on-select')).toBe('0'))
+  })
+
+  it('stores one-click follow-up send under its own device-only key, off by default and never backed up', async () => {
+    wrap('composer')
+    const sw = await screen.findByRole('switch', { name: 'Send follow-ups with one click' })
+    expect(sw).toHaveAttribute('aria-checked', 'false')
+    fireEvent.click(sw)
+    await waitFor(() => expect(localStorage.getItem('mc-followup-start-sends')).toBe('1'))
+    expect(sw).toHaveAttribute('aria-checked', 'true')
+    expect(JSON.parse(localStorage.getItem('mc-chat-config') || '{}')).not.toHaveProperty('followupStartSends')
+    // The uiPrefs host backup lives in the agent-writable data home, so a
+    // restorable value would let an agent turn on one-click running of its own
+    // prompts in the person's next fresh browser.
+    expect(DURABLE_PREF_KEYS).not.toContain('mc-followup-start-sends')
+    fireEvent.click(sw)
+    await waitFor(() => expect(localStorage.getItem('mc-followup-start-sends')).toBe('0'))
   })
 
   it('inverts the stored collapse flag behind Show Thinking Inline', async () => {
@@ -537,6 +610,50 @@ describe('ChatPanel — Messages', () => {
     )
   })
 
+  it('shows Auto-Open Board in Side Panel on by default and persists turning it off', async () => {
+    wrap('sidepanel')
+    const sw = await settledSwitch('Auto-Open Board in Side Panel')
+    expect(sw).toHaveAttribute('aria-checked', 'true')
+    fireEvent.click(sw)
+    await waitFor(() =>
+      expect(updateDashboardConfigMock).toHaveBeenCalledWith({ auto_open_conductor_board: false })
+    )
+  })
+
+  it('shows Swipe to Open and Close Side Panel on by default and stores turning it off locally', async () => {
+    wrap('sidepanel')
+    const sw = await screen.findByRole('switch', { name: 'Swipe to Open and Close Side Panel' })
+    expect(sw).toHaveAttribute('aria-checked', 'true')
+    fireEvent.click(sw)
+    await waitFor(() => expect(storedChat().sidePanelSwipe).toBe(false))
+  })
+
+  it('offers Start New Chats in conductor mode with no preview turned on, and persists it', async () => {
+    const label = 'Start New Chats in conductor mode'
+    wrap('sessions')
+    const sw = await settledSwitch(label)
+    expect(sw).toHaveAttribute('aria-checked', 'false')
+    // What conductor mode does is on the row itself, not only behind the "i" tooltip.
+    const row = document.querySelector('[data-setting-key="dashboard.new_chat_crew_mode"]') as HTMLElement
+    expect(within(row).getByText(/Conductor mode runs each task in its own chat/)).toBeVisible()
+    fireEvent.click(sw)
+    await waitFor(() =>
+      expect(updateDashboardConfigMock).toHaveBeenCalledWith({ new_chat_crew_mode: true })
+    )
+  })
+
+  it('offers the previous chat\'s working directory for New chats off by default, and persists turning it on', async () => {
+    wrap('sessions')
+    const sw = await settledSwitch("Use the Previous Chat's Working Directory for New Chats")
+    expect(sw).toHaveAttribute('aria-checked', 'false')
+    const row = document.querySelector('[data-setting-key="dashboard.new_chat_previous_project"]') as HTMLElement
+    expect(within(row).getByText(/New opens in the working directory of the chat you last had open/)).toBeVisible()
+    fireEvent.click(sw)
+    await waitFor(() =>
+      expect(updateDashboardConfigMock).toHaveBeenCalledWith({ new_chat_previous_project: true })
+    )
+  })
+
   it('names Session summaries on the Pin Summary row while they are off, and drops it once they are on', async () => {
     const { qc } = wrap('sidepanel')
     const row = () => document.querySelector('[data-setting-key="dashboard.side_panel_pin_summary"]') as HTMLElement
@@ -566,12 +683,55 @@ describe('ChatPanel — Messages', () => {
     )
   })
 
+  it('shows Since you left briefs right after Session summaries, on by default, and PATCHes it off', async () => {
+    wrap('sessions')
+    const sw = await settledSwitch('Since you left briefs')
+    const switches = screen.getAllByRole('switch')
+    expect(switches.indexOf(sw)).toBe(switches.indexOf(screen.getByRole('switch', { name: 'Session summaries' })) + 1)
+    expect(sw).toHaveAttribute('aria-checked', 'true')
+    expect(document.querySelector('[data-setting-key="dashboard.warm_task_brief"]')).toContainElement(sw)
+    fireEvent.click(sw)
+    await waitFor(() =>
+      expect(patchConfigMock).toHaveBeenCalledWith('dashboard.warm_task_brief', false)
+    )
+  })
+
+  it('reflects a stored-off Since you left briefs flag and turns it back on', async () => {
+    seedMc({ dashboard: { warm_task_brief: false } })
+    wrap('sessions')
+    const sw = await settledSwitch('Since you left briefs')
+    await waitFor(() => expect(sw).toHaveAttribute('aria-checked', 'false'))
+    fireEvent.click(sw)
+    await waitFor(() =>
+      expect(patchConfigMock).toHaveBeenCalledWith('dashboard.warm_task_brief', true)
+    )
+  })
+
+  it('surfaces a failed Since you left briefs write', async () => {
+    rejectOnce(patchConfigMock)
+    wrap('sessions')
+    fireEvent.click(await settledSwitch('Since you left briefs'))
+    expect(await screen.findByText(/Failed to save Since you left briefs setting/)).toBeInTheDocument()
+  })
+
   it('persists the folder-suggestions toggle', async () => {
     wrap('sessions')
     fireEvent.click(await settledSwitch('Folder suggestions'))
     await waitFor(() =>
       expect(updateDashboardConfigMock).toHaveBeenCalledWith({
         folder_suggestions_enabled: false,
+      })
+    )
+  })
+
+  it('shows project tags on by default and persists turning them off', async () => {
+    wrap('sessions')
+    const sw = await settledSwitch('Project tags')
+    expect(sw).toHaveAttribute('aria-checked', 'true')
+    fireEvent.click(sw)
+    await waitFor(() =>
+      expect(updateDashboardConfigMock).toHaveBeenCalledWith({
+        project_tags_enabled: false,
       })
     )
   })
@@ -683,6 +843,7 @@ describe('ChatPanel — Sessions', () => {
   it.each([
     ['Split View (Session Grid)', 'session_grid', true],
     ['Tail-only Fork', 'tail_fork_enabled', true],
+    ['Pin forks of pinned sessions', 'fork_inherits_pin', false],
     ['Restore Sessions', 'restore_sessions', true],
   ])('persists %s through the dashboard config', async (label, key, expected) => {
     wrap('sessions')
@@ -1268,6 +1429,32 @@ describe('ChatPanel — per-role reasoning effort', () => {
       expect(patchConfigMock).toHaveBeenCalledWith('agent.role_efforts.background', 'low')
     )
   })
+})
+
+describe('ChatPanel — Optimize prompt model and effort', () => {
+  it.each([
+    ['Optimize Prompt Model', 'claude-opus-4.8', 'agent.role_models.optimizer', 'claude-opus-4.8'],
+    ['Optimize Prompt Effort', 'High', 'agent.role_efforts.optimizer', 'high'],
+  ])('%s PATCHes its own config path', async (label, option, path, value) => {
+    // A reasoning-capable Background model, so the effort row is live unset.
+    seedMc({ agent: { role_models: { background: 'claude-opus-4.8' } } })
+    wrap('composer')
+    await waitFor(() => expect(modelsMock).toHaveBeenCalled())
+    await openSelect(label)
+    fireEvent.click(await screen.findByRole('option', { name: option }))
+    await waitFor(() => expect(patchConfigMock).toHaveBeenCalledWith(path, value))
+  })
+
+  it.each([['Optimize Prompt Model'], ['Optimize Prompt Effort']])(
+    '%s labels its unset value Same as Background',
+    async label => {
+      seedMc({ agent: { role_models: { background: 'claude-opus-4.8' } } })
+      wrap('composer')
+      const opts = await openSelect(label)
+      expect(opts[0].textContent).toBe('Same as Background')
+      expect(screen.getByRole('combobox', { name: label })).toHaveTextContent('Same as Background')
+    }
+  )
 })
 
 describe('ChatPanel — About You and Power', () => {

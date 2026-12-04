@@ -7,19 +7,25 @@ from __future__ import annotations
 
 import asyncio
 import functools
-import time
 from typing import TYPE_CHECKING, Any
 
 from kiro_crew.agent_files import is_kirocrew_default_agent
 from kiro_crew.agent_sdk.backends import ACP_BACKENDS_CREW_ENFORCES_SPEC_TOOLS_SETTINGS
-from kiro_crew.agent_sdk.kas_engine import keeps_mcp_oauth
+from kiro_crew.agent_sdk.kas_engine import discards_mcp_oauth, sends_mcp_client_secret
+from kiro_crew.agent_sdk.kas_telemetry_notice import notice_gets_row
 from kiro_crew.agent_sdk.spec_hooks import (
+    _MAX_SPEC_HOOKS,
+    CRON_SESSION_KEY_PREFIX,
     OverlongHookCommand,
     crew_fired_spec_hooks,
+    kas_hook_checkout,
+    kas_project_hooks_state,
     merge_user_hook_files,
     observer_spec_hooks,
     overlong_spec_hook_commands,
-    project_hook_files_present,
+    post_tool_matchers_no_builtin_meets,
+    project_hook_file_names,
+    provider_session_key,
     session_agent,
     spec_hook_events,
     spec_hooks_run_nowhere,
@@ -28,16 +34,27 @@ from kiro_crew.agent_sdk.spec_hooks import (
     spec_steering_resources,
     spec_tools_settings_applied_nowhere,
     spec_tools_settings_unapplied,
+    unmet_post_tool_matchers_sentence,
     withheld_project_spec_hooks,
 )
+from kiro_crew.constants import HOOK_DENY_REASON_MAX_CHARS
+from kiro_crew.dashboard.agent_welcome import AGENT_WELCOME_KIND
 from kiro_crew.dashboard.chat_utils import (
     SPEC_HOOKS_NOTICE_KIND,
     RecoveryPayload,
     is_synthetic_recovery_item,
     mint_options_token,
     remember_slack_options,
+    slack_mirror_is_paused,
+)
+from kiro_crew.dashboard.chat_utils_injected_rows import (
+    MCP_SIGN_IN_UNSUPPORTED_NOTICE_KIND,
+    SPEC_HOOKS_RUN_NOWHERE_NOTICE,
+    project_hook_files_notice_meta,
 )
 from kiro_crew.dashboard.engine_fallback import hook_session_model
+from kiro_crew.dashboard.session_notice_marks import _session_notice_is_new, notice_row_shown
+from kiro_crew.dashboard.slack_reconnect_wait import slack_reply_client, wait_for_slack_reconnect
 from kiro_crew.dashboard.state import (
     DENY_CAUSE_POLICY,
     HOOK_CONTINUATION_RECOVERY_PREFIX,
@@ -50,11 +67,14 @@ from kiro_crew.dashboard.state import (
 )
 from kiro_crew.hooks import (
     HOOK_EVENT_AGENT_SPAWN,
+    HOOK_EVENT_POST_TOOL_USE,
     HOOK_EVENT_PRE_TOOL_USE,
     HOOK_EVENT_STOP,
     HOOK_EVENT_USER_PROMPT_SUBMIT,
     pre_tool_match_names,
 )
+from kiro_crew.mcp_oauth_projection import oauth_servers_in
+from kiro_crew.messaging.driver import strip_steering_markers
 from kiro_crew.slack.outbound import PostedOptions
 
 if TYPE_CHECKING:
@@ -69,22 +89,30 @@ if TYPE_CHECKING:
         agent_welcome_message,
         append_and_surface,
         capabilities_of,
+        entries_matching_a_file,
         expire_slack_options,
         logger,
         redact_credentials,
         redact_exfiltration_urls,
     )
+    from kiro_crew.dashboard.chat_turn.builtin_tools_notice import _notice_unapplied_builtin_tools
     from kiro_crew.dashboard.chat_turn.deny_chokepoints import _redact_display_text
+    from kiro_crew.dashboard.chat_turn.mcp_oauth_notice import _notice_dropped_mcp_oauth
+    from kiro_crew.dashboard.chat_turn.mirror_stream_renewal import _stop_mirror_stream_renewal
     from kiro_crew.dashboard.chat_turn.recipient import (
+        _cross_surface_images,
         _cross_surface_reply_text,
         _deliver_cross_surface_reply,
+        _local_file_name,
         _retire_mirror_thinking,
+        _speak_linked_reply,
         cross_surface_withheld,
         slack_publication_withheld,
     )
     from kiro_crew.dashboard.chat_turn.tool_approval import (
         _SPEC_HOOKS_UNREADABLE_BLOCK,
         _credential_tool_hint_for,
+        _owed_refusal_reasons,
         _project_hook_files_notice,
         _spec_confirm_hooks_notice,
         _spec_hooks_run_nowhere_notice,
@@ -98,6 +126,7 @@ if TYPE_CHECKING:
         _turn_full_reply_text,
         _turn_reply_segments,
     )
+    from kiro_crew.security.redaction_switch import always_scan
 
 
 async def _surface_agent_welcome(
@@ -108,11 +137,14 @@ async def _surface_agent_welcome(
     """Render *agent*'s ``welcomeMessage`` into *slot*, at most once per activation.
 
     The one consumer of the agent-config field. An agent JSON may carry a
-    ``welcomeMessage`` — a usage hint its author wants the user to read when the
-    agent takes over — and this is the only place it reaches a user. Kiro Crew's
-    own bundled agents ship one, so the field is not a niche extension point.
+    ``welcomeMessage``, a usage hint its author wants the user to read when the
+    agent takes over, and this is the only place it reaches a transcript. Before
+    a chat's first message the welcome page shows it instead, from the slot
+    summary (``dashboard.agent_welcome``), since an unstarted chat holds no row.
+    Kiro Crew's own bundled agents ship one, so the field is not a niche
+    extension point.
 
-    Three properties are the whole design, and each one rules out an
+    Four properties are the whole design, and each one rules out an
     alternative that looks simpler:
 
     * **A transcript row, not prompt context.** Role ``notice``: durable (not in
@@ -124,6 +156,10 @@ async def _surface_agent_welcome(
       ``slot._welcomed_agent``, because a switch and the session start its own
       reset produces are two events for ONE activation, and each path would
       otherwise emit for the other.
+    * **Tagged, so it is never folded away.** ``meta.kind`` is
+      ``AGENT_WELCOME_KIND``, which the dashboard's turn fold exempts: the row
+      lands inside the turn that activated the agent, and under the default
+      collapse-all setting an untagged notice there folds with the working steps.
     * **Untrusted text.** The field is read from a user-writable, tool-shared
       directory. ``NoticeCard`` renders a ``notice`` row as plain text (no
       markdown, no HTML), the reader caps its length, and it is passed through
@@ -156,7 +192,14 @@ async def _surface_agent_welcome(
         return
     if not text:
         return
-    append_and_surface(state, slot, "notice", _redact_display_text(text), "msg msg-info")
+    append_and_surface(
+        state,
+        slot,
+        "notice",
+        _redact_display_text(text),
+        "msg msg-info",
+        meta={"kind": AGENT_WELCOME_KIND},
+    )
 
 
 async def _prepare_spec_hooks(
@@ -173,7 +216,7 @@ async def _prepare_spec_hooks(
     Only for a backend whose capabilities say Crew fires the spec's hooks: kiro-cli
     runs the field itself, and firing it here too would run every hook twice, so
     every other session gets ``([], False, None)``. A backend where Crew fires
-    only the hooks that cannot refuse a call (claude) gets those, from
+    only the hooks that cannot refuse a call (claude, codex) gets those, from
     :func:`_prepare_observer_spec_hooks`.
 
     On a new session, a spec that sets a key nothing carries to this backend gets
@@ -184,10 +227,15 @@ async def _prepare_spec_hooks(
     ``file://`` steering (``spec_steering_read_nowhere``) gets one naming those
     entries, and one where nothing applies the spec's ``toolsSettings``
     (``spec_tools_settings_applied_nowhere``) gets one naming what of it goes
-    unapplied. None of them runs silently.
+    unapplied, and one that drops a remote MCP server's ``oauth`` block gets one
+    naming those servers, and a claude one that leaves the spec's `model` pin
+    unapplied gets one naming it. None of them runs silently.
     """
     if is_new and spec_steering_read_nowhere(client):
         await _notice_unread_steering(state, slot, client, agent)
+    if is_new:
+        await _notice_dropped_mcp_oauth(state, slot, client, agent)
+        await _notice_unapplied_builtin_tools(state, slot, client, agent)
     if not capabilities_of(client).crew_fires_spec_hooks:
         if is_new and spec_hooks_run_nowhere(client):
             await _notice_spec_hooks_run_nowhere(state, slot, client, agent)
@@ -203,12 +251,15 @@ async def _prepare_spec_hooks(
         # Whose hooks apply is unknown, so PreToolUse fails closed.
         logger.warning("no agent is known for this KAS session; tool calls are blocked")
         return [], True, work_dir
-    on_kas = capabilities_of(client).backend == ACP_BACKEND_KAS
+    on_kas = capabilities_of(client).backend == ACP_BACKEND_KAS  # harness-ok: kas_engine flags
     try:
         # A crewmate's worker fires its session's merged spec: the
         # session this turn holds, set at admission.
         held = getattr(slot, "_active_turn_session_key", "")
         by_session = {"session_key": held} if isinstance(held, str) and held else {}
+        # The app the provider runs under, as its KAS projection was handed it; a
+        # provider that carries none leaves the app unknown.
+        app = getattr(client, "owning_app", None)
         hooks, lost, unconfirmable = await asyncio.to_thread(
             functools.partial(
                 crew_fired_spec_hooks,
@@ -216,9 +267,18 @@ async def _prepare_spec_hooks(
                 spec_project_dir(client),
                 # Only KAS receives `toolsSettings` as `permissions` rules.
                 translates_tools_settings=on_kas,
-                # Only KAS drops a remote MCP server's `oauth` block, and only an
-                # engine that does not announce `mcpServerOAuth`.
-                discards_mcp_oauth=on_kas and not keeps_mcp_oauth(client),
+                # Only a KAS engine Crew knows is older than 0.66.104 drops a
+                # remote MCP server's `oauth` block; the relay's version is unknown.
+                discards_mcp_oauth=on_kas and discards_mcp_oauth(client),
+                # A KAS engine is sent no block that keeps nothing Crew can send
+                # (`oauth_withheld`), nor one that names a `clientSecret` unless it
+                # takes the secret through `setClientSecret`.
+                withholds_oauth_secret=on_kas,
+                sends_oauth_secret=on_kas and sends_mcp_client_secret(client),
+                # The session and app the KAS projection judged `trustedAgents` for.
+                governance_session_key=provider_session_key(client),
+                governance_app=app if isinstance(app, str) else None,
+                kas_checkout=kas_hook_checkout(client),
                 **by_session,
             )
         )
@@ -239,31 +299,48 @@ async def _prepare_spec_hooks(
     # so a read/parse failure degrades to fewer hooks rather than failing the turn,
     # a JSON hook whose command is an autoimported *.sh is not fired twice, and the
     # auto-approve withhold always has a hook to fire. Returns the spec hooks
-    # unchanged off KAS (goose and opencode do not read a user's standalone files).
-    is_kas = capabilities_of(client).backend == ACP_BACKEND_KAS
+    # unchanged on a harness without ``crew_merges_user_hook_files`` (goose and
+    # opencode do not read a user's standalone files).
+    is_kas = capabilities_of(client).backend == ACP_BACKEND_KAS  # harness-ok: KAS-only notices
     try:
         hooks = await asyncio.to_thread(merge_user_hook_files, client, hooks)
     except Exception:  # noqa: BLE001 - a hook-file read must never fail a turn
         logger.debug("user hook files could not be merged; none added", exc_info=True)
     if is_new and lost:
-        append_and_surface(
-            state,
-            slot,
-            "notice",
-            _redact_display_text(_spec_keys_notice(agent, lost)),
-            "msg msg-info",
-        )
+        text = _redact_display_text(_spec_keys_notice(agent, lost))
+        if _session_notice_is_new(slot, text):
+            append_and_surface(
+                state,
+                slot,
+                "notice",
+                text,
+                "msg msg-info",
+                meta=(
+                    {"kind": MCP_SIGN_IN_UNSUPPORTED_NOTICE_KIND}
+                    if oauth_servers_in(lost)
+                    else None
+                ),
+            )
     if is_new and unconfirmable:
-        append_and_surface(
-            state,
-            slot,
-            "notice",
-            _redact_display_text(_spec_confirm_hooks_notice(agent, unconfirmable)),
-            "msg msg-info",
-        )
+        text = _redact_display_text(_spec_confirm_hooks_notice(agent, unconfirmable))
+        if _session_notice_is_new(slot, text):
+            append_and_surface(
+                state,
+                slot,
+                "notice",
+                text,
+                "msg msg-info",
+            )
     if is_new:
         await _surface_overlong_hook_commands(
-            state, slot, agent, spec_project_dir(client), by_session.get("session_key", "")
+            state,
+            slot,
+            agent,
+            spec_project_dir(client),
+            by_session.get("session_key", ""),
+            # The same folder agent's hooks the firing path reads, so a too-long
+            # one the session drops is named here too.
+            kas_checkout=kas_hook_checkout(client),
         )
     if is_new:
         # A withheld project spec yields the user-level spec in its place, so
@@ -273,15 +350,168 @@ async def _prepare_spec_hooks(
         )
         # Standalone <project>/.kiro/hooks/*.json files are not run either, on the
         # same trust verdict Crew cannot read for a checkout. Say so when
-        # such files exist, so they are never withheld silently. KAS only, to match
-        # where the user files now run.
-        if is_kas:
+        # such files exist, so they are never withheld silently. Only where the
+        # user's own files are folded in (``crew_merges_user_hook_files``), to match.
+        if capabilities_of(client).crew_merges_user_hook_files:
             await _surface_withheld_project_hook_files(state, slot, client)
+        if is_kas:
+            await _surface_kas_project_hooks(state, slot, client, agent)
+            # The user's own agent file that lists no tools runs with none on KAS;
+            # the chat says so once, with a link to where its tools are chosen.
+            from kiro_crew.dashboard.agent_no_tools_notice import surface_agent_no_tools
+
+            await surface_agent_no_tools(state, slot, by_session.get("session_key", ""), agent)
     return hooks, False, work_dir
 
 
-def _pre_tool_hooks_run_nowhere_notice(agent: str) -> str:
-    """The session-start notice for ``preToolUse`` spec hooks on an observer-only backend."""
+#: ``meta.project_hooks`` of the KAS project-hooks notice row
+#: (``website/src/pages/chat/ProjectHooksNotice.tsx`` matches on these).
+PROJECT_HOOKS_NOTICE_OFF = "off"
+PROJECT_HOOKS_NOTICE_ON = "on"
+PROJECT_HOOKS_NOTICE_KIRO_CLI = "kiro_cli"
+
+
+#: The longest command a notice row shows, and the most rows it lists: every hook
+#: Crew would fire (``spec_hooks._MAX_SPEC_HOOKS``), so "Turn on" never enables a
+#: hook the owner was not shown.
+_PROJECT_HOOK_COMMAND_CHARS = 500
+_PROJECT_HOOK_ROWS = _MAX_SPEC_HOOKS
+
+
+def _project_hooks_notice_text(agent: str, state_: str, path: str) -> str:
+    # State first, then who supplies the checks, where they live and what they
+    # do, in one term, "project hooks", so the owner can decide before choosing.
+    source = (
+        f"This repo's agent file {path} gives agent {agent} checks that run as "
+        "commands on this computer before and after its tool calls and around your messages."
+    )
+    if state_ == PROJECT_HOOKS_NOTICE_KIRO_CLI:
+        return (
+            f"ℹ Project hooks are running because you trusted this folder in kiro-cli. {source} "
+            "Turn off stops them in Crew only; kiro-cli's trust is unchanged."
+        )
+    if state_ == PROJECT_HOOKS_NOTICE_ON:
+        return f"ℹ Project hooks are running because you turned them on for this folder. {source}"
+    return (
+        f"ℹ Project hooks are off for this folder. {source} Open Show commands to read them first."
+    )
+
+
+def _project_hooks_saved_text(agent: str, state_: str, path: str) -> str:
+    """The notice text for the state a successful click on a *state_* row leads to:
+    Turn on from ``off`` leads to ``on``; Turn off from ``on`` or ``kiro_cli`` to ``off``."""
+    after = (
+        PROJECT_HOOKS_NOTICE_ON if state_ == PROJECT_HOOKS_NOTICE_OFF else PROJECT_HOOKS_NOTICE_OFF
+    )
+    return _project_hooks_notice_text(agent, after, path)
+
+
+#: Each hook event in plain words, for the row's command list.
+_PROJECT_HOOK_WHEN = {
+    HOOK_EVENT_AGENT_SPAWN: "when the agent starts",
+    HOOK_EVENT_USER_PROMPT_SUBMIT: "when you send a message",
+    HOOK_EVENT_PRE_TOOL_USE: "before a tool runs",
+    HOOK_EVENT_POST_TOOL_USE: "after a tool runs",
+    HOOK_EVENT_STOP: "when a turn ends",
+}
+
+
+def _cut_hook_command(command: str) -> str:
+    """*command* cut to the row's bound, with a visible marker and its full length.
+
+    The owner reads this row before turning the hooks on, so a cut must never
+    look like the whole command.
+    """
+    if len(command) <= _PROJECT_HOOK_COMMAND_CHARS:
+        return command
+    return f"{command[:_PROJECT_HOOK_COMMAND_CHARS]}… (cut, {len(command)} chars)"
+
+
+def _project_hook_rows(hooks: tuple[tuple[str, str], ...]) -> list[dict[str, str]]:
+    """The notice's read-only ``(event, command)`` rows, bounded.
+
+    Each command is redacted WHOLE before it is cut: a cut first could split a
+    credential so the redactor cannot recognise what is left of it.
+    """
+    return [
+        {
+            "event": event,
+            "when": _PROJECT_HOOK_WHEN.get(event, event),
+            "command": _cut_hook_command(_redact_display_text(command)),
+        }
+        for event, command in hooks[:_PROJECT_HOOK_ROWS]
+    ]
+
+
+async def _surface_kas_project_hooks(
+    state: "DashboardState", slot: "_ChatSlot", client: Any, agent: str
+) -> None:
+    """One notice row, with a Turn on / Turn off link, for a folder agent's own hooks.
+
+    Only for a KAS session whose agent is project-only and sets ``hooks``
+    (:func:`kas_project_hooks_state`). When they run because kiro-cli trusts the
+    folder, the row shows once per folder (``project_hooks_consent``). The other
+    paths (sub-agent, task runner, channel, a cron result tab) never show it: they
+    only read the stored choice. Best-effort: a failed check renders nothing.
+    """
+    from kiro_crew.project_hooks_consent import mark_kiro_cli_notice_shown
+
+    checkout = kas_hook_checkout(client)
+    agent = session_agent(client, agent)
+    cron_tab = provider_session_key(client).startswith(CRON_SESSION_KEY_PREFIX)
+    if not checkout or not agent or cron_tab:
+        return
+    try:
+        found = await asyncio.to_thread(kas_project_hooks_state, agent, checkout)
+        state_ = found.state
+        if state_ == PROJECT_HOOKS_NOTICE_KIRO_CLI and not await asyncio.to_thread(
+            mark_kiro_cli_notice_shown, checkout
+        ):
+            return
+    except Exception:  # noqa: BLE001 - a notice must never fail a turn
+        logger.debug("could not check %r's folder hooks for the notice", agent, exc_info=True)
+        return
+    if not state_:
+        return
+    append_and_surface(
+        state,
+        slot,
+        "notice",
+        _redact_display_text(_project_hooks_notice_text(agent, state_, found.path)),
+        "msg msg-info",
+        meta={
+            "kind": SPEC_HOOKS_NOTICE_KIND,
+            "project_hooks": state_,
+            "project_hooks_folder": checkout,
+            # Read-only list for the row's "Show commands": redacted like the
+            # row's text, cut to a bounded size.
+            "project_hooks_commands": _project_hook_rows(found.hooks),
+            # The same notice for the state a successful click leads to, so the
+            # card never reads "off" next to "Saved".
+            "project_hooks_saved_text": _redact_display_text(
+                _project_hooks_saved_text(agent, state_, found.path)
+            ),
+        },
+    )
+
+
+def _post_tool_matchers_unmet_notice(agent: str, matchers: list[str]) -> str:
+    """The session-start notice for the ``postToolUse`` matchers no built-in tool meets."""
+    return f"ℹ {unmet_post_tool_matchers_sentence(agent, matchers)}"
+
+
+def _pre_tool_hooks_run_nowhere_notice(agent: str, *, others_run: bool = True) -> str:
+    """The session-start notice for ``preToolUse`` spec hooks on an observer-only backend.
+
+    *others_run* is False when some of the spec's ``postToolUse`` matchers meet no
+    built-in tool (:func:`_post_tool_matchers_unmet_notice` names them), so the
+    notice does not say that the other hooks run.
+    """
+    if not others_run:
+        return (
+            f"ℹ Agent {agent} has hooks on preToolUse. This backend does not "
+            "run an agent's preToolUse hooks, so they have no effect in this session."
+        )
     return (
         f"ℹ️ Agent {agent} has hooks on preToolUse. This backend does not run an "
         "agent's preToolUse hooks, so they have no effect in this session. Its "
@@ -306,7 +536,7 @@ async def _prepare_observer_spec_hooks(
     is_new: bool,
 ) -> tuple[list, bool, str | None]:
     """:func:`_prepare_spec_hooks` on a backend where Crew fires the spec's hooks on
-    the events that cannot refuse a tool call (claude).
+    the events that cannot refuse a tool call (claude, codex).
 
     The spec's ``preToolUse`` hooks are left out: the harness approves some calls
     without a permission request, so such a hook could not gate them, and a new
@@ -345,23 +575,41 @@ async def _prepare_observer_spec_hooks(
         return [], False, work_dir
     observed = observer_spec_hooks(hooks)
     if is_new:
+        unmet = post_tool_matchers_no_builtin_meets(client, observed)
         if len(observed) < len(hooks):
-            append_and_surface(
-                state,
-                slot,
-                "notice",
-                _redact_display_text(_pre_tool_hooks_run_nowhere_notice(agent)),
-                "msg msg-info",
-                meta={"kind": SPEC_HOOKS_NOTICE_KIND},
+            text = _redact_display_text(
+                _pre_tool_hooks_run_nowhere_notice(agent, others_run=not unmet)
             )
+            if _session_notice_is_new(slot, text):
+                append_and_surface(
+                    state,
+                    slot,
+                    "notice",
+                    text,
+                    "msg msg-info",
+                    meta={"kind": SPEC_HOOKS_NOTICE_KIND},
+                )
+        if unmet:
+            text = _redact_display_text(_post_tool_matchers_unmet_notice(agent, unmet))
+            if _session_notice_is_new(slot, text):
+                append_and_surface(
+                    state,
+                    slot,
+                    "notice",
+                    text,
+                    "msg msg-info",
+                    meta={"kind": SPEC_HOOKS_NOTICE_KIND},
+                )
         if unconfirmable:
-            append_and_surface(
-                state,
-                slot,
-                "notice",
-                _redact_display_text(_spec_confirm_hooks_notice(agent, unconfirmable)),
-                "msg msg-info",
-            )
+            text = _redact_display_text(_spec_confirm_hooks_notice(agent, unconfirmable))
+            if _session_notice_is_new(slot, text):
+                append_and_surface(
+                    state,
+                    slot,
+                    "notice",
+                    text,
+                    "msg msg-info",
+                )
         await _surface_overlong_hook_commands(state, slot, agent, project_dir, session_key)
         await _surface_withheld_project_hooks(
             state, slot, client, agent, user_hooks_run=bool(observed)
@@ -381,7 +629,12 @@ def _overlong_hook_commands_notice(agent: str, hooks: list[OverlongHookCommand])
         label = _redact_display_text(hook.event)[:64]
         if hook.matcher:
             label += f" (matcher {_redact_display_text(hook.matcher)[:64]})"
-        shown.append(f"{label}: {hook.length:,} characters, limit {hook.limit:,}")
+        windows = (
+            " (what cmd.exe's 8,191-character line leaves for a hook on Windows)"
+            if hook.windows
+            else ""
+        )
+        shown.append(f"{label}: {hook.length:,} characters, limit {hook.limit:,}{windows}")
     text = "; ".join(shown)
     more = len(hooks) - _OVERLONG_NOTICE_ENTRIES
     if more > 0:
@@ -400,28 +653,40 @@ async def _surface_overlong_hook_commands(
     agent: str,
     project_dir: str | None,
     session_key: str,
+    *,
+    kas_checkout: str | None = None,
 ) -> None:
     """One notice row naming the spec hooks dropped for a command over the length limit.
 
+    *kas_checkout* is a KAS session's folder (``spec_hooks.kas_hook_checkout``), so a
+    folder agent's own too-long hook is named as its firing path drops it.
     Best-effort: a spec that cannot be read renders no row rather than failing the turn.
     """
     by_session = {"session_key": session_key} if session_key else {}
     try:
         hooks = await asyncio.to_thread(
-            functools.partial(overlong_spec_hook_commands, agent, project_dir, **by_session)
+            functools.partial(
+                overlong_spec_hook_commands,
+                agent,
+                project_dir,
+                kas_checkout=kas_checkout,
+                **by_session,
+            )
         )
     except Exception:  # noqa: BLE001 - an informational row must never fail a turn
         logger.debug("too-long spec hooks for %r could not be read", agent, exc_info=True)
         return
     if hooks:
-        append_and_surface(
-            state,
-            slot,
-            "notice",
-            _redact_display_text(_overlong_hook_commands_notice(agent, hooks)),
-            "msg msg-info",
-            meta={"kind": SPEC_HOOKS_NOTICE_KIND},
-        )
+        text = _redact_display_text(_overlong_hook_commands_notice(agent, hooks))
+        if _session_notice_is_new(slot, text, project_dir, kas_checkout):
+            append_and_surface(
+                state,
+                slot,
+                "notice",
+                text,
+                "msg msg-info",
+                meta={"kind": SPEC_HOOKS_NOTICE_KIND},
+            )
 
 
 async def _surface_withheld_project_hook_files(
@@ -437,26 +702,43 @@ async def _surface_withheld_project_hook_files(
     files exist. The checkout is the session's OWN working directory (``client.cwd``)
     rather than ``spec_project_dir``, which answers ``None`` on KAS (KAS resolves its
     agent spec from the user level alone), so the notice would otherwise never fire.
-    Best-effort: a failed check renders nothing rather than failing the turn.
+    Best-effort: a failed check renders nothing rather than failing the turn. A
+    chat shows it once (``_project_hook_files_notice_is_new``).
     """
     cwd = getattr(client, "cwd", "")
     project_dir = cwd if isinstance(cwd, str) and cwd else None
     if not project_dir:
         return
     try:
-        present = await asyncio.to_thread(project_hook_files_present, project_dir)
+        names = await asyncio.to_thread(project_hook_file_names, project_dir)
     except Exception:  # noqa: BLE001 - a notice must never fail a turn
         logger.debug("could not check %s for project hook files", project_dir, exc_info=True)
         return
-    if present:
+    meta = project_hook_files_notice_meta(project_dir, names) if names else None
+    if meta and _project_hook_files_notice_is_new(slot, meta["project_hook_files_mark"]):
         append_and_surface(
             state,
             slot,
             "notice",
             _redact_display_text(_project_hook_files_notice()),
             "msg msg-info",
-            meta={"kind": SPEC_HOOKS_NOTICE_KIND},
+            meta=meta,
         )
+
+
+def _project_hook_files_notice_is_new(slot: "_ChatSlot", mark: str) -> bool:
+    """Whether *slot*'s chat has yet to show the hook-files notice with this *mark*.
+
+    Every new backend session of a chat (a reconnect, a reload, a restart) would
+    show it again, and nothing in the chat changes the files, so the chat shows it
+    once. It shows again only for another folder or another set of file names. The
+    mark is saved on the chat's metadata line, as ``notice_gets_row``'s is.
+    The row carries the same mark, which the dashboard's per-folder Dismiss hides by.
+    """
+    if slot._project_hook_files_notice_shown == mark:
+        return False
+    slot._project_hook_files_notice_shown = mark
+    return True
 
 
 async def _notice_spec_hooks_run_nowhere(
@@ -478,14 +760,21 @@ async def _notice_spec_hooks_run_nowhere(
         )
         return
     if events:
-        append_and_surface(
-            state,
-            slot,
-            "notice",
-            _redact_display_text(_spec_hooks_run_nowhere_notice(agent, events)),
-            "msg msg-info",
-            meta={"kind": SPEC_HOOKS_NOTICE_KIND},
-        )
+        meta = {"kind": SPEC_HOOKS_NOTICE_KIND}
+        # A preToolUse hook is there to refuse calls, so the notice that it does
+        # not run gets no tag: the dashboard offers no Dismiss link on it.
+        if "preToolUse" not in events:
+            meta["spec_hooks_notice"] = SPEC_HOOKS_RUN_NOWHERE_NOTICE
+        text = _redact_display_text(_spec_hooks_run_nowhere_notice(agent, events))
+        if _session_notice_is_new(slot, text):
+            append_and_surface(
+                state,
+                slot,
+                "notice",
+                text,
+                "msg msg-info",
+                meta=meta,
+            )
 
 
 async def _notice_tools_settings_applied_nowhere(
@@ -517,13 +806,15 @@ async def _notice_tools_settings_applied_nowhere(
         logger.debug("agent spec toolsSettings for %r could not be read", agent, exc_info=True)
         return
     if unapplied:
-        append_and_surface(
-            state,
-            slot,
-            "notice",
-            _redact_display_text(_spec_keys_notice(agent, unapplied)),
-            "msg msg-info",
-        )
+        text = _redact_display_text(_spec_keys_notice(agent, unapplied))
+        if _session_notice_is_new(slot, text):
+            append_and_surface(
+                state,
+                slot,
+                "notice",
+                text,
+                "msg msg-info",
+            )
 
 
 #: How many ``file://`` entries the unread-steering notice names before it counts the rest.
@@ -555,140 +846,98 @@ async def _notice_unread_steering(
 ) -> None:
     """One notice row naming the custom agent's ``file://`` steering *client* never loads.
 
-    Only a custom agent: the default agent's steering trees reach a mirrored
-    harness by other routes (folder steering, member essentials), so a row there
-    could claim a loss that did not happen. Best-effort: a spec that cannot be
-    read renders no row rather than failing the turn.
+    Only a custom agent: Crew's steering load serves the default agent alone. On
+    Claude Code, Codex, OpenCode and Pi it sends the default agent's entries and steering trees
+    itself, and elsewhere folder steering or member essentials can carry them, so
+    a row there could claim a loss that did not happen. Best-effort: a spec that
+    cannot be read renders no row rather than failing the turn.
     """
     agent = session_agent(client, agent)
     if not agent or is_kirocrew_default_agent(agent):
         return
+    project = spec_project_dir(client)
     try:
-        entries = await asyncio.to_thread(spec_steering_resources, agent, spec_project_dir(client))
+        entries = await asyncio.to_thread(
+            lambda: entries_matching_a_file(spec_steering_resources(agent, project), project)
+        )
     except Exception:  # noqa: BLE001 - an informational row must never fail a turn
         logger.debug("agent spec resources for %r could not be read", agent, exc_info=True)
         return
     if entries:
-        append_and_surface(
-            state,
-            slot,
-            "notice",
-            _redact_display_text(_unread_steering_notice(agent, entries)),
-            "msg msg-info",
-        )
-
-
-async def _notice_inherited_conductor_skills(
-    state: "DashboardState", slot: "_ChatSlot", client: Any, agent: str
-) -> None:
-    """Tell a Bot chat's person, once per new session, that its conductor loads user skills.
-
-    Only while ``skill_scope.MATE_CONDUCTOR_INHERITS_USER_SKILLS`` is on and the
-    session's conductor scope really holds a skill from the user's ``~/.kiro/skills``
-    or the workspace ``.kiro/skills``. The crewmate chat draws messages only (the
-    "crewmate chat draws messages only" decision entry), so the guidance is queued
-    as this turn's pending context and the crewmate says it in its reply; the
-    ``notice`` row is for the Sessions page. Best-effort: an unreadable scope or a
-    full queue never fails the turn.
-    """
-    from kiro_crew.agent_discovery import mate_conductor_inherited_skills
-    from kiro_crew.mate_worker import MATE_CONDUCTOR_AGENT
-
-    if session_agent(client, agent) != MATE_CONDUCTOR_AGENT:
-        return
-    cwd = getattr(client, "cwd", "")
-    try:
-        names = await asyncio.to_thread(
-            mate_conductor_inherited_skills, cwd if isinstance(cwd, str) and cwd else None
-        )
-    except Exception:  # noqa: BLE001 - an informational row must never fail a turn
-        logger.debug("crewmate conductor inherited skills could not be read", exc_info=True)
-        return
-    if not names:
-        return
-    shown = ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
-    text = (
-        f"This Bot's chat still loads your own skills ({shown}). After the next "
-        "release it loads only its built-in skills. To keep a skill, add it to this "
-        "Bot in its Abilities settings, or ask it here to add the skill."
-    )
-    append_and_surface(
-        state,
-        slot,
-        "notice",
-        _redact_display_text(f"ℹ {text}"),
-        "msg msg-info",
-    )
-    entry = {
-        "content": (
-            "Before your answer, tell the person this, in their language and "
-            f"in a short sentence or two: {text}"
-        ),
-        "source": "kirocrew",
-        "ephemeral": True,
-        "injectedAt": time.time(),
-    }
-    if not slot.append_pending_context(entry):
-        logger.debug("crewmate skill deprecation note was not queued: context is full")
+        text = _redact_display_text(_unread_steering_notice(agent, entries))
+        if _session_notice_is_new(slot, text):
+            append_and_surface(
+                state,
+                slot,
+                "notice",
+                text,
+                "msg msg-info",
+            )
 
 
 def _notice_steer_upgrade(state: "DashboardState", slot: "_ChatSlot", client: Any) -> None:
     """One notice row on a new session whose adapter is too old to take a mid-turn
-    message, one whose KAS drops its agent's prompt, and one whose goose or codex is
-    outside its tested range: the chat runs, and each row names the installed version, the
+    message, one whose KAS drops its agent's prompt, and one whose goose, codex, claude,
+    pi or deepseek adapter is outside its tested range: the chat runs, and each row names the installed version, the
     tested one and the command that installs it. One more on a session whose MCP
     servers start without part of their env or headers, naming each server and the
-    key names it lost, never a value."""
+    key names it lost, never a value. One more on a KAS session whose folder's telemetry
+    opt-out was not applied, once per chat; the notice that Crew cannot confirm KAS
+    turned telemetry off is a row only when it follows another telemetry row in the
+    chat, since the bell carries it once per install (``notice_gets_row``). One more
+    on a claude session that runs in Default instead of the Auto it asked for, naming
+    the ways back. One more on a codex
+    session whose spec declares ``"tools": []``, which Crew enforces only at the
+    permission request. One more on a session whose adapter release has a known
+    problem a newer release fixes (``KNOWN_LIMITATIONS``)."""
+    folder = getattr(client, "cwd", "")
     for name in (
         "steer_upgrade_notice",
         "agent_prompt_upgrade_notice",
         "tested_version_notice",
+        "known_limitation_notice",
         "withheld_credentials_notice",
+        "telemetry_unconfirmed_notice",
+        "kiro_cli_model_notice",
+        "engine_fallback_notice",
+        "mode_pinned_notice",
+        "zero_tool_ban_notice",
     ):
         notice = getattr(client, name, "")
-        if isinstance(notice, str) and notice:
-            append_and_surface(state, slot, "notice", _redact_display_text(notice), "msg msg-info")
-
-
-#: Notice text per ``settings_withheld_cause`` answer (see ``LLMProvider``).
-_SEED_DECLINED_NOTICES = {
-    "session": (
-        "ℹ Crew's tools are off in this session. Another open Crew session in this "
-        "folder uses a different model or permission mode, and its "
-        ".claude/settings.local.json is in use here. To get the tools back, close "
-        "that session, then start a new session here."
-    ),
-    "project": (
-        "ℹ Crew's tools are off in this session. This folder's own "
-        ".claude/settings.local.json controls tool approvals here, and Crew could "
-        "not safely set it aside. The gateway log names the reason."
-    ),
-}
+        if not (isinstance(notice, str) and notice):
+            continue
+        text = _redact_display_text(notice)
+        if name == "telemetry_unconfirmed_notice":
+            if not notice_gets_row(slot, notice):
+                continue
+        elif not _session_notice_is_new(slot, text, folder) and notice_row_shown(slot, text):
+            continue
+        append_and_surface(state, slot, "notice", text, "msg msg-info")
 
 
 async def _notice_seed_declined(state: "DashboardState", slot: "_ChatSlot", client: Any) -> None:
     """One notice row on a new session whose MCP tools are withheld by a settings file.
 
-    Reads the live governed state off the client, the same predicate that
-    withholds the array, so the row shows exactly when the tools are off and
-    names whose file holds the path. Best-effort: a client without the read, or
-    a read that fails, renders no row rather than failing the turn.
+    Reads the client's own answer (``settings_withheld_reason``), which follows the
+    same live predicate that withholds the array, so the row shows exactly when the
+    tools are off and says why, with the remedy, since only a person reads this row.
+    Best-effort: a client without the read, or a read that fails, renders no row
+    rather than failing the turn.
     """
-    read = getattr(client, "settings_withheld_cause", None)
+    read = getattr(client, "settings_withheld_reason", None)
     if not callable(read):
         return
     try:
-        cause = await asyncio.to_thread(read)
+        reason = await asyncio.to_thread(read, with_fix=True)
     except Exception:  # noqa: BLE001 - an informational row must never fail a turn
-        logger.debug("settings-withheld cause could not be read for the notice", exc_info=True)
+        logger.debug("settings-withheld reason could not be read for the notice", exc_info=True)
         return
-    notice = _SEED_DECLINED_NOTICES.get(cause) if isinstance(cause, str) else None
-    if notice:
+    if isinstance(reason, str) and reason:
         append_and_surface(
             state,
             slot,
             "notice",
-            notice,
+            f"ℹ Crew's tools are off in this session because {reason}",
             "msg msg-info",
             meta={"kind": SEED_DECLINED_NOTICE_KIND},
         )
@@ -719,14 +968,23 @@ async def _surface_withheld_project_hooks(
         logger.debug("could not check %r's project spec for withheld hooks", agent, exc_info=True)
         return
     if withheld:
-        append_and_surface(
-            state,
-            slot,
-            "notice",
-            _redact_display_text(_spec_withheld_hooks_notice(agent, user_hooks_run=user_hooks_run)),
-            "msg msg-info",
-            meta={"kind": SPEC_HOOKS_NOTICE_KIND},
+        text = _redact_display_text(
+            _spec_withheld_hooks_notice(agent, user_hooks_run=user_hooks_run)
         )
+        if _session_notice_is_new(slot, text, project_dir):
+            append_and_surface(
+                state,
+                slot,
+                "notice",
+                text,
+                "msg msg-info",
+                meta={"kind": SPEC_HOOKS_NOTICE_KIND},
+            )
+
+
+def _crew_fires_agent_spawn(client) -> bool:
+    """Whether Crew, not the harness, fires the spec's ``agentSpawn`` on *client*."""
+    return capabilities_of(client).crew_fires_spec_observer_hooks
 
 
 async def _fire(
@@ -740,6 +998,8 @@ async def _fire(
     tool_id: str | None = None,
     tool_identity: str = "",
     mcp_server: str = "",
+    replay: bool = False,
+    extra_hooks_tool_response: dict | None = None,
 ) -> list[str]:
     """Fire script hooks. Returns stdout texts from exit-0 hooks (for context injection).
 
@@ -750,7 +1010,8 @@ async def _fire(
     hook matches the title and those names both, so a ``web_fetch`` hook meets
     KAS's "Fetch URL" too. ``tool_identity`` and ``mcp_server`` are the call's
     canonical name and trusted MCP server, and join both, as on the subagent
-    gate (``hooks.pre_tool_match_names``).
+    gate (``hooks.pre_tool_match_names``). ``extra_hooks_tool_response`` is the
+    uncut ``PostToolUse`` payload the spec's hooks get (``ScriptHookStore.fire``).
     """
     session_key = turn.session_key
     slot = turn.slot
@@ -802,6 +1063,8 @@ async def _fire(
             tool_match_names=_match_names,
             acp_session_id=_acp_sid if isinstance(_acp_sid, str) and _acp_sid else None,
             session_model=_model,
+            replay=replay,
+            extra_hooks_tool_response=extra_hooks_tool_response,
         )
         for r in results:
             # Anchoring rule for the bounded hook excerpts below: text the
@@ -827,7 +1090,7 @@ async def _fire(
                 # which runs these hooks on its own backend, warns and lets the
                 # tool run; so does Crew, so one broken hook in an agent package
                 # cannot stop every tool call.
-                logger.warning(
+                logger.info(
                     "Spec hook %s failed (%s); tool allowed",
                     r.hook_name,
                     r.failure_detail,
@@ -861,12 +1124,12 @@ async def _fire(
                 )
             elif r.exit_code == 2:
                 injected.append(
-                    f"BLOCKED:{r.hook_name}:{r.stderr[:200] if r.stderr else 'hook denied'}"
+                    f"BLOCKED:{r.hook_name}:{r.stderr[:HOOK_DENY_REASON_MAX_CHARS] if r.stderr else 'hook denied'}"
                 )
                 logger.warning(
                     "Hook %s blocked tool: %s",
                     r.hook_name,
-                    r.stderr[:200] if r.stderr else "exit 2",
+                    r.stderr[:HOOK_DENY_REASON_MAX_CHARS] if r.stderr else "exit 2",
                 )
                 state.broadcast_ws(
                     "activity_event",
@@ -920,9 +1183,6 @@ async def _fire(
                             "text": f"Hook {r.hook_name} BLOCKED (no verdict): {detail[:100]}",
                         },
                     )
-                elif r.stderr:
-                    # Non-zero, non-block on a non-gating event: warn only.
-                    logger.warning("Hook %s warning: %s", r.hook_name, r.stderr[-200:])
     except Exception as exc:
         if event == HOOK_EVENT_PRE_TOOL_USE:
             logger.warning("Hook fire error during blocking event %s: %s", event, exc)
@@ -939,7 +1199,6 @@ async def _turn_stop_hook(turn: _ChatTurn) -> None:
     _mirror_thread = turn._mirror_thread
     _refusal_notices = turn._refusal_notices
     _refusal_notices_settled = turn._refusal_notices_settled
-    _refusal_reasons = turn._refusal_reasons
     _stop_reason = turn._stop_reason
     _turn_flushed_visible_text = turn._turn_flushed_visible_text
     _slash_withholds_mirror = turn._slash_withholds_mirror
@@ -954,7 +1213,10 @@ async def _turn_stop_hook(turn: _ChatTurn) -> None:
     # env var (ARG_MAX safety). The full segment is passed (not sliced to
     # [:500]) so the tail — e.g. the harness [OPTIONS:] line — reaches both
     # the matcher and the hook body.
-    _final = redact_credentials(redact_exfiltration_urls(turn.assistant_text)[0])[0]
+    # A hook is a sink no output seam lists: it reads the text redacted in full,
+    # inside the turn's chat seam with the owner's redaction off too.
+    with always_scan():
+        _final = redact_credentials(redact_exfiltration_urls(turn.assistant_text)[0])[0]
     # Report how deep this hook-continuation run is so a gate hook can
     # diagnose or apply a stricter limit than the configurable backstop.
     _stop_hook_out = await _fire(
@@ -1079,15 +1341,20 @@ async def _turn_stop_hook(turn: _ChatTurn) -> None:
     # advertises is `cancel`, which aborts the turn with stopReason
     # "cancelled" -- the refusal's own consequence, not a Stop press, and
     # this continuation is the only channel that still reaches its model.
+    #
+    # Only the refusals still owed a recovery: a transport refusal past the
+    # recovery cap stays in ``_refusal_reasons`` so no other retry takes the turn
+    # for an empty one, and owes nothing here.
+    _owed_reasons = _owed_refusal_reasons(turn)
     if should_queue_refusal_recovery(
-        _refusal_reasons,
+        _owed_reasons,
         needs_session_reset,
         user_stopped=_stop_pressed(turn),
         notices_sent=len(_refusal_notices) + _refusal_notices_settled,
         notices_pending=len(_refusal_notices),
     ):
         _recovery_hint = ""
-        for _r_title, _r_reason in _refusal_reasons:
+        for _r_title, _r_reason in _owed_reasons:
             _recovery_hint = await _credential_tool_hint_for(_r_reason, DENY_CAUSE_POLICY, _r_title)
             if _recovery_hint:
                 break
@@ -1099,7 +1366,7 @@ async def _turn_stop_hook(turn: _ChatTurn) -> None:
             ""
             if _stop_pressed(turn)
             else build_refusal_recovery_prompt(
-                _refusal_reasons,
+                _owed_reasons,
                 credential_tool_hint=_recovery_hint,
                 answered=(
                     bool(_answer_text.strip())
@@ -1110,6 +1377,7 @@ async def _turn_stop_hook(turn: _ChatTurn) -> None:
                 # tell the model the user interrupted, so the body must say
                 # otherwise.
                 turn_aborted=(_stop_reason == STOP_REASON_CANCELLED),
+                causes=turn._refusal_causes,
             )
         )
         if _recovery_body:
@@ -1138,7 +1406,14 @@ async def _turn_stop_hook(turn: _ChatTurn) -> None:
     # otherwise mirror a fragment or nothing. The gate reads the full text
     # too, so an answer fully flushed before the last tool (empty
     # `assistant_text`) still publishes.
-    _mirror_reply_text, _mirror_final_segment = _turn_full_reply_text(turn)
+    #
+    # kiro-cli's [STEERING steer-…] ack is protocol. The reply row keeps it for
+    # the dashboard's chip; the thread gets the answer without it, so a reply
+    # that is only the ack publishes nothing. The blank lines an ack leaves at
+    # either end go with it; the first line keeps its indentation.
+    _mirror_reply_text, _mirror_final_segment = (
+        strip_steering_markers(_text).lstrip("\n").rstrip() for _text in _turn_full_reply_text(turn)
+    )
     if not _mirror_reply_text.strip() and turn._terminal_directive_applied:
         # A quiet end (``nothing_to_do``) is the turn's answer. The dashboard
         # shows it on the tool card, but the thread's only trace would be a task
@@ -1147,20 +1422,26 @@ async def _turn_stop_hook(turn: _ChatTurn) -> None:
         # asks nothing, so no options control is minted from it.
         _mirror_reply_text = turn._terminal_directive_text
         _mirror_final_segment = ""
+    _mirror_paused_in_wait = False
+    if _mirror_reply_text and _mirror_thread and _mirror_chan and not state.slack_client:
+        # A reconnect took the client: wait for it, then re-read the pause as turn start does.
+        await wait_for_slack_reconnect(state)
+        _mirror_paused_in_wait = slack_mirror_is_paused(state, session_key)
     if (
         _mirror_reply_text
-        and state.slack_client
         and _mirror_thread
         and _mirror_chan
         and not cross_surface_withheld(state, slot)
         and not slack_publication_withheld(state, slot, _mirror_chan, _mirror_thread)
+        and not _mirror_paused_in_wait
+        and slack_reply_client(state, session_key, _mirror_chan, turn=turn)
     ):
         try:
             from kiro_crew.slack.format import (  # circular: slack.format -> dashboard.state -> chat
                 build_options_blocks,
                 extract_options,
-                render_for_slack,
             )
+            from kiro_crew.slack.no_stream_reply import post_reply_text
 
             # Extract the OPTIONS tag from the RAW text, before rendering.
             # It is a plain-text marker, so pulling it off after conversion
@@ -1188,13 +1469,39 @@ async def _turn_stop_hook(turn: _ChatTurn) -> None:
                 if not _these_options:
                     break
 
-            # The answer starts here, so the "Thinking…" placeholder (still
-            # up on a turn that ran no tool) goes before the answer lands.
+            # The answer starts here: a step list renewed from now on would open
+            # under it, so the renewal timer stops first.
+            await _stop_mirror_stream_renewal(turn)
+            # The "Thinking…" placeholder (still up on a turn that ran no tool)
+            # goes before the answer lands.
             turn._mirror_thinking_ts = await _retire_mirror_thinking(
                 state.slack_client, _mirror_chan, turn._mirror_thinking_ts
             )
-            for _part in render_for_slack(_mirror_body):
-                await state.slack_client.post_message(_mirror_chan, _part, _mirror_post_ts)
+            # Local images, before any split, through the gates every mirror leg
+            # shares (``_cross_surface_images``) and Slack's own renderer budgets
+            # and upload step. A picture that is not sent is named, never pathed.
+            from kiro_crew.slack.files import UPLOAD_LIMITS as _slack_upload_limits
+            from kiro_crew.slack.files import upload_outbound_files as _slack_upload
+
+            _mirror_body, _mirror_files, _mirror_notes = await _cross_surface_images(
+                state, session_key, "slack", _mirror_body, _slack_upload_limits
+            )
+
+            if _mirror_body or not _mirror_files:
+                await post_reply_text(
+                    state.slack_client, _mirror_chan, _mirror_body, _mirror_post_ts
+                )
+            if _mirror_files:
+                for _failed in await _slack_upload(
+                    state.slack_client, _mirror_chan, _mirror_post_ts or "", _mirror_files
+                ):
+                    _mirror_notes.append(
+                        f"Warning: Couldn't upload: {_local_file_name(_failed.dest)}"
+                    )
+            if _mirror_notes:
+                await post_reply_text(
+                    state.slack_client, _mirror_chan, "\n".join(_mirror_notes), _mirror_post_ts
+                )
             if _mirror_options:
                 # Keep the ts this posts: the control has to be spendable
                 # later, and discarding the ts is what leaves a superseded
@@ -1248,6 +1555,8 @@ async def _turn_stop_hook(turn: _ChatTurn) -> None:
                         # moved on. Narrowed to OUR ts so a control the new
                         # owner recorded meanwhile survives.
                         await expire_slack_options(state, _owner, ts=_mirror_ts)
+            # A turn answering a message routed from this thread speaks there too.
+            await _speak_linked_reply(turn, _mirror_body)
         except Exception:
             # WARNING, not DEBUG: a swallowed failure here loses the turn's
             # reply on the linked thread with no other trace, and the lost
@@ -1265,21 +1574,34 @@ async def _turn_stop_hook(turn: _ChatTurn) -> None:
     # the decision and the delivery would be two reads with the off-loop
     # mirror-link writer free to retarget between them. The text is the turn's
     # whole answer, as on the Slack leg: `turn.assistant_text` is only the
-    # segment after the last tool call.
+    # segment after the last tool call. It goes out without kiro-cli's
+    # [STEERING steer-…] ack, as on the Slack leg. Each segment loses its ack
+    # before the join, so an earlier segment's `[OPTIONS:]` trailer that an ack
+    # followed is still its last line and is stripped with the other stale asks.
     if not _slash_withholds_mirror:
-        _xs_reply = _cross_surface_reply_text(_turn_reply_segments(turn), turn.assistant_text)
+        _xs_reply = (
+            _cross_surface_reply_text(
+                [strip_steering_markers(_seg) for _seg in _turn_reply_segments(turn)],
+                strip_steering_markers(turn.assistant_text),
+            )
+            .lstrip("\n")
+            .rstrip()
+        )
         if not _xs_reply.strip() and turn._terminal_directive_applied:
             # Same quiet end as the Slack leg above: the outcome line is the reply.
             _xs_reply = turn._terminal_directive_text
         await _deliver_cross_surface_reply(state, session_key, _xs_reply, slot=slot)
 
 
-async def _fallback_turn_project(turn_project: str, session_cwd: Any) -> str:
+async def _fallback_turn_project(
+    turn_project: str, session_cwd: Any, session_key: str, backend_override: str | None
+) -> str:
     """The folder a turn runs in when its start fell back from a hidden scratch folder.
 
     The chat keeps storing the earlier run's scratch folder, so the turn's own project
     still names it while the session runs in the default folder. Returns that folder,
-    or ``""`` when the turn's project is the one the session runs in.
+    or ``""`` when the turn's project is the one the session runs in. *session_key*
+    and *backend_override* are the ones the turn's claim started the session with.
     """
     if not turn_project or not isinstance(session_cwd, str) or not session_cwd:
         return ""
@@ -1287,7 +1609,9 @@ async def _fallback_turn_project(turn_project: str, session_cwd: Any) -> str:
         return ""
     from kiro_crew.session_allocation_parts.get_or_create import _stored_cwd_is_hidden_scratch
 
-    if await asyncio.to_thread(_stored_cwd_is_hidden_scratch, turn_project, None):
+    if await asyncio.to_thread(
+        _stored_cwd_is_hidden_scratch, turn_project, None, session_key, backend_override
+    ):
         return session_cwd
     return ""
 

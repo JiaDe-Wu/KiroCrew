@@ -114,7 +114,7 @@ def _create_cron_folder(name: str) -> dict[str, object]:
         return {"error": f"gateway ownership not verified: {exc}"}
     except urllib.error.HTTPError as exc:
         try:
-            return {"error": str(json.loads(exc.read()).get("error") or f"{exc.code} {exc.reason}")}
+            return {"error": _refusal_text(json.loads(exc.read()), f"{exc.code} {exc.reason}")}
         except Exception:
             return {"error": f"{exc.code} {exc.reason}"}
     except (urllib.error.URLError, OSError) as exc:
@@ -134,6 +134,19 @@ def _create_cron_folder(name: str) -> dict[str, object]:
     return made if isinstance(made, dict) else {"error": "gateway returned an unreadable answer"}
 
 
+def _refusal_text(body: dict, fallback: object) -> str:
+    """The text to show for a gateway refusal whose JSON *body* was read.
+
+    An auth-layer refusal carries a bare ``Forbidden`` and a ``code``; the code names
+    what went wrong (most often a credential from another instance), so its
+    explanation from :mod:`kiro_crew.auth_refusal_text` is shown instead, the same
+    sentence an MCP tool gets. Any other refusal shows its ``error``, else *fallback*.
+    """
+    from kiro_crew.auth_refusal_text import auth_refusal_text
+
+    return auth_refusal_text(body.get("code")) or str(body.get("error") or fallback)
+
+
 def _spawn_row_text(row: dict[str, object]) -> str:
     """A ``spawn list`` row's id and task, as one terminal line.
 
@@ -143,6 +156,25 @@ def _spawn_row_text(row: dict[str, object]) -> str:
     row_id = safe_terminal_line(str(row["id"]))
     task = safe_terminal_line(str(row.get("task") or ""))[:60]
     return f"{row_id}  {task}"
+
+
+def _spawn_done_status(row: dict[str, object]) -> tuple[str, str]:
+    """A finished ``spawn list`` row's icon and note, read from its ``outcome``.
+
+    ``outcome`` is the run's terminal classification; an empty ``error`` does
+    not mean success, since a user-stopped run carries none. The success icon
+    is given to ``completed`` only, or to a row with neither ``outcome`` nor
+    ``error`` (a gateway that does not send ``outcome``); any other value shows
+    as a failure. The error is agent-influenced, so it is confined to one line.
+    """
+    outcome = row.get("outcome")
+    error = row.get("error")
+    if outcome == "completed" or (outcome is None and not error):
+        return "✅", ""
+    if outcome == "stopped":
+        return "⏹", "  (stopped)"
+    reason = safe_terminal_line(str(error or outcome or "failed"))[:80]
+    return "❌", f"  (failed: {reason})"
 
 
 def _client_port(cli_port: int | None) -> int:
@@ -174,14 +206,14 @@ def _spawn(args: argparse.Namespace) -> None:
             with _gateway_send(req, args.port, 5, "cli_spawn_list") as resp:
                 data = json.loads(resp.read())
         except _peer_refusal() as e:
-            print(f"Error: gateway ownership not verified: {e}")
+            print(f"Error: gateway ownership not verified: {e}", file=sys.stderr)
             sys.exit(1)
         except urllib.error.HTTPError as e:
             try:
                 body = json.loads(e.read())
-                print(f"Error: {body.get('error', e.reason)}")
+                print(f"Error: {_refusal_text(body, e.reason)}", file=sys.stderr)
             except Exception:
-                print(f"Error: {e.code} {e.reason}")
+                print(f"Error: {e.code} {e.reason}", file=sys.stderr)
             sys.exit(1)
         except (urllib.error.URLError, OSError) as e:
             # A timeout means something took the request, so the gateway is up
@@ -194,16 +226,25 @@ def _spawn(args: argparse.Namespace) -> None:
             if deadline_expired(e):
                 print(
                     "Error: gateway on port %d is up but did not answer in time "
-                    "(busy); try again in a moment" % args.port
+                    "(busy); try again in a moment" % args.port,
+                    file=sys.stderr,
                 )
             else:
-                print("Error: gateway not running (cannot reach dashboard on port %d)" % args.port)
+                print(
+                    "Error: gateway not running (cannot reach dashboard on port %d)" % args.port,
+                    file=sys.stderr,
+                )
             sys.exit(1)
         agents = data.get("agents", [])
         queued = [q for q in data.get("queued") or [] if isinstance(q, dict) and q.get("id")]
         partial = data.get("queued_truncated") is True
         if not agents and not queued and not partial:
-            print("No subagents.")
+            # The gateway lists only runs no session started for a caller with
+            # no session key, so an empty reply does not mean nothing runs.
+            print(
+                "No subagents started from the CLI. Runs that a chat or another "
+                "session started are not listed here; see them in the dashboard."
+            )
             return
         for q in queued:
             # Accepted, no run yet (or waiting to resume one): a distinct icon,
@@ -214,7 +255,7 @@ def _spawn(args: argparse.Namespace) -> None:
             print("  (the queued list is partial; more spawns may be queued)")
         for a in agents:
             if a.get("done"):
-                status, note = "✅", ""
+                status, note = _spawn_done_status(a)
             elif a.get("awaiting_approval"):
                 # A distinct icon from the executing hourglass, so `spawn list`
                 # answers "is this working or waiting for me?".
@@ -229,6 +270,11 @@ def _spawn(args: argparse.Namespace) -> None:
         return
 
     print("Usage: kirocrew spawn {run|list}")
+
+
+#: Seconds the gateway holds one status read of a blocking ``spawn run``, and the
+#: interval between reads it answered without holding.
+_SPAWN_WAIT_SECS = 2.0
 
 
 def _spawn_run(args: argparse.Namespace, base: str) -> None:
@@ -248,7 +294,7 @@ def _spawn_run(args: argparse.Namespace, base: str) -> None:
         if name is None:
             continue
         if not sanitize_string(name):
-            print(f"Error: --{flag} needs a value")
+            print(f"Error: --{flag} needs a value", file=sys.stderr)
             sys.exit(1)
         body[flag] = name
     data = json.dumps(body).encode()
@@ -264,14 +310,14 @@ def _spawn_run(args: argparse.Namespace, base: str) -> None:
         with _gateway_send(req, args.port, 5, "cli_spawn_run") as resp:
             result = json.loads(resp.read())
     except _peer_refusal() as e:
-        print(f"Error: gateway ownership not verified: {e}")
+        print(f"Error: gateway ownership not verified: {e}", file=sys.stderr)
         sys.exit(1)
     except urllib.error.HTTPError as e:
         try:
             body = json.loads(e.read())
-            print(f"Error: {body.get('error', e.reason)}")
+            print(f"Error: {_refusal_text(body, e.reason)}", file=sys.stderr)
         except Exception:
-            print(f"Error: {e.code} {e.reason}")
+            print(f"Error: {e.code} {e.reason}", file=sys.stderr)
         sys.exit(1)
     except (urllib.error.URLError, OSError) as e:
         # A timeout means something took the request, so the gateway is up but
@@ -287,10 +333,14 @@ def _spawn_run(args: argparse.Namespace, base: str) -> None:
         if deadline_expired(e):
             print(
                 "Error: gateway on port %d is up but busy; the spawn may have "
-                "started -- check `kirocrew spawn list` before re-running" % args.port
+                "started -- check `kirocrew spawn list` before re-running" % args.port,
+                file=sys.stderr,
             )
         else:
-            print("Error: gateway not running (cannot reach dashboard on port %d)" % args.port)
+            print(
+                "Error: gateway not running (cannot reach dashboard on port %d)" % args.port,
+                file=sys.stderr,
+            )
         sys.exit(1)
 
     agent_id = result["id"]
@@ -319,20 +369,35 @@ def _spawn_run(args: argparse.Namespace, base: str) -> None:
         )
     else:
         print(f"Spawned subagent {agent_id}, waiting for result...", file=sys.stderr)
-    poll_url = f"{base}/api/spawn/{agent_id}"
+    # The gateway holds each read until the run ends or the interval passes, so the
+    # result prints when the run ends. A read answered sooner with the run not done
+    # (it is queued, or the gateway did not hold) is repeated on the interval.
+    poll_url = f"{base}/api/spawn/{agent_id}?wait_secs={_SPAWN_WAIT_SECS:g}"
     secret = _internal_secret(args.port)
     told_awaiting = False
     while True:
-        _time.sleep(2)
+        asked = _time.monotonic()
         poll_req = urllib.request.Request(poll_url, headers={"X-Internal-Secret": secret})
         try:
-            with _gateway_send(poll_req, args.port, 5, "cli_spawn_poll") as resp:
+            with _gateway_send(poll_req, args.port, 5 + _SPAWN_WAIT_SECS, "cli_spawn_poll") as resp:
                 status = json.loads(resp.read())
         except _peer_refusal() as e:
             print(f"Error: gateway ownership not verified: {e}", file=sys.stderr)
             sys.exit(1)
-        except Exception:
-            print("Error: lost connection to gateway", file=sys.stderr)
+        except Exception as e:
+            # A timeout is a busy gateway, not a lost one, and the subagent it
+            # accepted may still be running. Imported in-function for the
+            # cli_commands facade, as in `spawn list`.
+            from kiro_crew.loopback_http import deadline_expired
+
+            if deadline_expired(e):
+                print(
+                    "Error: gateway on port %d is up but did not answer in time (busy); "
+                    "the subagent may still be running -- check `kirocrew spawn list`" % args.port,
+                    file=sys.stderr,
+                )
+            else:
+                print("Error: lost connection to gateway", file=sys.stderr)
             sys.exit(1)
         # Say WHY the wait is not progressing. A spawn with no parent session
         # raises its approval prompt unowned, so it appears only on the global
@@ -347,11 +412,28 @@ def _spawn_run(args: argparse.Namespace, base: str) -> None:
                 file=sys.stderr,
             )
         if status.get("done"):
-            if status.get("error"):
-                print(f"Error: {status['error']}", file=sys.stderr)
+            # An empty ``error`` does not mean success: a user-stopped run (or a
+            # parent turn that ended) carries ``outcome: "stopped"`` with no
+            # error, the same shape ``_spawn_done_status`` reads for ``spawn
+            # list``. Exit 0 only for ``completed``, or for a gateway that sends
+            # no ``outcome`` and no error; any other terminal state prints the
+            # partial result and exits non-zero, so ``spawn run '…' && next``
+            # stops.
+            outcome = status.get("outcome")
+            error = status.get("error")
+            if outcome == "completed" or (outcome is None and not error):
+                print(status.get("result", ""))
+                return
+            if outcome == "stopped":
+                print(status.get("result", ""))
+                print("Stopped before completion.", file=sys.stderr)
                 sys.exit(1)
-            print(status.get("result", ""))
-            return
+            if error:
+                print(f"Error: {error}", file=sys.stderr)
+            else:
+                print(f"Error: run ended {outcome}", file=sys.stderr)
+            sys.exit(1)
+        _time.sleep(max(0.0, _SPAWN_WAIT_SECS - (_time.monotonic() - asked)))
 
 
 def _artifact(args: argparse.Namespace) -> None:
@@ -377,11 +459,40 @@ def _artifact(args: argparse.Namespace) -> None:
             return {"error": f"gateway ownership not verified: {exc}"}
         except urllib.error.HTTPError as exc:
             try:
-                return {"error": json.loads(exc.read()).get("error", str(exc))}
+                return {"error": _refusal_text(json.loads(exc.read()), str(exc))}
             except Exception:
                 return {"error": str(exc)}
         except Exception as exc:
-            return {"error": str(exc)}
+            # A timeout means the gateway may have taken the request and still be
+            # working: it is up but busy. A write may land after this client gives
+            # up, so its line asks for a check, not a re-run. Imported in-function
+            # for the cli_commands facade, as in `spawn list`.
+            from kiro_crew.loopback_http import deadline_expired
+
+            if isinstance(getattr(exc, "reason", exc), ConnectionRefusedError):
+                return {"error": f"gateway not running (cannot reach dashboard on port {port})"}
+            if not deadline_expired(exc):
+                return {"error": str(exc)}
+            busy = f"gateway on port {port} is up but did not answer in time (busy)"
+            if method == "GET":
+                return {"error": f"{busy}; try again in a moment"}
+            return {
+                "error": f"{busy}; the change may have been applied -- "
+                "check `kirocrew artifact list` before re-running"
+            }
+
+    def _read_stdin() -> str:
+        # Text-mode stdin decodes in the console code page (cp1252 on Windows):
+        # switch it to strict UTF-8, like --content-file, keeping its newline
+        # handling. A stream that cannot be reconfigured is read as it is.
+        reconfigure = getattr(sys.stdin, "reconfigure", None)
+        try:
+            if reconfigure is not None:
+                reconfigure(encoding="utf-8", errors="strict")
+            return sys.stdin.read()
+        except UnicodeDecodeError:
+            print("Error: could not read stdin: not UTF-8 text", file=sys.stderr)
+            sys.exit(1)
 
     def _read_content(args: argparse.Namespace) -> str:
         if getattr(args, "content_file", None):
@@ -411,7 +522,7 @@ def _artifact(args: argparse.Namespace) -> None:
         if getattr(args, "content", None):
             return args.content
         if not sys.stdin.isatty():
-            return sys.stdin.read()
+            return _read_stdin()
         print(
             "Error: provide --content, --content-file, or pipe content via stdin", file=sys.stderr
         )
@@ -477,10 +588,62 @@ def _artifact(args: argparse.Namespace) -> None:
         path = f"/api/artifacts/{seg}"
         if version is not None:
             path = f"/api/artifacts/{seg}/versions/{int(version)}"
+        docx_arg = getattr(args, "docx", None)
+        xlsx_arg = getattr(args, "xlsx", None)
+        out_arg = docx_arg if docx_arg is not None else xlsx_arg
+        noun = "Word file" if docx_arg is not None else "spreadsheet file"
+        shown = ""
+        if out_arg is not None:  # an empty name is refused below, never swallowed
+            shown = safe_terminal_line(Path(out_arg).name) or "an empty name"
+            try:
+                target = Path(out_arg).expanduser()
+                refused = not target.name or is_sensitive_path(str(target.resolve()))
+            except (OSError, RuntimeError, ValueError):
+                refused = True
+            if refused:
+                print(f"Error: cannot write a {noun} to {shown}", file=sys.stderr)
+                sys.exit(1)
         d = _request("GET", path)
         if d.get("error"):
             print(f"Error: {d['error']}", file=sys.stderr)
             sys.exit(1)
+        if out_arg is not None:
+            kind = str(d.get("kind"))
+            if kind not in ("markdown", "text"):
+                print(
+                    f"Error: a {safe_terminal_line(kind)} artifact cannot be written as a "
+                    f"{noun} (markdown or text only)",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+            from kiro_crew.artifact_docx import DocxTooLarge, write_docx, write_new_file
+            from kiro_crew.artifact_xlsx import NoTables, XlsxTooLarge
+            from kiro_crew.artifact_xlsx import build as build_xlsx
+
+            source = d.get("content")
+            source = source if isinstance(source, str) else ""
+            try:
+                if docx_arg is not None:
+                    write_docx(source, target, kind == "markdown")
+                else:
+                    write_new_file(build_xlsx(source), target)
+            except (DocxTooLarge, XlsxTooLarge):
+                print(f"Error: too large to write as a {noun}", file=sys.stderr)
+                sys.exit(1)
+            except NoTables:
+                print("Error: the artifact has no table to write", file=sys.stderr)
+                sys.exit(1)
+            except FileExistsError:
+                print(f"Error: {shown} already exists; nothing written", file=sys.stderr)
+                sys.exit(1)
+            except (OSError, RuntimeError, ValueError) as exc:  # never str(exc): it quotes a path
+                print(
+                    f"Error: could not write {shown}: {type(exc).__name__}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            print(f"Wrote {shown}")
+            return
         if getattr(args, "meta", False):
             d.pop("content", None)
             print(json.dumps(d, indent=2))
@@ -555,7 +718,7 @@ def _artifact(args: argparse.Namespace) -> None:
         if getattr(args, "content", None) or getattr(args, "content_file", None):
             body["content"] = _read_content(args)
         elif not sys.stdin.isatty():
-            stdin_data = sys.stdin.read()
+            stdin_data = _read_stdin()
             if stdin_data:
                 body["content"] = stdin_data
         if getattr(args, "name", None):

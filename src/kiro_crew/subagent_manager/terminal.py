@@ -357,6 +357,8 @@ class TerminalCoordinator(ManagerComponent):
         then; ``False`` when the claim went to another path, which reports, and
         this task returns without a word (its caller disowns it from
         ``_report_owners`` before releasing it, so its exit latches nothing).
+        A stop of a queued run whose cancel did not land passes one too: it
+        resolves once that cancel is durably settled (``_report_queued_stop``).
 
         The two call sites (reap vs. ``_run``'s ``finally``) differ only in the
         injection-timeout reason string, the log ``source`` prefix, and whether
@@ -459,6 +461,7 @@ class TerminalCoordinator(ManagerComponent):
             {
                 "elapsed": info.elapsed,
                 "credits": info.credits,
+                "cost_usd": info.cost_usd,
                 "error": _redact(info.error) if info.error else None,
                 "stopped": info.user_stopped,
                 "outcome": info.outcome,
@@ -629,9 +632,21 @@ class TerminalCoordinator(ManagerComponent):
             )
             # Kill the parent session's kiro-cli process so the next agent's
             # injection gets a clean provider instead of hitting "Prompt already
-            # in progress" on the stuck one.
+            # in progress" on the stuck one. The cancelled injection has released
+            # any lease it held by now, so a turn still holding the session is the
+            # parent's own, which the injection was only waiting behind: that one
+            # is left running. A permit that release just handed to a queued
+            # claimant names no holder yet, and that claimant gets the clean one.
             try:
-                await self._manager._sessions.reset(info.parent_session_key)
+                if self._manager._sessions.turn_holder(info.parent_session_key) is None:
+                    await self._manager._sessions.reset(info.parent_session_key)
+                else:
+                    logger.info(
+                        "%s: left parent %s running after the injection timeout: "
+                        "its own turn holds the session",
+                        source,
+                        info.parent_session_key,
+                    )
             except Exception:
                 logger.debug(
                     "Failed to reset parent session %s after injection timeout",
@@ -994,6 +1009,10 @@ class TerminalCoordinator(ManagerComponent):
                     # Shutdown the shared provider handle only
                     try:
                         if info._shared_provider:
+                            try:
+                                info._shared_provider.set_keep_transcript(True)
+                            except Exception:
+                                logger.debug("set_keep_transcript failed", exc_info=True)
                             await info._shared_provider.shutdown()
                     except Exception:
                         logger.debug(
@@ -1601,8 +1620,10 @@ class TerminalCoordinator(ManagerComponent):
         info._report_undelivered = True
         try:
             # Lazy: the dashboard layer must not be imported by a core module at
-            # import time.
+            # import time. ``clip_preview`` is imported here because an ``_impl``
+            # runs on the subagent module's globals.
             from kiro_crew.dashboard.chat_utils import dashboard_slot_key
+            from kiro_crew.preview_text import clip_preview
 
             # The failure is queued into a SLOT, so the gate is whether the
             # parent has a tab — true for a channel-born parent whose session
@@ -1613,7 +1634,7 @@ class TerminalCoordinator(ManagerComponent):
                 return
 
             # Build failure message the LLM will see on next turn
-            task_preview = _redact((info.task or "")[:100])
+            task_preview = clip_preview(_redact(info.task or ""), 100)
             result_hint = ""
             if info.result_path:
                 try:
@@ -1628,7 +1649,7 @@ class TerminalCoordinator(ManagerComponent):
                 )
             failure_msg = (
                 f"{SUBAGENT_COMPLETION_PREFIX}\n"
-                f"Agent `{info.id}` ❌ {reason}\n"
+                f"Agent `{info.id}` failed: {reason}\n"
                 f"Task: {task_preview}\n"
                 f"Usage: {format_subagent_usage(info.credits, info.elapsed)}\n"
                 f"{_injection_notice_outcome(info)}{result_hint}"

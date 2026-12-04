@@ -14,7 +14,8 @@ class        becomes
 ===========  =========================================================
 IMAGE        a local path the ACP prompt path inlines as an image block
              (see :mod:`kiro_crew.acp.prompt_blocks`)
-TEXT         redacted, truncated text inlined into the prompt
+TEXT         redacted, truncated text inlined into the prompt; when cut,
+             also the whole redacted text as a temporary ``.txt`` path
 DOCUMENT     text extracted via :mod:`kiro_crew.doc_parser`, then as TEXT
 AUDIO        a local path for the caller to transcribe (opt-in)
 VIDEO        complete temporary file + path metadata for agent tools
@@ -35,6 +36,8 @@ that; this module owns everything after the bytes arrive.
 from __future__ import annotations
 
 import asyncio
+import codecs
+import io
 import logging
 import mimetypes
 import os
@@ -138,7 +141,9 @@ class IngestResult:
     text_blocks: list[str] = field(default_factory=list)
     #: Human-readable reasons an attachment was not ingested. Surface these.
     rejections: list[str] = field(default_factory=list)
-    #: Byte-identical opaque files for agent tools. Caller deletes after the turn.
+    #: Byte-identical opaque files, and the whole redacted text of a TEXT or
+    #: DOCUMENT attachment the prompt cut, for agent tools. Caller deletes after
+    #: the turn.
     file_paths: list[str] = field(default_factory=list)
 
     @property
@@ -279,6 +284,9 @@ _MIME_SUFFIX = {
 #: sync with ``acp.prompt_blocks.IMAGE_MEDIA_TYPES`` by a contract test rather
 #: than an import, so this module's dependency surface stays unchanged.
 _INLINEABLE_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
+#: Public name for readers outside this module: a downloaded file that keeps
+#: one of these suffixes was sniffed as that picture type.
+INLINEABLE_IMAGE_SUFFIXES = _INLINEABLE_IMAGE_SUFFIXES
 
 
 def _audit(source: str, operation: str, outcome: str, name: str, error: str = "") -> None:
@@ -316,33 +324,108 @@ async def _fetch(download: DownloadFn, url: str, suffix: str) -> str:
     try:
         await download(url, dest)
     except BaseException:
-        try:
-            os.unlink(dest)
-        except OSError:
-            pass
+        unlink_temp(dest)
         raise
     return dest
 
 
-def _read_text_file(path: str, limit: int) -> str:
-    """Read a text attachment and redact+truncate it (blocking; call offloaded)."""
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
-        return _clean_text(fh.read(), limit)
+def _read_text_file(path: str, limit: int) -> tuple[str, str]:
+    """Read a text attachment and redact+truncate it (blocking; call offloaded).
+
+    A file that starts with a UTF-16 byte-order mark (what Windows PowerShell
+    5.1's ``>`` and ``Out-File`` and Notepad's "Unicode" save) is decoded as
+    UTF-16, any other file as UTF-8, both with ``errors="replace"`` and the
+    newline translation of a text-mode ``open``. A whole leading UTF-8 mark
+    (what Notepad's "UTF-8 with BOM" writes) is skipped; a file that only starts
+    like one is decoded from its first byte, so its bytes are replaced, not
+    dropped. One handle serves the sniff and the read, so the bytes sniffed are
+    the bytes decoded.
+
+    Returns what :func:`_clean_text` returns."""
+    with open(path, "rb") as raw:
+        head = raw.read(3)
+        utf16 = head[:2] in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)
+        raw.seek(3 if head == codecs.BOM_UTF8 else 0)
+        encoding = "utf-16" if utf16 else "utf-8"
+        with io.TextIOWrapper(raw, encoding=encoding, errors="replace") as fh:
+            return _clean_text(fh.read(), limit)
 
 
 def _truncate(content: str, limit: int) -> tuple[str, str]:
     if len(content) > limit:
-        return content[:limit], "\n[… truncated]"
+        return (
+            content[:limit],
+            f"\n[… truncated: {limit} of {len(content)} characters of text shown]",
+        )
     return content, ""
 
 
-def _clean_text(content: str, limit: int) -> str:
+def _clean_text(content: str, limit: int) -> tuple[str, str]:
     """Redact then truncate. Redaction runs FIRST so a secret cannot survive by
-    sitting past the truncation point."""
+    sitting past the truncation point.
+
+    Returns the prompt text and, when it was cut, the whole redacted text for
+    :func:`_hand_over_whole_text` (``""`` when nothing was cut)."""
     content, _ = redact_exfiltration_urls(content)
     content, _ = redact_credentials(content)
     body, tail = _truncate(content, limit)
-    return body + tail
+    return body + tail, content if tail else ""
+
+
+def _write_whole_text(text: str) -> str:
+    """Write *text* to a new temporary ``.txt`` and return its path (blocking;
+    call offloaded).
+
+    The write goes through the descriptor ``mkstemp`` opened with
+    ``O_CREAT|O_EXCL``, so no path another process could swap for a link is
+    ever opened for writing.
+    """
+    fd, path = tempfile.mkstemp(suffix=".txt")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+    except BaseException:
+        unlink_temp(path)
+        raise
+    return path
+
+
+def _delete_unclaimed_copy(write: asyncio.Future[str]) -> None:
+    """Delete the copy a cancelled hand-over's worker went on to make, off the
+    loop unless the executor is gone (the rule :func:`cleanup_offloaded` keeps)."""
+    if write.cancelled() or write.exception() is not None:
+        return
+    try:
+        write.get_loop().run_in_executor(None, cleanup, [write.result()])
+    except RuntimeError:
+        cleanup([write.result()])
+
+
+async def _hand_over_whole_text(out: IngestResult, body: str, whole: str) -> str:
+    """Give the agent's tools the whole text of an attachment the prompt cut.
+
+    The copy is *whole*, the REDACTED text, so it hides exactly what the inline
+    part hides, in a new ``.txt``, which no image sink claims and every read
+    tool opens (a PDF's copy is its extracted text), owned by *out* like an
+    opaque file. The raw download is never kept: the caller's ``finally``
+    deletes it like any text attachment. Returns the block body; any failure
+    leaves it with its size marker alone, never a lost attachment.
+    """
+    if not whole:
+        return body
+    try:
+        write = asyncio.get_running_loop().run_in_executor(None, _write_whole_text, whole)
+        # Shielded: a cancel cannot stop the worker, so the copy it still makes
+        # is deleted when it lands instead of outliving the turn unowned.
+        kept = await asyncio.shield(write)
+    except asyncio.CancelledError:
+        write.add_done_callback(_delete_unclaimed_copy)
+        raise
+    except Exception:
+        logger.warning("could not keep the whole text of a cut attachment", exc_info=True)
+        return body
+    out.file_paths.append(kept)
+    return f"{body}\n[Its whole text is in {kept} until this turn ends]"
 
 
 async def ingest_attachments(
@@ -447,7 +530,7 @@ async def ingest_attachments(
 
             try:
                 # Authoritative size check: metadata may have lied or been absent.
-                actual = os.path.getsize(dest)
+                actual = await asyncio.to_thread(os.path.getsize, dest)
                 if actual > cap:
                     out.rejections.append(
                         f"[Attachment {att.name} ({actual} bytes) — too large, limit {cap}]"
@@ -538,7 +621,10 @@ async def ingest_attachments(
                     # this reads file CONTENT (up to max_text_bytes) on the gateway
                     # event loop. Leaving plain text inline while offloading PDF
                     # parsing would be an arbitrary split -- both are blocking reads.
-                    body = await asyncio.to_thread(_read_text_file, dest, lim.max_text_inject)
+                    body, whole = await asyncio.to_thread(
+                        _read_text_file, dest, lim.max_text_inject
+                    )
+                    body = await _hand_over_whole_text(out, body, whole)
                     out.text_blocks.append(f"[File: {att.name}]\n{body}\n[End of file]")
                     _audit(source, f"{source}.attachment_download", "success", att.name)
 
@@ -569,7 +655,10 @@ async def ingest_attachments(
                             "no_text_extracted",
                         )
                         continue
-                    body = _clean_text(raw, lim.max_text_inject)
+                    # A parsed document can yield megabytes of text, so it is
+                    # redacted in a worker thread, as the TEXT branch's is.
+                    body, whole = await asyncio.to_thread(_clean_text, raw, lim.max_text_inject)
+                    body = await _hand_over_whole_text(out, body, whole)
                     out.text_blocks.append(f"[Document: {att.name}]\n{body}\n[End of document]")
                     _audit(source, f"{source}.attachment_download", "success", att.name)
             except Exception:
@@ -579,10 +668,7 @@ async def ingest_attachments(
             finally:
                 # Anything not handed to the caller is deleted here.
                 if dest:
-                    try:
-                        os.unlink(dest)
-                    except OSError:
-                        pass
+                    unlink_temp(dest)
     except BaseException:
         await cleanup_offloaded(out.temp_paths)
         raise
@@ -596,13 +682,30 @@ async def ingest_attachments(
     return out
 
 
+def unlink_temp(path: str) -> None:
+    """Delete one attachment temp file; a refused delete leaves one warning.
+
+    A missing file is silent. Any other ``OSError`` (a Windows scanner holding
+    the file, a read-only folder) leaves the file and logs its error class,
+    ``errno`` and ``winerror`` -- never the path: the file is the user's upload.
+    """
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        logger.warning(
+            "could not delete an attachment temp file: %s errno=%s winerror=%s",
+            type(exc).__name__,
+            exc.errno,
+            getattr(exc, "winerror", None),
+        )
+
+
 def cleanup(paths: list[str]) -> None:
     """Best-effort deletion of temp paths handed back by :func:`ingest_attachments`."""
     for p in paths:
-        try:
-            os.unlink(p)
-        except OSError:
-            pass
+        unlink_temp(p)
 
 
 async def cleanup_offloaded(paths: list[str]) -> None:
@@ -705,12 +808,12 @@ async def transcribe_audio_attachments(result: IngestResult, source: str) -> Ing
 def image_location_note(path: str) -> str:
     """Tell the agent where an inlined image is saved.
 
-    ``build_prompt_blocks`` replaces an inlined image's path with
-    ``[image: <name>]``, so the model sees the picture but not where the file
-    is, and its file tools cannot open the original. This note names the folder
-    and the file SEPARATELY: a whole path ending in an image suffix would be
-    rewritten to the marker again, while a folder alone matches no image path.
-    Every messaging channel adds it; the dashboard keeps its prompt unchanged.
+    ``build_prompt_blocks`` keeps an inlined image's path after its
+    ``[image: <name>]`` marker; this note adds that a channel's saved copy lasts
+    only until the turn ends. It names the folder and the file SEPARATELY: a
+    whole path ending in an image suffix would be rewritten to the marker again,
+    while a folder alone matches no image path. Every messaging channel adds it;
+    a dashboard turn needs none, since the path the user wrote stays.
     """
     folder, name = os.path.split(path)
     return (
@@ -722,7 +825,7 @@ def image_location_note(path: str) -> str:
 def append_attachment_context(text: str, result: IngestResult) -> str:
     """Append prompt-ready attachment material to the user's message text.
 
-    Image and opaque-file paths are appended as bare lines. The ACP encoder
+    Image, opaque-file and whole-text paths are appended as bare lines. The ACP encoder
     inlines recognized image paths as image content blocks; every other path remains
     text for agent file tools. Text, metadata and rejection blocks follow, separated
     by blank lines for prompt readability. Each image also gets an

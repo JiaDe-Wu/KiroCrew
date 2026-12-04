@@ -73,6 +73,7 @@ def test_exchange_writer_writes_answers_off_loop_and_drops_failures() -> None:
 def _channel_turn(renderer: Any, **kw: Any) -> ChannelTurn:
     kw.setdefault("session_key", KEY)
     kw.setdefault("approval_mode", "auto")
+    kw.setdefault("owner", "")
     return ChannelTurn(
         channel_type="weixin",
         conversation_id=CONV,
@@ -155,6 +156,32 @@ class TestDriveTurn:
         )
         asyncio.run(drive_turn(turn, sessions=sessions, ctx_builder=RecordingCtxBuilder()))
         assert provider.prompts == [] and sessions.count("begin_turn") == 0
+        assert renderer.shown == [] and renderer.closed == 0 and persisted == []
+        assert sessions.count("release") == 1 and sessions.held == 0
+
+    def test_a_sender_refused_inside_the_provider_gets_no_prompt_or_reply(self) -> None:
+        admitted = [True]
+
+        class _Reloading(ScriptedProvider):
+            async def stream(self, message: str, *, prompt_gate: Any = None) -> Any:
+                # Revoked while the provider awaits its pending MCP change.
+                admitted[0] = False
+                if prompt_gate is not None:
+                    prompt_gate()
+                async for event in super().stream(message):
+                    yield event
+
+        provider = _Reloading(answer())
+        sessions = FakeSessions(provider)
+        renderer = RecordingRenderer()
+        persisted: list[Any] = []
+        turn = _channel_turn(
+            renderer,
+            still_admitted=lambda: admitted[0],
+            persist=lambda u, r, n: persisted.append((u, r, n)),
+        )
+        asyncio.run(drive_turn(turn, sessions=sessions, ctx_builder=RecordingCtxBuilder()))
+        assert provider.prompts == [] and sessions.count("begin_turn") == 1
         assert renderer.shown == [] and renderer.closed == 0 and persisted == []
         assert sessions.count("release") == 1 and sessions.held == 0
 

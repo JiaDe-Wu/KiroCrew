@@ -14,6 +14,7 @@ calls here.
 from __future__ import annotations
 
 import filecmp
+import functools
 import os
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from kiro_crew.snapshot_archive import _safe_name
 from kiro_crew.snapshot_components import (
     _CONFIG_SETTINGS_DOCUMENTS,
     _LOCKED_DOCUMENT_TREES,
+    _MERGE_NEVER_INSTALLS_FILES,
     _REPLACE_ONLY_COMPONENTS,
     _WHOLE_TREE_COMPONENTS,
     COMPONENTS,
@@ -31,6 +33,7 @@ from kiro_crew.snapshot_components import (
     UnsafeComponentRoot,
     _facade,
     _want,
+    component_trees,
     safe_tree_root,
 )
 from kiro_crew.snapshot_merge import (
@@ -46,7 +49,11 @@ from kiro_crew.snapshot_merge import (
     _report_unmerged_databases,
     _serialise_with_notification_writes,
 )
-from kiro_crew.snapshot_restore import _install_locked_document, _lock_down_restored
+from kiro_crew.snapshot_restore import (
+    _endorse_restored,
+    _install_locked_document,
+    _lock_down_restored,
+)
 
 
 def _copy_notifications(src_path: Path, dst_path: Path) -> None:
@@ -127,7 +134,8 @@ def _do_merge(
                 print(f"  ↩️  {_core_file_not_installed(mc / 'memory.db')}")
                 memory_ok = False
         else:
-            _merge_memory(snap / "memory.db", mc / "memory.db")
+            # A refused merge imported nothing, so it must not print the success tick.
+            memory_ok = _merge_memory(snap / "memory.db", mc / "memory.db")
         if memory_ok:
             print("  ✅ memory")
 
@@ -200,7 +208,11 @@ def _do_merge(
                 continue
             if d.is_file() and filecmp.cmp(s, d, shallow=False):
                 continue  # the same bytes: nothing of the bundle's was left behind
-            if f == "config.local.json" and not d.is_file():
+            if f in COMPONENTS["config"].host_local:
+                # This host's own runtime state, never installed, even when missing here.
+                # Not a setting, so not reported as one kept (the old silent skip).
+                continue
+            if f in _MERGE_NEVER_INSTALLS_FILES and not d.is_file():
                 # Never installed by a merge: the overlay outranks config.json at load, so
                 # a bundle's copy dropped in raw would set every key it names -- sandbox,
                 # approval, channel tokens -- past the receiving install's own config.json
@@ -222,6 +234,8 @@ def _do_merge(
                     str(s), str(d), skip_existing=True, on_skip=facade._report_skip
                 ):
                     _lock_down_restored(d, "config")
+                    # The owner's restore takes effect, not held as pending.
+                    _endorse_restored(d, functools.partial(Path.read_bytes, s))
                     print(f"  {f}: restored (was missing)")
                 continue
             if f not in _CONFIG_SETTINGS_DOCUMENTS:
@@ -283,7 +297,9 @@ def _do_merge(
         print("  ✅ security")
 
     for comp in _WHOLE_TREE_COMPONENTS:
-        if not _want(components, comp):
+        # A component with no trees this run (`named-workspaces` in a bundle without it)
+        # has nothing to merge and reports nothing.
+        if not _want(components, comp) or not component_trees(comp):
             continue
         if comp in _REPLACE_ONLY_COMPONENTS:
             # Named, not passed over in silence, and BEFORE the tick below so a component
@@ -293,7 +309,7 @@ def _do_merge(
                 "the tree whole and keeps the previous one in the pre-restore backup."
             )
             continue
-        for dirname in COMPONENTS[comp].trees:
+        for dirname in component_trees(comp):
             sd = snap / dirname
             if dirname in _LOCKED_DOCUMENT_TREES:
                 if (snap / _LOCKED_DOCUMENT_TREES[dirname]).is_file():

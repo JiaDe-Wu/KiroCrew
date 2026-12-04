@@ -4,8 +4,7 @@
 activity and hands the ``TeamsInbound`` (carrying ``conversation_id`` +
 ``service_url``) to :meth:`TeamsDispatcher.handle_message`:
 
-    command intercept (COMMAND_SPEC: /new /compact /stop /yolo /link /unlink
-                       /dashboard /help,
+    command intercept (every COMMAND_SPEC row in ``teams/commands.py``,
                        plus the /queue and /steer per-message directives)
     -> mid-turn routing: steer the running turn, or queue it behind a single
        in-place receipt bubble and drain the burst as ONE combined turn
@@ -36,18 +35,24 @@ import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
-from kiro_crew.agent_switch_command import ChannelAgentPicks, handle_channel_agent_command
+from kiro_crew.agent_switch_command import (
+    ChannelAgentPicks,
+    LiveDefaultAgent,
+    handle_channel_agent_command,
+)
 from kiro_crew.config import live
 from kiro_crew.config.sections import _normalize_threshold_pair
-from kiro_crew.history import mint_row_mid
+from kiro_crew.history import _redact_at_write_boundary, mint_row_mid
 from kiro_crew.messaging.attachments import IngestLimits
 from kiro_crew.messaging.attachments import cleanup as cleanup_attachments
 from kiro_crew.messaging.commands import (
+    COMPACT_ACCOUNT_CHANGED_TEXT,
     YOLO_PHRASING_MARKDOWN,
     compact_unsupported_backend,
     compact_unsupported_reply,
     context_recycle_warning,
     format_ttl,
+    is_channel_owner,
     parse_dashboard_ttl,
     recycle_backend,
     recycle_warning_should_send,
@@ -130,7 +135,7 @@ from kiro_crew.teams.session_resume import (
 from kiro_crew.teams.transport import TEAMS_CAPABILITIES, allowed_emails_from_config
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Sequence
 
     from kiro_crew.config.loader import KiroCrewConfig
     from kiro_crew.context import ContextBuilder
@@ -140,12 +145,6 @@ if TYPE_CHECKING:
     from kiro_crew.teams.transport import TeamsTransport
 
 logger = logging.getLogger(__name__)
-
-# Canonical kiro-cli agent fallback so Teams sessions load kirocrew-core
-# (spawn_run etc.) instead of kiro-cli's bare built-in default when neither an
-# explicit override nor agent.default_agent is configured. Mirrors the Slack /
-# Telegram / WeCom / Webex paths' _DEFAULT_KIROCREW_AGENT.
-_DEFAULT_KIROCREW_AGENT = "kirocrew"
 
 # Keep a collapsed drain within the shared ingest layer's per-turn file cap, so a
 # burst of uploads is answered across turns instead of having its surplus refused.
@@ -385,7 +384,8 @@ class TeamsDispatcher:
         # construction cycle forbids doing it here); the config applier pushes
         # the reloaded allow-list at it.
         self.transport: "TeamsTransport | None" = None
-        self._conv = ConversationState(seed_fn=self._seed_gen)
+        self._default_agent = LiveDefaultAgent()
+        self._conv = ConversationState(seed_fn=self._seed_gen, bucket_fn=self._resolve_agent)
         # Per-person agent picked with /agent, keyed like _conv (the sender
         # identity), because the agent is part of the session key.
         self._agent_picks: ChannelAgentPicks[str] = ChannelAgentPicks()
@@ -487,11 +487,6 @@ class TeamsDispatcher:
         its model-written label into a session that never asked the question.
         """
         assert self.client is not None, "TeamsDispatcher.client must be set"
-        # Inbound channels-governance gate (off-loop) — recheck per message so a
-        # host-profile deny added after connect stops dispatch without a restart
-        # (the startup gate only blocks CONNECTING). Silently drop on deny.
-        if not await inbound_permitted("teams"):
-            return
         # The ONE reader of the identity in this module. Re-deriving it with a fixed
         # preference order is what made a turn key on the UPN while a card click keyed on
         # the object id, for a user the allow-list authorized by object id: the approval
@@ -528,6 +523,24 @@ class TeamsDispatcher:
             restricted=_refused_turn_restricted,
         ):
             return
+        # A FILE-bearing message is never a command. Teams puts the caption in
+        # ``text``, so "/stop here is the log" would otherwise cancel the turn AND
+        # discard the file; and a caption is prose the user wrote about the upload,
+        # not an instruction to this dispatcher. Discord and Telegram draw the line
+        # in the same place. The body echo is not a file (see ``files`` above). A
+        # card click is not a command either, whatever text rides along with it.
+        cmd = (
+            parse_command(text)
+            if (interpret_commands and not files and not inbound.is_card_action)
+            else None
+        )
+        # Inbound channels-governance gate (off-loop) — recheck per message so a
+        # host-profile deny added after connect stops dispatch without a restart
+        # (the startup gate only blocks CONNECTING). Silently drop on deny. Only
+        # a message this dispatcher acts on as /stop claims the pure-cancel
+        # exemption, so a halt stays reachable on a denied channel.
+        if not await inbound_permitted("teams", text=text if cmd == "stop" else ""):
+            return
         logger.info(
             "Teams inbound from %s: %d chars",
             email[:3] + "***" if email else "?",
@@ -542,12 +555,6 @@ class TeamsDispatcher:
             return
 
         override_mode: str | None = None
-        # A FILE-bearing message is never a command. Teams puts the caption in
-        # ``text``, so "/stop here is the log" would otherwise cancel the turn AND
-        # discard the file; and a caption is prose the user wrote about the upload,
-        # not an instruction to this dispatcher. Discord and Telegram draw the line
-        # in the same place. The body echo is not a file (see ``files`` above).
-        cmd = parse_command(text) if (interpret_commands and not files) else None
         # Resume routing runs BEFORE the intercept, and its answer is used by the
         # commands below. `/compact` and `/stop` act on the RESOLVED session, so after a
         # binding was destroyed they would compact or cancel the native Teams session
@@ -652,7 +659,17 @@ class TeamsDispatcher:
                     drain=drain,
                 )
                 return
-            await self._handle_busy(inbound, session_key, text, override_mode)
+            # A fallback re-entry keeps this call's flags, so a drained "/new"
+            # that finds the lease free again still reaches the model as text.
+            await self._handle_busy(
+                inbound,
+                session_key,
+                text,
+                override_mode,
+                rerun=lambda: self.handle_message(
+                    inbound, interpret_commands=interpret_commands, drain=drain
+                ),
+            )
             return
 
         await self._run_admitted(
@@ -689,9 +706,11 @@ class TeamsDispatcher:
         # the frame that awaits the turn reading the temp files is the one that unlinks
         # them.
         temp_paths: list[str] = []
+        images: list[str] = []
         if inbound.attachments and TEAMS_CAPABILITIES.files_inbound:
             result = await process_teams_attachments(self.client, inbound.attachments)
             temp_paths = list(result.temp_paths)
+            images = list(result.image_paths)
             text = append_attachment_context(text, result)
         try:
             await self._run_turn(
@@ -702,6 +721,7 @@ class TeamsDispatcher:
                 drain=drain,
                 resumed_key=resumed_key,
                 option_session_key=option_session_key,
+                images=images,
             )
         finally:
             if temp_paths:
@@ -719,6 +739,7 @@ class TeamsDispatcher:
         drain: bool,
         resumed_key: str | None = None,
         option_session_key: str | None = None,
+        images: Sequence[str] = (),
     ) -> None:
         """Rotate, build the renderer, drive one turn, then drain what arrived."""
         assert self.client is not None
@@ -765,11 +786,6 @@ class TeamsDispatcher:
             decider=decider,
         )
 
-        # The turn skeleton lives once in messaging.dispatch; only the Teams pieces
-        # are injected. ChannelTurn.conversation_id is the SESSION-attribution id
-        # (``teams:{email}``), not ``inbound.conversation_id`` -- the platform id the
-        # renderer replies into. Passing the platform id would repoint every existing
-        # Teams session.
         # Surface a new channel session in the dashboard now rather than at the ~30s
         # reconciler. Imported lazily: dashboard boot imports channel packages.
         async def _surface_new_session() -> None:
@@ -782,12 +798,26 @@ class TeamsDispatcher:
         # on a conversation's first turn.
         self._bind_origin_mirror(session_key, inbound)
 
-        self._active_renderers[session_key] = renderer
+        # Only an EMPTY slot here; the turn takes the slot once it holds its session
+        # (``_bind_provider``), so a message admitted mid-turn cannot steal it.
+        self._active_renderers.setdefault(session_key, renderer)
+        bound = False
+
+        def _bind_provider(provider: Any) -> None:
+            nonlocal bound
+            bound = True
+            self._active_renderers[session_key] = renderer
+            renderer.authorize_scratch_root(str(getattr(provider, "work_scratch_dir", None) or ""))
+
+        # The turn skeleton lives once in messaging.dispatch; only the Teams pieces
+        # are injected.
         try:
             await drive_turn(
                 ChannelTurn(
                     start_priority=person_priority(inbound.person_origin),
                     channel_type="teams",
+                    # The token ``/stop`` and the queue name this sender by.
+                    owner=_entry_owner(inbound),
                     session_key=session_key,
                     inbound_route=inbound_route,
                     inbound_restricted=session_restricted,
@@ -798,9 +828,14 @@ class TeamsDispatcher:
                     directive_consumer=build_directive_consumer(
                         session_key=session_key, sessions=self.sessions, dispatcher=self
                     ),
+                    # The SESSION-attribution id, not ``inbound.conversation_id``
+                    # (the platform id the renderer replies into), which would
+                    # repoint every existing Teams session.
                     conversation_id=f"teams:{email}",
                     agent=agent,
                     user_text=text,
+                    # A chip's label goes as written: no quick prompt expands from it.
+                    quick_prompts=option_session_key is None,
                     renderer=renderer,
                     approval_mode=self.approval_mode,
                     decider=decider,
@@ -816,16 +851,14 @@ class TeamsDispatcher:
                         None
                         if session_restricted
                         else lambda user_text, reply, is_new: self._persist_turn(
-                            session_key, user_text, reply, is_new, agent
+                            session_key, user_text, reply, is_new, agent, images
                         )
                     ),
                     notice=lambda sk, provider: self._maybe_notice(inbound, sk, provider),
                     # The runtime's own `$KIROCREW_SCRATCH`, where the agent is
                     # told to stage screenshots, admitted beside the cwd root.
                     # Only the live provider knows it, so it is bound here.
-                    bind_provider=lambda p: renderer.authorize_scratch_root(
-                        str(getattr(p, "work_scratch_dir", None) or "")
-                    ),
+                    bind_provider=_bind_provider,
                     audit_caller=f"teams:{email}",
                     after_persist=_surface_new_session,
                 ),
@@ -840,12 +873,26 @@ class TeamsDispatcher:
             decider.discard_reservations()
             # A Trust click is granted by the decider the moment it resolves, so
             # the rest of THIS turn stops prompting. Nothing to promote here.
+            #
             # A renderer that posted [OPTIONS:] chips must OUTLIVE its turn: the chips
             # are tapped after on_done, and without the renderer every tap reads as
             # stale. Bounded: one renderer per session, replaced by the next turn.
-            # An approval card resolves while the turn still waits on the decider.
-            if not renderer.has_pending_choices:
-                self._active_renderers.pop(session_key, None)
+            # (An approval card resolves while the turn still waits on the decider.)
+            # Identity-checked: a second message admitted before this turn acquired
+            # the session publishes its own renderer under the same key.
+            if (
+                not renderer.has_pending_choices
+                and self._active_renderers.get(session_key) is renderer
+            ):
+                del self._active_renderers[session_key]
+            elif (
+                renderer.has_pending_choices
+                and not bound
+                and not self.sessions.is_busy(session_key)
+            ):
+                # A reply that never held the session (an on_message hook answered
+                # it) still owns its chips; no running turn holds the slot.
+                self._active_renderers[session_key] = renderer
 
         # Answer anything that arrived mid-turn. Runs after the semaphore is
         # released so the drained turn can acquire it.
@@ -999,6 +1046,11 @@ class TeamsDispatcher:
         # queue mode, a /queue override, or steer unavailable.
         if not await self._enqueue_with_receipt(session_key, inbound, text):
             await (rerun() if rerun is not None else self.handle_message(inbound))
+        else:
+            # A turn Teams did not start ends without draining this queue.
+            drain_when_free(
+                channel=_CHANNEL, session_key=session_key, is_busy=self.sessions.is_busy
+            )
 
     # ── Adaptive Card clicks ───────────────────────────────────────────────
 
@@ -1042,6 +1094,9 @@ class TeamsDispatcher:
         candidates = self._click_session_keys(inbound, identity)
         if payload["kc"] == KIND_APPROVAL:
             decision = payload["decision"]
+            if not self._is_owner(inbound):
+                # Only the owner approves a tool; anyone else's press is a Deny.
+                decision = DECISION_DENY
             approved = decision in (DECISION_APPROVE, DECISION_TRUST)
             # At most one candidate can hold this (rid, nonce) pair, so trying them in
             # order resolves exactly the prompt that is waiting and no other.
@@ -1095,6 +1150,7 @@ class TeamsDispatcher:
                     "on",
                     source="teams_card",
                     caller=identity or "unknown",
+                    caller_is_owner=self._is_owner(inbound),
                     phrasing=YOLO_PHRASING_MARKDOWN,
                 )
                 await self._reply(inbound, grant)
@@ -1120,7 +1176,7 @@ class TeamsDispatcher:
             )
             return
         # An option chip: resolve the label from what this turn actually offered,
-        # then run it as an ordinary turn -- the same thing typing it would do. Only
+        # then run it as a turn that sends the label to the agent as written. Only
         # the conversation's CURRENT target is looked up, because the label turn runs
         # there: a chip posted before a `/sessions` bind or an `/unlink` is found
         # under no live renderer and reads as stale, unsettled.
@@ -1494,6 +1550,7 @@ class TeamsDispatcher:
             arg,
             source="teams",
             caller=identity or "unknown",
+            caller_is_owner=self._is_owner(inbound),
             phrasing=YOLO_PHRASING_MARKDOWN,
         )
         await self._reply(inbound, reply)
@@ -1518,6 +1575,7 @@ class TeamsDispatcher:
         from kiro_crew.dashboard.token_auth import (
             MAX_SESSION_TTL_SECS,
             generate_token,
+            owner_mint_extra,
             parse_duration,
         )
         from kiro_crew.dashboard.urls import dashboard_origin, parse_dashboard_url
@@ -1527,7 +1585,28 @@ class TeamsDispatcher:
             parse_dashboard_ttl(arg, parse_duration=parse_duration), MAX_SESSION_TTL_SECS
         )
         try:
-            token = generate_token(identity or "teams", ttl_seconds=ttl_secs)
+            # The owner's own link carries the owner's dashboard session, as the
+            # owner's Slack link does: the sender must be the identity the owner
+            # named as theirs (``teams.owner_id``, the KIROCREW_OWNER_ID of this
+            # channel), read live so a removed owner stops at once, and compared
+            # case-insensitively as the allow-list is, against both forms the
+            # activity attests (email and AAD object id): the allow-list may have
+            # admitted the sender on the other one. Being the only allow-listed
+            # identity is NOT that proof. The subject is the one the dashboard's
+            # owner gate admits (its owner id, else ``local-app``), so the link
+            # needs the dashboard attached. Every other link stays under the
+            # sender's own identity, which the owner's chat refuses.
+            owner_id = self._live_cfg().teams.owner_id
+            owner = owner_id.strip().lower() if isinstance(owner_id, str) else ""
+            attested = {f.lower() for f in (inbound.user_email, inbound.aad_object_id) if f}
+            state = getattr(self, "dashboard_state", None)
+            if state is not None and owner and owner in attested:
+                from kiro_crew.shared_crew.owner import DEFAULT_OWNER_SUBJECT
+
+                subject = str(getattr(state, "owner_id", "") or "") or DEFAULT_OWNER_SUBJECT
+                token = generate_token(subject, ttl_seconds=ttl_secs, extra=owner_mint_extra())
+            else:
+                token = generate_token(identity or "teams", ttl_seconds=ttl_secs)
             origin = dashboard_origin(self.cfg.dashboard.url)
             if not origin:
                 # No configured dashboard.url: fall back to the local port, which
@@ -1670,9 +1749,15 @@ class TeamsDispatcher:
 
     # ── Helpers ────────────────────────────────────────────────────────────
 
+    def _configured_agent(self, identity: str | None = None) -> str:
+        """The agent *identity*'s current conversation runs with no ``/agent`` pick."""
+        return self.agent or self._default_agent.for_route(
+            self._conv, identity, self.cfg, self._live_cfg
+        )
+
     def _resolve_agent(self, identity: str | None = None) -> str:
         """The agent *identity*'s conversation runs: its ``/agent`` pick, else the default."""
-        configured = self.agent or self.cfg.agent.default_agent or _DEFAULT_KIROCREW_AGENT
+        configured = self._configured_agent(identity)
         return self._agent_picks.resolve(identity, configured)
 
     async def _handle_agent(
@@ -1697,7 +1782,8 @@ class TeamsDispatcher:
                 email,
                 command_argument(text),
                 conv=self._conv,
-                configured=self._resolve_agent(),
+                configured=self._configured_agent(),
+                running_default=self._configured_agent(email),
                 sessions=self.sessions,
                 session_key=lambda: self._session_key(email),
             ),
@@ -1715,6 +1801,18 @@ class TeamsDispatcher:
         whenever only one form is present.
         """
         return inbound.resolved_identity or inbound.user_email or inbound.aad_object_id
+
+    def _is_owner(self, inbound: "TeamsInbound") -> bool:
+        """Whether the sender may change YOLO and answer approval prompts here.
+
+        ``teams.owner_id`` when it is set, else the only allow-listed identity
+        (:func:`is_channel_owner`), matched on either form Teams attests. Read live.
+        """
+        return is_channel_owner(
+            (inbound.resolved_identity, inbound.user_email, inbound.aad_object_id),
+            owner=getattr(self._live_cfg().teams, "owner_id", ""),
+            allowed=self._allowed_emails,
+        )
 
     async def _reply(self, inbound: "TeamsInbound", body: str) -> bool:
         """Send a command/notice reply into the inbound conversation; did it land?
@@ -1772,17 +1870,27 @@ class TeamsDispatcher:
         reply_text: str,
         is_new: bool,
         agent: str | None = None,
+        images: Sequence[str] = (),
     ) -> None:
-        """Record the turn to conversation_log (dashboard visibility + restart)."""
+        """Record the turn to conversation_log (dashboard visibility + restart).
+
+        *images* are the pictures downloaded for the message: the log keeps a copy
+        with the session, because the turn deletes their temp files when it ends.
+        """
         if self.conv_log is None:
             return
-        self.conv_log.append(session_key, "user", user_text, agent=agent, mid=mint_row_mid())
+        self.conv_log.append(
+            session_key, "user", user_text, agent=agent, mid=mint_row_mid(), ingested_images=images
+        )
         if reply_text:
             self.conv_log.append(
                 session_key, "assistant", reply_text, agent=agent, mid=mint_row_mid()
             )
         if is_new:
-            title = (user_text or "").strip().replace("\n", " ")[:40] or "Teams"
+            title = (
+                _redact_at_write_boundary("user", user_text or "").strip().replace("\n", " ")[:40]
+            )
+            title = title or "Teams"
             self.conv_log.set_title(session_key, title)
 
     async def _maybe_notice(self, inbound: "TeamsInbound", session_key: str, provider: Any) -> None:
@@ -1846,7 +1954,9 @@ class TeamsDispatcher:
         assert self.client is not None
         session_key = resumed_key or self._session_key(self._identity(inbound))
         if not await self.sessions.try_acquire(session_key):
-            if self.sessions.has_session(session_key):
+            if self.sessions.is_retiring(session_key):
+                await self._reply(inbound, f"ℹ️ {COMPACT_ACCOUNT_CHANGED_TEXT}")
+            elif self.sessions.has_session(session_key):
                 await self._reply(
                     inbound,
                     "⏳ Still working on the previous message — try `/compact` again shortly.",

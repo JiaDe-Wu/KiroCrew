@@ -10,6 +10,7 @@ agents directory and resolved, symlinks included, before it is asked.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from kiro_crew.security import is_sensitive_path
@@ -25,10 +26,17 @@ _PSEUDO_FS_ROOTS = ("/proc", "/sys", "/dev")
 #: list widens nothing the sandbox or the tool gate decides.
 _PROMPT_ONLY_HOME_SECRETS = (".config/gh",)
 
+#: The other folders gh keeps ``hosts.yml`` in, named by its environment
+#: (``gh help environment``): ``GH_CONFIG_DIR``, ``$XDG_CONFIG_HOME/gh`` and, on
+#: Windows, ``%APPDATA%\\GitHub CLI``. Each one whose variable holds an absolute
+#: path is fenced like ``~/.config/gh``.
+_GH_CONFIG_ENV = (("GH_CONFIG_DIR", ""), ("XDG_CONFIG_HOME", "gh"), ("APPDATA", "GitHub CLI"))
+
 #: Data-home leaves the prompt read refuses, also outside ``is_sensitive_path``.
 #: The receipt-only HMAC key is ``apps.install_receipt._SECRET_FILE``; the
 #: per-token identity mappings are ``session_token_<sha256>.sig``
-#: (``session_token_sig._sig_path``). Both sit directly in the data home.
+#: (``session_token_sig._sig_path``). The receipt key sits directly in the data home;
+#: every file in the ``session-tokens`` directory under it is refused too.
 _PROMPT_ONLY_DATA_HOME_FILES = ("app_receipt_secret",)
 _SESSION_TOKEN_SIG_PREFIX = "session_token_"
 _SESSION_TOKEN_SIG_SUFFIX = ".sig"
@@ -56,6 +64,12 @@ def _anchors(paths: list[Path]) -> set[str]:
     return out
 
 
+def _gh_config_dirs() -> list[Path]:
+    """The gh config folders :data:`_GH_CONFIG_ENV` names in this environment."""
+    named = ((os.environ.get(var, ""), leaf) for var, leaf in _GH_CONFIG_ENV)
+    return [Path(value, leaf) for value, leaf in named if os.path.isabs(value)]
+
+
 def _data_homes() -> set[str]:
     """The data home as configured and at its default."""
     from kiro_crew.config.paths import CONFIG_DIR_LEAF, KIRO_BASE_DIR_NAME, config_dir
@@ -64,8 +78,14 @@ def _data_homes() -> set[str]:
 
 
 def _is_data_home_secret(folded: str) -> bool:
+    from kiro_crew.session_token_sig import SESSION_TOKEN_DIR
+
     parent, _, name = folded.rpartition("/")
-    if parent not in _data_homes():
+    homes = _data_homes()
+    records_home, _, records_leaf = parent.rpartition("/")
+    if records_leaf == SESSION_TOKEN_DIR and records_home in homes:
+        return True
+    if parent not in homes:
         return False
     if name in _PROMPT_ONLY_DATA_HOME_FILES:
         return True
@@ -78,14 +98,16 @@ def is_unsafe_prompt_path(path: Path) -> bool:
     *path* must already be resolved (``Path.resolve``), so a symlink is judged by
     its target. Blocks the credential and governance locations
     ``is_sensitive_path`` knows (which also re-resolves), the pseudo-filesystems,
-    the prompt-only credential stores in :data:`_PROMPT_ONLY_HOME_SECRETS`, and
-    the data-home receipt key and session-token mappings.
+    the prompt-only credential stores in :data:`_PROMPT_ONLY_HOME_SECRETS` and
+    :data:`_GH_CONFIG_ENV`, and the data-home receipt key and session-token
+    mappings.
     """
     if is_sensitive_path(str(path)):
         return True
     folded = path.as_posix().casefold()
     roots = [Path(r) for r in _PSEUDO_FS_ROOTS]
     roots += [Path.home() / rel for rel in _PROMPT_ONLY_HOME_SECRETS]
+    roots += _gh_config_dirs()
     if any(_under(folded, anchor) for anchor in _anchors(roots)):
         return True
     return _is_data_home_secret(folded)

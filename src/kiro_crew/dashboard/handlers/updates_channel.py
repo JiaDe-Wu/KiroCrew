@@ -25,12 +25,16 @@ from kiro_crew.config.loader import (
     ConfigReadError,
     KiroCrewConfig,
     config_path,
-    overlay_pins,
     update_config_locked,
 )
+from kiro_crew.config.overlay_owners import SOURCE_POLICY, OverlayPin, overlay_pin
 from kiro_crew.dashboard.chat_utils import run_config_write
 from kiro_crew.dashboard.handlers._shared import require_owner_dashboard_request
-from kiro_crew.dashboard.handlers.updates_check import _do_update_check, _invalidate_update_check
+from kiro_crew.dashboard.handlers.updates_check import (
+    _do_update_check,
+    _invalidate_update_check,
+    last_checked_at,
+)
 from kiro_crew.dashboard.handlers.updates_step_up import _audit_update_event
 from kiro_crew.dashboard.handlers.updates_verdict import (
     _display_local_version,
@@ -38,7 +42,7 @@ from kiro_crew.dashboard.handlers.updates_verdict import (
     _update_info,
 )
 from kiro_crew.dashboard.urls import is_loopback
-from kiro_crew.platform.update_layout import detect_install_layout
+from kiro_crew.platform.update_layout import RELEASE_CHANNELS, detect_install_layout
 from kiro_crew.platform.update_layout import release_channel as _release_channel
 from kiro_crew.platform.update_layout import set_release_channel, wheel_update_command
 from kiro_crew.platform.update_provider import resolve_provider
@@ -54,7 +58,7 @@ async def api_update_auto(request: web.Request) -> web.Response:
     try:
         body = await request.json()
     except Exception:
-        return web.json_response({"error": "invalid JSON"}, status=400)
+        return web.json_response({"error": "invalid JSON", "code": "invalid_json"}, status=400)
     if not isinstance(body, dict):
         return web.json_response(
             {"error": "body must be a JSON object", "code": "invalid_json"}, status=400
@@ -74,15 +78,18 @@ async def api_update_auto(request: web.Request) -> web.Response:
     # config.json here would change NOTHING (the overlay deep-merges over it),
     # and a success response would show the switch flipped while the next load
     # snaps it back.
-    if await asyncio.to_thread(overlay_pins, "auto_update"):
+    pin = await asyncio.to_thread(overlay_pin, "auto_update")
+    if pin.pinned:
+        # Each pin field spelled out rather than spread, so the body stays a dict
+        # literal whose ``code`` the error-code contract can read.
+        fields = pin.fields()
         return web.json_response(
             {
-                "error": (
-                    "auto_update is set in config.local.json, which overrides this "
-                    "switch — change or remove it there"
-                ),
+                "error": _overlay_refusal(pin),
                 "code": "auto_update_overlay_owned",
-                "overlay_override": True,
+                "overlay_override": fields["overlay_override"],
+                "overlay_source": fields["overlay_source"],
+                "overlay_policy": fields["overlay_policy"],
             },
             status=409,
         )
@@ -129,7 +136,7 @@ async def api_update_auto(request: web.Request) -> web.Response:
     # deep-merges over the file this endpoint wrote, so reporting ``enabled``
     # would promise a state the next load does not produce.
     cfg = await asyncio.to_thread(KiroCrewConfig.load)
-    overlay_override = await asyncio.to_thread(overlay_pins, "auto_update")
+    pin_fields = (await asyncio.to_thread(overlay_pin, "auto_update")).fields()
     # Any refresh frame invalidates the SPA's config query, so a second open tab
     # stops showing the old switch position instead of waiting for an unrelated
     # frame to arrive. Best-effort by design: the write is already committed, so
@@ -142,23 +149,42 @@ async def api_update_auto(request: web.Request) -> web.Response:
             "ok": True,
             "auto_update": cfg.auto_update,
             "requested": enabled,
-            "overlay_override": overlay_override,
+            **pin_fields,
         }
     )
 
 
+def _overlay_refusal(pin: OverlayPin) -> str:
+    """Why the switch cannot change ``auto_update``, in the words the pin's source needs.
+
+    A policy pin gives no removal advice: its owner writes the entry back, so the
+    detail line it supplied is the remedy.
+    """
+    if pin.source == SOURCE_POLICY and pin.policy is not None:
+        reason = (
+            f"{pin.policy.label} holds auto_update in config.local.json, so this "
+            "switch cannot change it"
+        )
+        return f"{reason}. {pin.policy.detail}" if pin.policy.detail else reason
+    return (
+        "auto_update is set in config.local.json, which overrides this "
+        "switch — change or remove it there"
+    )
+
+
 async def api_update_auto_pin(request: web.Request) -> web.Response:
-    """GET /api/update/auto — whether config.local.json pins ``auto_update``.
+    """GET /api/update/auto: whether config.local.json pins ``auto_update``, and whose pin it is.
 
     The switch reads this when it loads, so a pinned install shows the switch
     held with its note instead of an editable one whose first click is refused
-    (``auto_update_overlay_owned`` above). Read-only and a single file read:
-    the full check (``GET /api/update/check``) carries the same field, but it
-    runs the update check, which a page load must not.
+    (``auto_update_overlay_owned`` above). ``overlay_source`` says whether the
+    entry is the person's own or a policy an edition registered an owner for
+    (:mod:`kiro_crew.config.overlay_owners`), so the note can name the policy
+    instead of advising a removal the edition undoes. Read-only and a single file
+    read: the full check (``GET /api/update/check``) carries the same fields, but
+    it runs the update check, which a page load must not.
     """
-    return web.json_response(
-        {"overlay_override": await asyncio.to_thread(overlay_pins, "auto_update")}
-    )
+    return web.json_response((await asyncio.to_thread(overlay_pin, "auto_update")).fields())
 
 
 def _changelog_path() -> Path | None:
@@ -192,8 +218,19 @@ _changelog_cache: tuple[tuple[str, int, int], str] | None = None
 
 
 def _read_changelog() -> str:
-    """Return CHANGELOG.md's contents, re-reading only when the file changes."""
+    """Return CHANGELOG.md's contents, re-reading only when the file changes.
+
+    Empty in an LTS build. The bundled CHANGELOG.md describes the open-source
+    releases, whose numbers are a separate line from LTS's (open-source 0.2.0 is
+    not LTS 0.2.0), and LTS follows only its own channel. Served to LTS, the
+    release notes listed open-source 0.13.0 ... 0.3.0 as "Newer than yours" and
+    showed open-source 0.2.0's notes as the installed version's.
+    """
+    from kiro_crew.edition import is_lts
+
     global _changelog_cache
+    if is_lts():
+        return ""
     path = _changelog_path()
     if path is None:
         return ""
@@ -244,6 +281,8 @@ async def api_releases(request: web.Request) -> web.Response:
     on the file staying small.
     """
 
+    from kiro_crew.edition import is_lts
+
     def _read_and_parse() -> list[Release]:
         return build_release_list(_read_changelog(), _display_local_version())
 
@@ -253,6 +292,8 @@ async def api_releases(request: web.Request) -> web.Response:
             "current_version": _display_local_version(),
             "releases": [r._asdict() for r in releases],
             "stale": any(r.in_progress for r in releases),
+            # The page names the LTS line in place of notes it has none of.
+            "edition": "lts" if is_lts() else "oss",
         }
     )
 
@@ -273,7 +314,7 @@ async def api_update_channel(request: web.Request) -> web.Response:
     unattended, unconsented version jump.
 
     **Not a governance bypass.** A channel the policy requires (``updates.channel``,
-    or ``stable`` in an enterprise build with no pin; ``update_layout``
+    or ``lts`` in an LTS build, whatever it pins; ``update_layout``
     ``policy_release_channel``) wins on read, so a switch to any other channel is
     refused below with ``locked_by_policy`` rather than stored. When the pins
     define a command provider the endpoint refuses outright — the provider's
@@ -332,12 +373,21 @@ async def api_update_channel(request: web.Request) -> web.Response:
             status=409,
         )
     if layout.is_externally_managed:
+        from kiro_crew.platform import desktop_installer_update as desktop
+
+        # A Windows desktop install follows the channel chosen in the app's
+        # Settings, headless or not, so this endpoint is no second writer of it.
+        error = (
+            desktop.CHANNEL_CHOSEN_IN_APP
+            if layout.kind == desktop.NSIS_DISTRIBUTION
+            else layout.guidance
+        )
         return web.json_response(
-            {"error": layout.guidance, "code": "channel_not_applicable_managed"},
+            {"error": error, "code": "channel_not_applicable_managed"},
             status=409,
         )
 
-    # The policy's channel (stable in an enterprise build with no pin) wins on
+    # The policy's channel (lts in an LTS build, RFC D11) wins on
     # read, so a file write naming another channel would be ignored.
     from kiro_crew.edition_locks import LOCKED_BY_POLICY
     from kiro_crew.platform.update_layout import policy_release_channel
@@ -356,12 +406,26 @@ async def api_update_channel(request: web.Request) -> web.Response:
             status=409,
         )
 
+    normalized = requested.strip().lower()
+    if normalized not in RELEASE_CHANNELS:
+        # Rejected before anything is written, the channel move record included.
+        return web.json_response(
+            {"error": "unknown release channel", "code": "invalid_channel"}, status=400
+        )
     try:
+        # The channel this install came from, recorded BEFORE the file names
+        # another one: a one-click update is for a newer release of the channel an
+        # install came from, and a restart would otherwise forget the move. A
+        # record that cannot be written refuses the switch.
+        from kiro_crew.platform import update_channel_move
+
         # Offloaded: mkdir + write + os.replace are synchronous syscalls, and the
         # data home can be network-backed (NFS/SMB), where even a ten-byte write
         # can stall long enough to freeze the loop and the liveness heartbeat with
         # it. Small does not mean non-blocking.
-        stored = await asyncio.to_thread(set_release_channel, requested)
+        stored = await asyncio.to_thread(
+            update_channel_move.switch_channel, normalized, set_release_channel
+        )
     except ValueError:
         # The allowlist is the whole guard: `channel` becomes a path segment in
         # every feed URL and an argument in a shell command, so an unknown value
@@ -389,8 +453,10 @@ async def api_update_channel(request: web.Request) -> web.Response:
         {
             "ok": True,
             **_update_info,
+            # The re-check's stamp, as on GET /api/update/check.
+            "last_checked_at": last_checked_at(),
             "auto_update": cfg.auto_update,
-            "overlay_override": await asyncio.to_thread(overlay_pins, "auto_update"),
+            **(await asyncio.to_thread(overlay_pin, "auto_update")).fields(),
             # AFTER the spread, deliberately. When a check was already in flight
             # `_do_update_check` returns early and the cache still holds the
             # invalidated ``channel: ""`` / ``update_command: ""``; letting those

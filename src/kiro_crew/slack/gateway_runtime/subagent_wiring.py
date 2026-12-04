@@ -30,6 +30,7 @@ if TYPE_CHECKING:
         SUBAGENT_COMPLETION_PREFIX,
         Any,
         GatewayOrchestrator,
+        HostSpawnDecision,
         LLMEvent,
         SubagentDelivery,
         SubagentEventCoalescer,
@@ -352,24 +353,45 @@ def _init_subagents(self: GatewayOrchestrator) -> None:
         )
         return slot
 
-    _approve_subagent = self._interactive_approval("subagent", slot_resolver=_spawn_slot_resolver)
-    # A SECOND instance of the same callback, differing only in the
+    async def _approve_subagent(
+        event: LLMEvent, parent_session_key: str = ""
+    ) -> bool | HostSpawnDecision:
+        # A running child's tool prompt. An answer given with nobody asked comes
+        # back as the host's, so the parent's crew log does not record it as a
+        # person's. Built per request: a tool request's id is counted per
+        # connection, so two children can ask with the same one at once.
+        causes: list[str] = []
+        approve = self._interactive_approval(
+            "subagent",
+            slot_resolver=_spawn_slot_resolver,
+            on_host_decision=lambda _request_id, cause: causes.append(cause),
+        )
+        approved = await approve(event, parent_session_key)
+        return HostSpawnDecision(approved, causes[0]) if causes else approved
+
+    # The spawn gate's instance of the same callback, differing in the
     # unreachable behaviour. It is a separate closure because the one above is
-    # also wired as ``on_tool_approval``: a mid-run tool prompt has no
-    # terminal path that could report the refusal, so raising there would turn
-    # a recoverable park into a lost turn.
+    # wired as ``on_tool_approval``: a mid-run tool prompt has no terminal path
+    # that could report the refusal, so raising there would turn a recoverable
+    # park into a lost turn. Its answers given with nobody asked are keyed by
+    # the request's unique ``spawn:<id>``.
+    _host_decided: dict[str, str] = {}
     _approve_spawn_gate = self._interactive_approval(
-        "subagent", slot_resolver=_spawn_slot_resolver, raise_when_unreachable=True
+        "subagent",
+        slot_resolver=_spawn_slot_resolver,
+        raise_when_unreachable=True,
+        on_host_decision=_host_decided.__setitem__,
     )
 
     async def _spawn_approve(
         request_id: str, description: str, parent_session_key: str = ""
-    ) -> bool:
+    ) -> bool | HostSpawnDecision:
         # Channel-side delivery FIRST. A spawn parented on
         # a live channel conversation (Telegram, …) is best answered where the
         # human already is, with that channel's own Approve/Deny/Trust
         # keyboard. The seam returns True/False when the channel surfaced the
-        # prompt and got a press; None means no channel hook owns this session,
+        # prompt and got a press, a HostSpawnDecision when the prompt's wait
+        # elapsed unpressed; None means no channel hook owns this session,
         # or the hook could not surface it here — either way, fall through to
         # the unchanged Slack-DM/dashboard gate below (which still raises
         # SpawnApprovalUnreachable when no surface is attached).
@@ -377,7 +399,9 @@ def _init_subagents(self: GatewayOrchestrator) -> None:
         if channel_decision is not None:
             return channel_decision
         event = LLMEvent(kind="permission_request", request_id=request_id, title=description)
-        return await _approve_spawn_gate(event, parent_session_key)
+        approved = await _approve_spawn_gate(event, parent_session_key)
+        cause = _host_decided.pop(request_id, None)
+        return approved if cause is None else HostSpawnDecision(approved, cause)
 
     # Debounced slots push: keep slots[].subagents_running and
     # slots[].subagents_queued live for every
@@ -429,6 +453,17 @@ def _init_subagents(self: GatewayOrchestrator) -> None:
             return
         slot_name = _event_slot(info.parent_session_key)
         base = {"id": info.id, "slot": slot_name}
+        # A nested run's cards draw in the tab its spawn tree started from. Its
+        # parent's queued depth and wave start stay on the parent's own slot, the
+        # one the slot list sums and ``batch_finished`` names. (Type guard: test
+        # doubles pass MagicMock infos.)
+        _root = getattr(info, "root_session_key", "")
+        if (
+            isinstance(_root, str)
+            and _root
+            and etype not in ("subagent_queued", "spawn_batch_started")
+        ):
+            base["slot"] = _event_slot(_root)
         # Batch identity rides every frame when present so the UI can
         # group/aggregate a wave without a lookup table. (Type guard:
         # test doubles pass MagicMock infos.)
@@ -461,7 +496,10 @@ def _init_subagents(self: GatewayOrchestrator) -> None:
                     )
                     slot = None
             if slot:
-                task_preview = redact_and_truncate(info.task or "", 100)
+                # Imported here: this function runs with the gateway's module globals.
+                from kiro_crew.preview_text import clip_preview
+
+                task_preview = clip_preview(redact_and_truncate(info.task or ""), 100)
                 error_text, _ = redact_exfiltration_urls(extra.get("error", "timed out"))
                 error_text, _ = redact_credentials(error_text)
                 # The visible transcript card must state the run's real
@@ -473,11 +511,11 @@ def _init_subagents(self: GatewayOrchestrator) -> None:
                 slot.append(
                     "assistant",
                     f"{SUBAGENT_COMPLETION_PREFIX}\n"
-                    f"Agent `{info.id}` ❌\n"
+                    f"Agent `{info.id}` failed: result delivery failed\n"
                     f"Task: {task_preview}\n\n"
                     f"Usage: {usage}\n\n"
                     f"Error: {error_text}\n"
-                    f"⚠️ Result delivery failed — {outcome_line}",
+                    f"Warning: Result delivery failed — {outcome_line}",
                     "msg msg-a",
                     meta={
                         SUBAGENT_COMPLETION_META_KEY: single_completion_meta(
@@ -525,10 +563,11 @@ def _init_subagents(self: GatewayOrchestrator) -> None:
                     "Injected timeout error for subagent %s into slot %s", info.id, slot_name
                 )
             self.dashboard_state.broadcast_ws(etype, {**base, **extra})
-        elif etype == "subagent_chunk":
-            # Heavy data — only to subscribed clients. At scale (>threshold
-            # active agents) the coalescer absorbs it into the ~1s
-            # subagent_batch_chunks frame instead of a per-event frame.
+        elif etype in ("subagent_chunk", "subagent_thinking"):
+            # Heavy data (the agent's text, or its reasoning) — only to
+            # subscribed clients. At scale (>threshold active agents) the
+            # coalescer absorbs it into the ~1s subagent_batch_chunks frame
+            # instead of a per-event frame.
             if self._subagent_coalescer().handle(etype, {**base, **extra}):
                 return
             self.dashboard_state.broadcast_ws_subagent_subscribers(etype, {**base, **extra})

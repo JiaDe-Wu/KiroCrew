@@ -23,7 +23,7 @@ import { Btn } from '../components/ui'
 import { activeElementIsEditable, isEditableTarget } from '../utils/editableTarget'
 import { useFrameLinkBridge } from '../hooks/useFrameLinkBridge'
 import { i18nT } from '../i18n/t'
-import { resolveLinkPreviews, providerFor, type ResolvedLinkPreview } from './linkPreviewRegistry'
+import { resolveLinkPreviews, providerFor, setServedLinkPreviews, type ResolvedLinkPreview } from './linkPreviewRegistry'
 import { withoutQuery } from '../appFrame/hosts'
 import { currentTheme } from '../appFrame/sandboxFrame'
 import { FrameHost, mintFrame, type FailureCause, type FrameHostOptions } from './linkPreviewFrames'
@@ -37,6 +37,9 @@ const FAILED_CARD_HEIGHT = 96
 /** The failure card sits a few pixels from its link: leaving one for the other
  *  crosses that gap, so the card closes only this long after the pointer left both. */
 export const LEAVE_GRACE_MS = 300
+/** Set on `<html>` while the layer listens for hovers with at least one provider:
+ *  the app list has resolved and the pointer listeners are attached. */
+export const LISTENING_ATTR = 'data-link-preview-listening'
 
 /** What the failure card says, by cause. */
 const FAILED_LINE: Record<FailureCause, string> = {
@@ -88,17 +91,26 @@ export function setLinkPreviewMintForTest(mint?: FrameHostOptions['mint']): void
 }
 
 export default function LinkPreviewLayer() {
-  const { data, isError, refetch } = useQuery({
+  const { data, isError, errorUpdateCount, refetch } = useQuery({
     queryKey: ['apps'],
     queryFn: () => (typeof api?.listApps === 'function' ? api.listApps() : []),
     select: selectProviders,
   })
   const providers = data ?? NONE
+  // The list could not be read. A re-read in flight drops `isError`, so the count
+  // of failed reads says the list is still unread until some read succeeds.
+  const unreadable = !providers.length && (isError || (errorUpdateCount > 0 && data === undefined))
   const providersRef = useRef(providers)
   providersRef.current = providers
   // In an effect, not render: a change notifies every rendered message, and
   // notifying other components during this one's render is a React error.
   useEffect(() => { setLinkPreviewTextPatterns(providers) }, [providers])
+  // What this layer will open a card for, so a link's own hover bubble can step
+  // aside; nothing once the layer is gone, since no card opens then.
+  useEffect(() => {
+    setServedLinkPreviews(providers)
+    return () => setServedLinkPreviews(NONE)
+  }, [providers])
   // key -> when its frame last failed, and why
   const failedAt = useRef(new Map<string, { at: number; cause: FailureCause }>())
   // The hover whose card could not be shown: the frame failed to load or the
@@ -179,11 +191,20 @@ export default function LinkPreviewLayer() {
     // The link the latest card belongs to and where it was when the hover began.
     // Kept after the pointer moves on into the card: a scroll only dismisses the
     // card when it moved this link.
-    let watched: { el: HTMLElement; left: number; top: number } | null = null
-    const watch = (el: HTMLElement) => {
+    let watched: { el: HTMLElement; key: string; left: number; top: number } | null = null
+    const watch = (el: HTMLElement, key: string) => {
       const r = el.getBoundingClientRect()
-      watched = { el, left: r.left, top: r.top }
+      watched = { el, key, left: r.left, top: r.top }
     }
+    // True from a hover until its delay runs out: a scroll that moves the link
+    // may still cancel that show.
+    let pending = false
+    // Where the pointer last moved to in this document.
+    let pointer = { x: NaN, y: NaN }
+    // A scroll moved the hovered link out from under a shown card, and the
+    // pointer has not moved since. The pointer-out the browser fires for that
+    // scroll is not the user leaving; the next real move outside the link is.
+    let kept = false
 
     const linkOf = (e: Event) => {
       const path = e.composedPath()
@@ -207,7 +228,16 @@ export default function LinkPreviewLayer() {
       return p ? { a: sp, url: undefined as string | undefined, text: text as string | undefined, p } : null
     }
 
+    const moved = (e: PointerEvent) => Math.abs(e.clientX - pointer.x) >= 1 || Math.abs(e.clientY - pointer.y) >= 1
+
     const onOver = (e: PointerEvent) => {
+      if (kept && current) {
+        // A link the scroll slid under a still pointer is not a hover. A real
+        // move off the kept link is a leave first, so its card gets `leave`.
+        if (!moved(e)) return
+        if (e.composedPath().includes(current.a)) kept = false
+        else endHover()
+      }
       const hit = linkOf(e)
       if (!hit) return
       // Back on a link (its own or another): a close pending from leaving goes.
@@ -222,14 +252,20 @@ export default function LinkPreviewLayer() {
       if (current) host.leave(current.key)
       current = { a: hit.a, key }
       anchorRef.current = { el: hit.a, key, appName: hit.p.appName, link }
-      watch(hit.a)
+      kept = false
+      // No move seen yet (a link slid under a still pointer): this hover's own
+      // spot is the baseline, so a later move still counts.
+      if (Number.isNaN(pointer.x)) pointer = { x: e.clientX, y: e.clientY }
+      watch(hit.a, key)
       window.clearTimeout(timer)
+      pending = true
       // A different link: a failure card for an earlier one goes.
       setNotice(null)
       if (lastFailed !== undefined && Date.now() - lastFailed.at < RETRY_AFTER_MS) {
         // A failed frame is not final, but it is not retried on every hover
         // either: the card says why it failed, and its Retry loads it now.
         timer = window.setTimeout(() => {
+          pending = false
           if (current?.a !== hit.a || !hit.a.isConnected) return
           setNotice({ key, cause: lastFailed.cause, ...spotFor(hit.a), retrying: false })
         }, HOVER_DELAY_MS)
@@ -240,6 +276,7 @@ export default function LinkPreviewLayer() {
       const a = hit.a
       const modifiers = { alt: e.altKey, shift: e.shiftKey, ctrl: e.ctrlKey, meta: e.metaKey }
       timer = window.setTimeout(() => {
+        pending = false
         if (current?.a !== a || !a.isConnected) return
         host.hideUnpinned('other-provider', key)
         const r = a.getBoundingClientRect()
@@ -251,6 +288,8 @@ export default function LinkPreviewLayer() {
     const endHover = () => {
       setNotice(null)
       window.clearTimeout(timer)
+      pending = false
+      kept = false
       if (!current) return
       const key = current.key
       current = null
@@ -258,7 +297,7 @@ export default function LinkPreviewLayer() {
       host.leave(key)
     }
     const onOut = (e: PointerEvent) => {
-      if (!current) return
+      if (!current || kept) return
       const to = e.relatedTarget instanceof Element ? e.relatedTarget.closest('a[href], [data-link-preview-text]') : null
       if (to === current.a) return
       // Into the failure card: the hover goes on, so its Retry can be pressed.
@@ -276,9 +315,24 @@ export default function LinkPreviewLayer() {
       cancelGraceOf(graceRef)
       endHover()
     }
+    // A move inside a card's frame never reaches this document, so a move seen
+    // here is outside every card.
+    const onMove = (e: PointerEvent) => {
+      // While a card is kept, the baseline stays where the pointer was when the
+      // scroll kept it, so many tiny moves still add up to a real one.
+      if (kept && current && !moved(e)) return
+      pointer = { x: e.clientX, y: e.clientY }
+      if (!kept || !current) return
+      if (e.composedPath().includes(current.a)) { kept = false; return }
+      endHover()
+      // The pointer may be resting on a link whose hover was skipped above.
+      onOver(e)
+    }
     const hideAll = (reason: string) => {
       setNotice(null)
       window.clearTimeout(timer)
+      pending = false
+      kept = false
       current = null
       anchorRef.current = null
       watched = null
@@ -286,7 +340,7 @@ export default function LinkPreviewLayer() {
     }
     hideAllRef.current = hideAll
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { hideAll('escape'); return }
+      if (e.key === 'Escape') { if (!e.defaultPrevented) hideAll('escape'); return }
       // A card's own shortcuts (pin, copy): only a plain key, only while the
       // dashboard is not taking text, and only to a card that is showing.
       if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing || e.key.length !== 1) return
@@ -295,16 +349,26 @@ export default function LinkPreviewLayer() {
       if (isEditableTarget(e) || activeElementIsEditable()) return
       host.forwardKey(e)
     }
-    // Scrolling the chat moves the link away from its card. Scrolling inside a
-    // card happens in its frame and never reaches this window. Any other scroll
-    // (the sidebar, a transcript settling after load, a scroll that ends where it
-    // began) leaves the link where it was, and so leaves its card. Only the
-    // latest hover's link is known, so a card from an earlier hover (pinned,
-    // then unpinned) still goes on any scroll.
+    // Scrolling inside a card happens in its frame and never reaches this window.
+    // A scroll that leaves the link where it was (the sidebar, a transcript
+    // settling after load) leaves its card. A scroll that moves the link (the
+    // chat, or a streaming reply pulling it along) cancels a show still in its
+    // delay, but a card already shown stays where it is: it closes when the
+    // pointer moves off, through the usual leave. Only the latest hover's link
+    // is known, so a card from an earlier hover (pinned, then unpinned) still
+    // goes on any scroll.
     const onScroll = () => {
       if (watched && watched.el.isConnected && !host.hasUnpinnedDetached()) {
         const r = watched.el.getBoundingClientRect()
         if (Math.abs(r.left - watched.left) < 1 && Math.abs(r.top - watched.top) < 1) return
+        if (!pending && host.isShown(watched.key)) {
+          // The pointer is still where the link was: what the browser reports
+          // for this scroll is not the user leaving.
+          if (current?.a === watched.el) kept = true
+          // Every other card still hears the scroll; only this one stays.
+          host.hideUnpinned('scroll', watched.key)
+          return
+        }
       }
       hideAll('scroll')
     }
@@ -316,10 +380,16 @@ export default function LinkPreviewLayer() {
 
     doc.addEventListener('pointerover', onOver, true)
     doc.addEventListener('pointerout', onOut, true)
+    doc.addEventListener('pointermove', onMove, true)
     doc.addEventListener('keydown', onKey)
     window.addEventListener('scroll', onScroll, true)
     window.addEventListener('blur', onBlur)
+    // A hover is a pointerover, which fires once as the pointer enters a link; a
+    // pointer already resting on one when these listeners attach is not seen.
+    // The document says when the layer is listening, so a hover can wait for it.
+    doc.documentElement.setAttribute(LISTENING_ATTR, '')
     return () => {
+      doc.documentElement.removeAttribute(LISTENING_ATTR)
       window.clearTimeout(timer)
       cancelGraceOf(graceRef)
       // A card shown through these listeners must not outlive them. Nor may a
@@ -333,6 +403,7 @@ export default function LinkPreviewLayer() {
       closeCardRef.current = () => setNotice(null)
       doc.removeEventListener('pointerover', onOver, true)
       doc.removeEventListener('pointerout', onOut, true)
+      doc.removeEventListener('pointermove', onMove, true)
       doc.removeEventListener('keydown', onKey)
       window.removeEventListener('scroll', onScroll, true)
       window.removeEventListener('blur', onBlur)
@@ -342,7 +413,7 @@ export default function LinkPreviewLayer() {
   // The app list could not be read, so no provider is known. A hover on a chat
   // link says so, and asks for the list again (at most every RETRY_AFTER_MS).
   useEffect(() => {
-    if (!isError || providers.length) return
+    if (!unreadable) return
     let timer: number | undefined
     let over: Element | null = null
     let askedAt = 0
@@ -382,7 +453,7 @@ export default function LinkPreviewLayer() {
       leave()
     }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return
+      if (e.key !== 'Escape' || e.defaultPrevented) return
       over = null
       window.clearTimeout(timer)
       setNotice(null)
@@ -398,8 +469,11 @@ export default function LinkPreviewLayer() {
       cancelGraceOf(graceRef)
       leaveCardRef.current = () => setNotice(null)
       closeCardRef.current = () => setNotice(null)
+      // This effect's close handlers go with it, so the card for an unreadable
+      // list goes too; a provider's failure card (a key) is not its own.
+      setNotice((cur) => (cur && cur.key === '' ? null : cur))
     }
-  }, [isError, providers.length, refetch])
+  }, [unreadable, refetch])
 
   // Retry: dispose the provider's failed frame and load it again for this link.
   // The card stays (its button busy) until the new frame shows a card or fails.

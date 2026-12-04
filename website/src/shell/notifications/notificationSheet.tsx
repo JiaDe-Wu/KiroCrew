@@ -8,6 +8,8 @@ import { useAppSelector, useAppDispatch } from '../../store'
 import { ackNotification } from '../../store/notificationsSlice'
 import { setActiveId } from '../../store/instancesSlice'
 import { useIsMobile } from '../../hooks/useIsMobile'
+import { ESCAPE_PRIORITY, useEscapeLayer } from '../../hooks/useEscapeLayer'
+import { escapeFromAnotherDialog } from '../../components/chat-input/escapeOwners'
 import { useExplorePreview } from '../../hooks/usePreviewFlag'
 import { useAckCronNotesInView } from '../../hooks/useAckCronNotesInView'
 import { useCrewWindow } from '../../pages/chat/crew-window/crewWindowStore'
@@ -237,11 +239,13 @@ export function useNotificationSheet() {
   // local one and hides with it, so a tap there brings the local Crew forward:
   // opening the sheet out of sight would retire the banner and ack the note.
   const crewHidden = useLocalCrewHidden()
+  // A relay tab covers <main> without hiding the local overlay root, so it is read on its own.
+  const relayCovered = useAppSelector(s => s.instances?.relayActive != null)
   const openPanelOn = useCallback((ts: string) => {
-    if (crewHidden) dispatch(setActiveId(null))
+    if (crewHidden || relayCovered) dispatch(setActiveId(null))
     openPanel()
     setSelectedTs(ts)
-  }, [openPanel, crewHidden, dispatch])
+  }, [openPanel, crewHidden, relayCovered, dispatch])
   // Lives with the bell because it reads the bell's notes: a cron run's note is
   // read when the user opens its chat or it arrives while a pane shows that
   // chat (#23564), never behind a remote Crew, while a crew window covers the
@@ -342,27 +346,31 @@ export function useNotificationSheet() {
       if (!(window.getSelection()?.isCollapsed ?? true)) return
       if (isSheetBackgroundPress(target as Element, e)) closePanel()
     }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        if (selectedTs) setSelectedTs(null)
-        // Escape is the keyboard dismissal, so return focus to the trigger.
-        // The pointer paths deliberately do NOT do this: at pointerdown the
-        // click's own focus move hasn't happened yet, so forcing focus here
-        // would steal it from whatever the user just clicked.
-        else { closePanel(); bellRef.current?.focus() }
-      }
-    }
     document.addEventListener('pointerdown', onPointerDown)
     document.addEventListener('pointerup', onPointerUp)
     document.addEventListener('click', onClick)
-    document.addEventListener('keydown', onKey)
     return () => {
       document.removeEventListener('pointerdown', onPointerDown)
       document.removeEventListener('pointerup', onPointerUp)
       document.removeEventListener('click', onClick)
-      document.removeEventListener('keydown', onKey)
     }
-  }, [open, selectedTs, closePanel])
+  }, [open, closePanel])
+
+  // Escape answers through the Escape stack (issue #25202), ranked with the
+  // flyouts as a non-modal sheet: a menu or dialog opened over the sheet closes
+  // first, and one press never also reaches a layer under it.
+  useEscapeLayer(open, e => {
+    if (e.isComposing || escapeFromAnotherDialog(e, popoverRef.current)) return 'yield'
+    // An armed Clear control disarms on its own Escape.
+    if (e.target instanceof Element && e.target.closest('[data-escape-owner]')) return 'yield'
+    if (selectedTs) setSelectedTs(null)
+    // Escape is the keyboard dismissal, so return focus to the trigger.
+    // The pointer paths deliberately do NOT do this: at pointerdown the
+    // click's own focus move hasn't happened yet, so forcing focus here
+    // would steal it from whatever the user just clicked.
+    else { closePanel(); bellRef.current?.focus() }
+    return 'take'
+  }, ESCAPE_PRIORITY.flyout)
 
   // Auto-mark-read when opening a notification's detail -- ONCE per
   // selection. A rejected ack flips the row back to unread
@@ -405,6 +413,8 @@ export function NotificationSheet({ sheet }: { sheet: ReturnType<typeof useNotif
     {(open || closing) && <OverlayPortal>
       <div
         ref={popoverRef}
+        // A relay Crew pane hides under it (lib/relayCrewPanes.ts).
+        data-relay-pane-overlay=""
         // Anchored 48px below the viewport top, which the shell has pushed
         // down by the top inset — top-safe-offset-[48px] adds both.
         //

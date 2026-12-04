@@ -110,8 +110,9 @@ def _reclaim_deleted_member_crew_log(name: str, cfg: KiroCrewConfig) -> None:
     """Remove the crew log of a member the roster does not hold. Never raises.
 
     The crew log is the last thing a deleted member leaves behind. Its config
-    record, its memory store, its avatar and its private template copy all go
-    with the delete; without this the log stays on disk for the life of the
+    record, its avatar and its private template copy all go with the delete
+    (its memory store is kept, for a new crewmate to start from through
+    ``member_memory_adopt``); without this the log stays on disk for the life of the
     installation, with no member to read it for and no other path that collects
     it -- the retention sweep ages SESSION logs from their close entry, and a
     member log has no close to age from.
@@ -158,7 +159,7 @@ async def _remove_goal_check_ins(
     """Remove a deleted crewmate's goal check-in schedules. Never raises.
 
     Each check-in is a gateway-owned job keyed ``goal-<cadence>:<slug>``
-    (``goal_reminder.MANAGED_PREFIXES``) and listed nowhere but its Goals tab,
+    (``goal_reminder.MANAGED_PREFIXES``) and switched nowhere but its Schedules tab,
     so with the crewmate gone nothing would ever turn it off. *cfg* is the config
     captured while the record was still in it, which the slug is resolved from;
     a slug another live crew still derives keeps its schedules. The goal record
@@ -194,40 +195,74 @@ async def _remove_goal_check_ins(
         return None
 
 
-def _reclaim_deleted_member_dashboard_lock(name: str, cfg: KiroCrewConfig) -> None:
-    """Remove the dashboard structure lock of a member the roster does not hold.
+async def _destroy_member_thread_sessions(
+    sessions: Any, name: str, cfg: KiroCrewConfig
+) -> list[str] | None:
+    """Destroy a deleted crewmate's pinned-thread sessions. Never raises.
 
-    The lock lives in ``crew-panels/<slug>.dashboard-lock``, outside the member's own
-    tree, so nothing else in this teardown reaches it. Kept, it would lock a later
-    crewmate that derives the same slug to the deleted one's page.
+    The thread is keyed ``dashboard:member-<slug>`` or, on a private store,
+    ``dashboard:member-<slug>.memory-<store>`` in ``session_map.json``, and nothing
+    else clears that entry: a Fresh start keeps the key and member threads are not
+    listed where a session can be deleted. ``sessions.destroy`` ends a live process
+    for the key and deletes its entry. The slug is resolved from *cfg*, as the goal
+    check-ins are, and a slug another live crew still derives keeps its entries.
+    The V1 key and the current store's key are named outright, so an entry a Fresh
+    start left without a session ID goes too; an earlier store generation that still
+    maps a session is matched on the exact ``.memory-`` boundary, which a sibling
+    slug cannot share, and so is an app's turn session for the Bot
+    (``members.member_app_turn_session_key``: the store's key with the app appended),
+    a turn in flight included.
+
+    Returns the keys destroyed, or ``None`` when the removal failed.
+    """
+    try:
+        from kiro_crew.members import (
+            MEMORY_STORE_SLOT_SUFFIX,
+            member_slug,
+            member_thread_session_alias,
+        )
+
+        slug = member_slug(name, cfg)
+        if await asyncio.to_thread(_member_slug_is_claimed, slug):
+            return []
+        smap = sessions._session_map
+        keys = [member_thread_session_alias(slug)]
+        store = cfg.agents[name].memory_store
+        if store and store != "default":
+            keys.append(member_thread_session_alias(slug, store))
+        prefix = keys[0] + MEMORY_STORE_SLOT_SUFFIX
+        keys += sorted(
+            k for k in smap.mapped_sids_by_key() if k.startswith(prefix) and k not in keys
+        )
+        held = [key for key in keys if smap.has_hint(key)]
+        for key in held:
+            await sessions.destroy(key)
+        return held
+    except Exception:
+        logger.warning(
+            "crew delete: could not remove the thread sessions of %r", name, exc_info=True
+        )
+        return None
+
+
+def _reclaim_deleted_member_page_offer(name: str, cfg: KiroCrewConfig) -> None:
+    """Forget the asked-once page offer of a member the roster does not hold.
+
+    The record lives in ``crew-panels``, outside the member's own tree, so nothing
+    else in this teardown reaches it. Kept, a later crewmate that derives the same
+    slug would never be offered its own page.
 
     Resolved and decided exactly as :func:`_reclaim_deleted_member_crew_log` is: the
     slug from *cfg*, captured while the record still existed, and the removal only
     while :func:`_member_slug_is_claimed` answers no. Call it while holding
-    ``memory_store_namespace_lock`` for the same reason: a live crewmate's lock is
-    the person's decision, and removing it would let that crewmate's agent change
-    the page. Best-effort and never raises, like the rest of the teardown.
+    ``memory_store_namespace_lock``. Best-effort and never raises, like the rest of
+    the teardown.
     """
     try:
-        from kiro_crew.dashboard_templates import structure_lock_removal
+        from kiro_crew.dashboard import page_offer
         from kiro_crew.members import member_slug
 
         slug = member_slug(name, cfg)
-        removed = structure_lock_removal.remove_structure_lock(
-            slug, still_unclaimed=lambda: not _member_slug_is_claimed(slug)
-        )
-    except Exception:
-        logger.warning(
-            "crew delete: could not remove the dashboard lock of %r", name, exc_info=True
-        )
-        return
-    if removed:
-        logger.info("crew delete: removed the dashboard lock of %r", slug)
-    try:
-        from kiro_crew.dashboard import page_offer
-
-        # The asked-once page offer sits beside the lock in ``crew-panels``: kept, a
-        # later crewmate on the same slug would never be offered its own page.
         if not _member_slug_is_claimed(slug):
             page_offer.forget_asked(slug)
     except Exception:
@@ -318,22 +353,31 @@ def _prune_private_copy_outcome(crew: str, bound_template: str) -> str:
 
 
 async def _remove_member_leftovers(
-    name: str, cfg: KiroCrewConfig, bound_template: str, crons: Any, actor: str
+    name: str,
+    cfg: KiroCrewConfig,
+    bound_template: str,
+    crons: Any,
+    actor: str,
+    sessions: Any = None,
 ) -> list[tuple[str, str, str]]:
     """Remove what a deleted crewmate leaves outside its config record. Never raises.
 
     The one teardown both deletes run once the record is gone --
     ``DELETE /api/agents/{name}`` and ``kirocrew agent delete``: the avatar, the
-    goal check-in schedules (skipped when *crons* is ``None``), the git worktrees
-    its workers ran in, and its private template copy. *cfg* is the config
+    goal check-in schedules (skipped when *crons* is ``None``), its pinned
+    thread's sessions and Bot pause records (skipped when *sessions*, the gateway's
+    session manager, is ``None``: only the process that holds the map and the pause
+    state in memory may rewrite them), the git
+    worktrees its workers ran in, and its private template copy. *cfg* is the config
     captured while the record was still in it and *bound_template* the binding
     read inside the delete's critical section, as each step documents.
 
     Every step runs whatever the one before it did. Returns one
     ``(outcome, kind, detail)`` per thing touched: *outcome* is ``"removed"``,
     ``"kept"`` (a worktree :func:`remove_crewmate_worktrees` keeps on purpose) or
-    ``"failed"``; *kind* is ``"avatar"``, ``"goal check-in"``, ``"worktree"`` or
-    ``"private template copy"``; *detail* names the item, empty for a failure.
+    ``"failed"``; *kind* is ``"avatar"``, ``"goal check-in"``, ``"thread session"``,
+    ``"pause"``, ``"worktree"`` or ``"private template copy"``; *detail* names the item,
+    empty for a failure.
     """
     report: list[tuple[str, str, str]] = []
 
@@ -356,6 +400,40 @@ async def _remove_member_leftovers(
         if jobs is None:
             report.append(("failed", "goal check-in", ""))
         report.extend(("removed", "goal check-in", job) for job in jobs or ())
+
+    # A Bot's pause is keyed by its slug-derived thread keys, the ones
+    # :func:`_destroy_member_thread_sessions` names: kept, a Bot re-made under
+    # that slug would start paused.
+    def _pause() -> list[str] | None:
+        from kiro_crew import crew_pause, members
+
+        try:
+            slug = members.member_slug(name, cfg)
+            if _member_slug_is_claimed(slug):
+                return []
+            crew_pause.load()
+            roots = [members.member_slot_key(slug)]
+            store = cfg.agents[name].memory_store
+            if store and store != "default":
+                roots.append(members.member_slot_key(slug, store))
+            prefix = roots[0] + members.MEMORY_STORE_SLOT_SUFFIX
+            roots += [
+                r for r in crew_pause.paused_roots() if r.startswith(prefix) and r not in roots
+            ]
+            return [root for root in roots if crew_pause.forget_root(root)]
+        except Exception:
+            logger.warning("crew delete: could not remove the pause of %r", name, exc_info=True)
+            return None
+
+    if sessions is not None:
+        keys = await _destroy_member_thread_sessions(sessions, name, cfg)
+        if keys is None:
+            report.append(("failed", "thread session", ""))
+        report.extend(("removed", "thread session", key) for key in keys or ())
+        roots = await _drained_to_thread(_pause)
+        if roots is None:
+            report.append(("failed", "pause", ""))
+        report.extend(("removed", "pause", root) for root in roots or ())
     # One with uncommitted changes is kept; its branches and the repositories'
     # own checkouts are never touched.
     # Worktrees sit under the slug, so a slug another live crew still derives
@@ -391,57 +469,50 @@ async def _remove_member_leftovers(
     return report
 
 
-async def api_kirocrew_agent_delete(request: web.Request) -> web.Response:
-    """DELETE /api/agents/{name} — delete a Kiro Crew agent."""
+async def _delete_crew_member(
+    state: Any,
+    name: str,
+    *,
+    expected_member_id: str | None = None,
+    armed: bool = False,
+    expected_source: str | None = None,
+    expected_store: str | None = None,
+    caller: str = "dashboard",
+    source: str = "dashboard",
+) -> str:
+    """Delete crew *name* and remove what it leaves behind: the delete two doors share.
 
-    denied = await _require_owner(request, "agent.delete")
-    if denied is not None:
-        return denied
-    name = agent_route_name(request)
-    if name is None:
-        return invalid_agent_name_response()
+    ``DELETE /api/agents/{name}`` runs it for the owner, and ``ctx.members.retire``
+    (``apps/app_members_sdk.py``) for an app retiring a Bot of its own. *state* is the
+    gateway's dashboard state, or ``None``; *caller* and *source* name who asked in the
+    Security Event Log, and *source* is the teardown's actor. *armed* with
+    *expected_member_id* is the identity guard: the delete commits only while the raw
+    record under *name*, read under the cross-process file lock, still carries that
+    ``member_id``, so a crew re-made under the same name is not erased.
+    *expected_source* and *expected_store* hold the same raw record to its ``source`` and
+    ``memory_store`` too: ``ctx.members.retire`` names both, so a Bot a person made
+    meanwhile on a retired one's kept store, which carries the same ``member_id``, is not
+    erased either. The route passes neither.
+
+    Returns ``"deleted"``, or ``"not_found"``, ``"default_agent"`` or
+    ``"identity_changed"`` with the document untouched.
+    """
     async with _get_config_lock():
         cfg = KiroCrewConfig.load()
         if name not in cfg.agents:
-            return web.json_response({"error": f"Agent '{name}' not found"}, status=404)
+            return "not_found"
         if name == cfg.default_agent:
-            return web.json_response(
-                {"error": f"Cannot delete default agent '{name}'. Change default_agent first."},
-                status=409,
-            )
-        # Card-Undo identity guard: a ``crewmate.create`` Undo carries the
-        # ``member_id`` its create returned, so a crewmate re-made under the same
-        # name is not erased. Enforced inside ``mutate(doc)`` below against the
-        # raw record read under the cross-process file lock, not the in-process
-        # snapshot. Absent for an ordinary delete.
+            return "default_agent"
         from kiro_crew.dashboard.handlers.undo_identity_guard import (
-            REQ_CARD_UNDO_CREWMATE_EXPECT,
             UNDO_IDENTITY_CHANGED_CODE,
-            UNDO_IDENTITY_CHANGED_MESSAGE,
             identity_mismatch,
         )
-
-        _raw_expect = request.get(REQ_CARD_UNDO_CREWMATE_EXPECT)
-        # The parent arms a ``str`` member_id today; tolerate a ``dict`` carrier
-        # (``{"member_id": ...}``) in case a future parent widens the shape — the
-        # middleware stays the parent's concern. An unarmed delete leaves this
-        # ``None`` and the guard adds nothing.
-        if isinstance(_raw_expect, dict):
-            _expect_val = _raw_expect.get("member_id")
-            armed = _expect_val is not None
-            expected_member_id = _expect_val if isinstance(_expect_val, str) else None
-        elif isinstance(_raw_expect, str):
-            armed = True
-            expected_member_id = _raw_expect
-        else:
-            armed = False
-            expected_member_id = None
 
         # A FUNCTION-LOCAL sentinel exception, captured by the nested ``mutate``
         # closure (via a cell, not a module global) so this owner adds no name to
         # the composed handlers namespace. ``mutate`` raises it, which
-        # ``update_config_locked`` propagates before the rename, and the route
-        # catches it to answer 409 — the mismatch never reaches ``_err500``.
+        # ``update_config_locked`` propagates before the rename, and the caller
+        # is told ``identity_changed`` — the mismatch never reaches ``_err500``.
         class _IdentityChanged(Exception):
             pass
 
@@ -469,6 +540,11 @@ async def api_kirocrew_agent_delete(request: web.Request) -> web.Response:
                     live_member_id = raw_id if isinstance(raw_id, str) and raw_id else None
                     if identity_mismatch(expected_member_id or None, live_member_id):
                         raise _IdentityChanged(name)
+                    fields = entry0 if isinstance(entry0, dict) else {}
+                    if expected_source is not None and fields.get("source") != expected_source:
+                        raise _IdentityChanged(name)
+                    if expected_store is not None and fields.get("memory_store") != expected_store:
+                        raise _IdentityChanged(name)
                 agent_section = doc.get("agent")
                 if doc.get("default_agent") == name or (
                     isinstance(agent_section, dict) and agent_section.get("default_agent") == name
@@ -484,6 +560,9 @@ async def api_kirocrew_agent_delete(request: web.Request) -> web.Response:
                             f"memory store {store_name!r} ownership changed concurrently"
                         )
                     retired_store = store_name
+                    from kiro_crew.member_memory_adopt import stamp_former_owner
+
+                    stamp_former_owner(doc, entry, name)
                 # The PERSISTED binding at delete time, read inside the
                 # critical section: it is one half of the corroboration the
                 # private-copy cleanup below needs.
@@ -515,40 +594,33 @@ async def api_kirocrew_agent_delete(request: web.Request) -> web.Response:
             # the config captured while the record was still in it, which is what
             # the slug has to be resolved from.
             _reclaim_deleted_member_crew_log(name, cfg)
-            # The person's dashboard structure lock, under the same hold and on the
-            # same slug: it sits in ``crew-panels``, which no other step here reaches.
-            _reclaim_deleted_member_dashboard_lock(name, cfg)
+            # The asked-once page offer, under the same hold and on the same slug:
+            # it sits in ``crew-panels``, which no other step here reaches.
+            _reclaim_deleted_member_page_offer(name, cfg)
             return retired_store
 
         try:
             retired_store = await _drained_to_thread(_delete_member)
         except _IdentityChanged:
-            # The racing recreate: a replacement crewmate wears the name now, so
-            # the locked mutate aborted the write with the document untouched.
-            # Answer 409 ``changed_since_apply`` (not a 500) — the same outcome
-            # the dashboard renders for every armed-Undo identity mismatch.
             _sel().log_api_access(
-                caller=request.get("user", "dashboard"),
+                caller=caller,
                 operation="agent.delete",
                 outcome="denied",
-                source="dashboard",
+                source=source,
                 resources=f"{name} {UNDO_IDENTITY_CHANGED_CODE}",
             )
-            return web.json_response(
-                {"error": UNDO_IDENTITY_CHANGED_MESSAGE, "code": UNDO_IDENTITY_CHANGED_CODE},
-                status=409,
-            )
+            return "identity_changed"
         if retired_store:
             from kiro_crew.context import release_cached_memory_store
 
             await _drained_to_thread(release_cached_memory_store, retired_store)
-            if (state := request.app.get("state")) is not None:
+            if state is not None:
                 from kiro_crew.dashboard.handlers._shared import release_markdown_memory_store
 
                 await release_markdown_memory_store(state, retired_store)
             from kiro_crew.dashboard.mate_folders import hand_back_home
 
-            await hand_back_home(request.app.get("state"), retired_store)
+            await hand_back_home(state, retired_store)
         # The crew is gone; its picture, goal check-ins, worktrees and private
         # template copy must not outlive it. Inside the same lock so the cleanup
         # cannot run AFTER a concurrent same-name recreation has already
@@ -557,14 +629,79 @@ async def api_kirocrew_agent_delete(request: web.Request) -> web.Response:
         # the crew was bound to, has no reader left once the record is gone --
         # kept, it lists in the Agent Templates tab under a dead crew's name.
         # Best-effort: no step blocks the crew's removal.
-        state = request.app.get("state")
         leftovers = await _remove_member_leftovers(
-            name, cfg, bound_template, getattr(state, "crons", None), "dashboard"
+            name,
+            cfg,
+            bound_template,
+            getattr(state, "crons", None),
+            source,
+            getattr(state, "sessions", None),
         )
         if ("removed", "private template copy", bound_template) in leftovers:
             clear_list_agents_cache()
             if state is not None:
                 state.push_refresh("agents")
+    return "deleted"
+
+
+async def api_kirocrew_agent_delete(request: web.Request) -> web.Response:
+    """DELETE /api/agents/{name} — delete a Kiro Crew agent."""
+
+    denied = await _require_owner(request, "agent.delete")
+    if denied is not None:
+        return denied
+    name = agent_route_name(request)
+    if name is None:
+        return invalid_agent_name_response()
+    # Card-Undo identity guard: a ``crewmate.create`` Undo carries the
+    # ``member_id`` its create returned, so a crewmate re-made under the same
+    # name is not erased. Enforced inside the delete's locked mutation against
+    # the raw record read under the cross-process file lock, not the in-process
+    # snapshot. Absent for an ordinary delete.
+    from kiro_crew.dashboard.handlers.undo_identity_guard import (
+        REQ_CARD_UNDO_CREWMATE_EXPECT,
+        UNDO_IDENTITY_CHANGED_CODE,
+        UNDO_IDENTITY_CHANGED_MESSAGE,
+    )
+
+    _raw_expect = request.get(REQ_CARD_UNDO_CREWMATE_EXPECT)
+    # The parent arms a ``str`` member_id today; tolerate a ``dict`` carrier
+    # (``{"member_id": ...}``) in case a future parent widens the shape — the
+    # middleware stays the parent's concern. An unarmed delete leaves this
+    # ``None`` and the guard adds nothing.
+    if isinstance(_raw_expect, dict):
+        _expect_val = _raw_expect.get("member_id")
+        armed = _expect_val is not None
+        expected_member_id = _expect_val if isinstance(_expect_val, str) else None
+    elif isinstance(_raw_expect, str):
+        armed = True
+        expected_member_id = _raw_expect
+    else:
+        armed = False
+        expected_member_id = None
+    outcome = await _delete_crew_member(
+        request.app.get("state"),
+        name,
+        expected_member_id=expected_member_id,
+        armed=armed,
+        caller=request.get("user", "dashboard"),
+    )
+    if outcome == "not_found":
+        return web.json_response({"error": f"Agent '{name}' not found"}, status=404)
+    if outcome == "default_agent":
+        return web.json_response(
+            {"error": f"Cannot delete default agent '{name}'. Change default_agent first."},
+            status=409,
+        )
+    if outcome == "identity_changed":
+        # The racing recreate: a replacement crewmate wears the name now, so
+        # the locked mutate aborted the write with the document untouched.
+        # Answer 409 ``changed_since_apply`` (not a 500) — the same outcome
+        # the dashboard renders for every armed-Undo identity mismatch.
+        return web.json_response(
+            {"error": UNDO_IDENTITY_CHANGED_MESSAGE, "code": UNDO_IDENTITY_CHANGED_CODE},
+            status=409,
+        )
     # A crew DISAPPEARING is the other half of the same invariant: the captured
     # config still holds the record, so a cron or messaging job still naming the
     # crew would keep resolving its old pin and binding.

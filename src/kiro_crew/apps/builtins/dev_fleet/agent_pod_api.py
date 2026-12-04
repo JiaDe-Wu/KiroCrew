@@ -14,7 +14,10 @@ The gateway process has no such wall: it is the process the sandbox launcher is 
 CHILD of, so it holds the host namespace and the host bus. These routes are the
 gateway doing the systemd part on the agent's behalf. The agent reaches them the
 way it reaches every other tool -- an MCP call over the stdio pipe, then loopback
-HTTP to the gateway -- and no D-Bus passthrough into the sandbox is needed.
+HTTP to the gateway -- and no D-Bus passthrough into the sandbox is needed. The pod
+tools this app declares in ``app.json`` run each verb's ``pod_*_response`` through
+the one gateway route ``agent_tools.py`` registers; the routes below serve the same
+verbs over HTTP.
 
 WHY THESE ROUTES AND NOT THE APP BACKEND'S EXISTING ONES
 --------------------------------------------------------
@@ -148,23 +151,31 @@ def _require_enabled(
 
     @wraps(handler)
     async def _wrapped(request: web.Request) -> web.Response:
-        if not await asyncio.to_thread(host_exec_granted, APP_NAME):
-            return web.json_response(
-                {
-                    "ok": False,
-                    "code": "app_not_enabled",
-                    "error": (
-                        "dev-fleet is not enabled. Turn the Dev Fleet app on in the "
-                        "dashboard App Store before using the pod tools. (If it was "
-                        "enabled before this version, re-enable it once so the "
-                        "host-exec grant is recorded.)"
-                    ),
-                },
-                status=403,
-            )
+        refusal = await enabled_refusal()
+        if refusal is not None:
+            return refusal
         return await handler(request)
 
     return _wrapped
+
+
+async def enabled_refusal() -> web.Response | None:
+    """The 403 :func:`_require_enabled` answers without a host-exec grant, or None."""
+    if await asyncio.to_thread(host_exec_granted, APP_NAME):
+        return None
+    return web.json_response(
+        {
+            "ok": False,
+            "code": "app_not_enabled",
+            "error": (
+                "dev-fleet is not enabled. Turn the Dev Fleet app on in the "
+                "dashboard App Store before using the pod tools. (If it was "
+                "enabled before this version, re-enable it once so the "
+                "host-exec grant is recorded.)"
+            ),
+        },
+        status=403,
+    )
 
 
 def _audit(op: str, target: str, outcome: str, *, error: str = "") -> None:
@@ -235,6 +246,27 @@ def _clean_limits(body: dict[str, Any]) -> tuple[dict[str, str], web.Response | 
             )
         out[key] = raw.strip()
     return out, None
+
+
+def _clean_env(body: dict[str, Any]) -> tuple[dict[str, str], web.Response | None]:
+    """The optional ``env`` overrides (``KEY=VALUE`` strings) from a body, or a 400.
+
+    Checked here with the CLI's own allowlist so a refused key never reaches
+    argv; ``kirocrew pod up --env`` checks the same rules again.
+    """
+    from kiro_crew.pod import env_overrides
+
+    raw = body.get("env")
+    if raw is None or raw == []:
+        return {}, None
+    try:
+        if not isinstance(raw, list):
+            raise env_overrides.EnvOverrideError("'env' must be a list of KEY=VALUE strings")
+        return env_overrides.parse_assignments(raw), None
+    except env_overrides.EnvOverrideError as exc:
+        return {}, web.json_response(
+            {"ok": False, "code": "invalid_env", "error": str(exc)}, status=400
+        )
 
 
 async def _body(request: web.Request) -> tuple[dict[str, Any], web.Response | None]:
@@ -337,24 +369,37 @@ async def handle_pod_up(request: web.Request) -> web.Response:
     ``link_ttl_secs`` and ``session_ttl_secs``: how long the raw token is accepted,
     and how long the session it opens lasts.
 
-    Provisioning is deliberately NOT reachable from here. A cold venv plus an SPA
+    Provisioning is deliberately NOT part of this call. A cold venv plus an SPA
     build is minutes of work, and holding one request -- and one MCP tool call --
     open for that long is a shape that dies to any harness timeout or gateway
-    restart with no way to learn the outcome. The dashboard's Provision button
-    streams the same work under a run id because a browser needs to watch it; an
-    agent has no such channel. Without a built dist the CLI refuses and names the
-    remedy, which is a better answer than a 16-minute call that might not survive.
+    restart with no way to learn the outcome. So it is a run of its own, started by
+    :func:`pod_provision_start_response` and read by
+    :func:`pod_provision_status_response`, as the dashboard's Provision button
+    streams it under a run id. Without a built dist the CLI refuses and names the
+    remedy.
     """
     body, err = await _body(request)
     if err is not None:
         return err
+    return await pod_up_response(body)
+
+
+async def pod_up_response(body: dict[str, Any]) -> web.Response:
+    """What ``POST pod/up`` answers for *body*, past its caller and enablement gates."""
     name, err = _clean_name(body.get("worktree"))
     if err is not None:
         return err
     limits, err = _clean_limits(body)
     if err is not None:
         return err
-    result = await _run_op(functools.partial(_ops()._pod_up, name, **limits))
+    env, err = _clean_env(body)
+    if err is not None:
+        return err
+    if env:
+        limits_and_env: dict[str, Any] = {**limits, "env": env}
+    else:
+        limits_and_env = dict(limits)
+    result = await _run_op(functools.partial(_ops()._pod_up, name, **limits_and_env))
     refusal = _repo_refusal(result)
     if refusal is not None:
         return refusal
@@ -383,6 +428,11 @@ async def handle_pod_restart(request: web.Request) -> web.Response:
     body, err = await _body(request)
     if err is not None:
         return err
+    return await pod_restart_response(body)
+
+
+async def pod_restart_response(body: dict[str, Any]) -> web.Response:
+    """What ``POST pod/restart`` answers for *body*, past its caller and enablement gates."""
     name, err = _clean_name(body.get("worktree"))
     if err is not None:
         return err
@@ -430,6 +480,11 @@ async def handle_pod_down(request: web.Request) -> web.Response:
     body, err = await _body(request)
     if err is not None:
         return err
+    return await pod_down_response(body)
+
+
+async def pod_down_response(body: dict[str, Any]) -> web.Response:
+    """What ``POST pod/down`` answers for *body*, past its caller and enablement gates."""
     name, err = _clean_name(body.get("worktree"))
     if err is not None:
         return err
@@ -454,7 +509,12 @@ async def handle_pod_down(request: web.Request) -> web.Response:
 @_require_enabled
 async def handle_pod_status(request: web.Request) -> web.Response:
     """GET /api/apps/dev-fleet/pod/status?worktree=<name> -- one pod's state."""
-    name, err = _clean_name(request.query.get("worktree"))
+    return await pod_status_response(request.query.get("worktree"))
+
+
+async def pod_status_response(worktree: Any) -> web.Response:
+    """What ``GET pod/status`` answers for *worktree*, past its caller and enablement gates."""
+    name, err = _clean_name(worktree)
     if err is not None:
         return err
     result = await _run_op(functools.partial(_ops()._pod_status, name))
@@ -472,6 +532,11 @@ async def handle_pod_status(request: web.Request) -> web.Response:
 @_require_enabled
 async def handle_pod_list(request: web.Request) -> web.Response:
     """GET /api/apps/dev-fleet/pod/list -- every pod active on this host."""
+    return await pod_list_response()
+
+
+async def pod_list_response() -> web.Response:
+    """What ``GET pod/list`` answers, past its caller and enablement gates."""
     result = await _run_op(_ops()._pod_ls)
     refusal = _repo_refusal(result)
     if refusal is not None:
@@ -481,6 +546,159 @@ async def handle_pod_list(request: web.Request) -> web.Response:
             {"ok": False, "code": "pod_list_failed", "error": _error_text(result)}, status=409
         )
     return web.json_response(result)
+
+
+#: Longest request body ``pod_api`` forwards. A test request is small; the bound
+#: only stops an unbounded string reaching the pod.
+_MAX_POD_API_DATA = 256 * 1024
+
+#: Longest request path ``pod_api`` accepts.
+_MAX_POD_API_PATH = 2048
+
+
+def _pod_api_refusal(code: str, error: str) -> web.Response:
+    return web.json_response({"ok": False, "code": code, "error": error}, status=400)
+
+
+async def pod_api_response(body: dict[str, Any]) -> web.Response:
+    """What a ``pod_api`` call answers for *body*, past its caller and enablement gates.
+
+    The request is ``rt.pod_api``'s: the token is minted in this process and spent
+    on one request over the pod's own socket, and the reply is the status and the
+    scrubbed body. A method other than GET/HEAD needs ``allow_write``, and every
+    call is audited.
+
+    This is not a security boundary, so it refuses no route: ``pod_up`` hands the
+    agent a token for the same pod, which reaches every route. The boundary is
+    the operator turning Dev Fleet on (``app.json``'s description says what that
+    grants).
+    """
+    from kiro_crew.pod import runtime as rt
+
+    name, err = _clean_name(body.get("worktree"))
+    if err is not None:
+        return err
+    method = body.get("method")
+    if not isinstance(method, str) or method.upper() not in rt.API_METHODS:
+        return _pod_api_refusal(
+            "invalid_method", f"'method' must be one of: {', '.join(rt.API_METHODS)}"
+        )
+    method = method.upper()
+    raw_path = body.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip() or len(raw_path) > _MAX_POD_API_PATH:
+        return _pod_api_refusal(
+            "invalid_path", f"'path' must be a non-empty string of at most {_MAX_POD_API_PATH}"
+        )
+    data = body.get("data", "")
+    if data is None:
+        data = ""
+    if not isinstance(data, str) or len(data) > _MAX_POD_API_DATA:
+        return _pod_api_refusal(
+            "invalid_data", f"'data' must be a string of at most {_MAX_POD_API_DATA} characters"
+        )
+    allow_write = body.get("allow_write") is True
+    try:
+        path = rt.api_path(raw_path)
+    except rt.PodError as exc:
+        return _pod_api_refusal("invalid_path", str(exc))
+    target = f"name={name} method={method} path={path.split('?', 1)[0][:200]}"
+    if method not in rt.API_READ_METHODS and not allow_write:
+        _audit("pod_api", target, "denied", error="write without allow_write")
+        return web.json_response(
+            {
+                "ok": False,
+                "code": "pod_api_write_not_allowed",
+                "error": (
+                    f"pod_api sends only {', '.join(rt.API_READ_METHODS)} unless "
+                    "allow_write is true; retry with allow_write: true to send "
+                    f"{method}"
+                ),
+            },
+            status=403,
+        )
+    result = await _run_op(
+        functools.partial(_ops()._pod_api, name, method, path, data, allow_write=allow_write)
+    )
+    refusal = _repo_refusal(result)
+    if refusal is not None:
+        return refusal
+    status = result.get("status")
+    _audit(
+        "pod_api",
+        f"{target} status={status}" + ("" if method in rt.API_READ_METHODS else " write=1"),
+        "granted" if result.get("ok") else "failed",
+        error=str(result.get("error") or ""),
+    )
+    if not result.get("ok"):
+        return web.json_response(
+            {"ok": False, "code": "pod_api_failed", "error": _error_text(result)}, status=409
+        )
+    return web.json_response(
+        {"ok": True, "status": status, "method": method, "path": path, "body": result["body"]}
+    )
+
+
+async def pod_provision_start_response(body: dict[str, Any]) -> web.Response:
+    """Start provisioning a worktree (venv + SPA build) in the background.
+
+    The Dev Fleet page's own Provision run (``worktree_ops._pod_provision``), started
+    here in the gateway and answered at once with its run id: the build takes
+    minutes, longer than one tool call should be held, so its progress is read
+    with :func:`pod_provision_status_response`.
+    """
+    name, err = _clean_name(body.get("worktree"))
+    if err is not None:
+        return err
+    result = await _run_op(functools.partial(_ops()._pod_provision, name))
+    refusal = _repo_refusal(result)
+    if refusal is not None:
+        return refusal
+    _audit(
+        "pod_provision",
+        name,
+        "granted" if result.get("ok") else "failed",
+        error=str(result.get("error") or ""),
+    )
+    if not result.get("ok"):
+        # A run already in flight is named, so the caller can follow it instead.
+        running = result.get("run_id")
+        suffix = f" (run_id: {running})" if isinstance(running, str) else ""
+        return web.json_response(
+            {"ok": False, "code": "pod_provision_failed", "error": _error_text(result) + suffix},
+            status=409,
+        )
+    return web.json_response({"ok": True, "run_id": result["run_id"]})
+
+
+async def pod_provision_status_response(body: dict[str, Any]) -> web.Response:
+    """The state of the provision run *run_id* for *worktree*: running or how it ended.
+
+    Only the run this gateway started for that worktree answers, so a run id from
+    another worktree or another process reads as unknown.
+    """
+    name, err = _clean_name(body.get("worktree"))
+    if err is not None:
+        return err
+    run_id = body.get("run_id")
+    if not isinstance(run_id, str) or not run_id or len(run_id) > 64:
+        return web.json_response(
+            {"ok": False, "code": "invalid_run_id", "error": "'run_id' must name a provision run"},
+            status=400,
+        )
+    snap = await _ops()._pod_provision_status(name, run_id)
+    if snap is None:
+        return web.json_response(
+            {
+                "ok": False,
+                "code": "unknown_run",
+                "error": (
+                    f"no provision run {run_id!r} for {name!r} in this gateway; "
+                    "start one with pod_provision_start"
+                ),
+            },
+            status=404,
+        )
+    return web.json_response({"ok": True, "run_id": run_id, **snap})
 
 
 def register_routes(app: web.Application) -> None:

@@ -187,7 +187,7 @@ def _attested_gateway_tcp_verifier(cfg: PodConfig, name: str, port: int):
 # who connected is never offered it, and neither is a credential mismatch: a live
 # second gateway in the same home produces one without the pod's state being wrong.
 _POD_RECREATE = (
-    "`kirocrew pod down {name} && kirocrew pod up {name}` — and `down` DELETES the "
+    "`kirocrew pod down {name}`, then `kirocrew pod up {name}` — and `down` DELETES the "
     "pod's HOME, so copy anything you still need out of it first"
 )
 
@@ -280,7 +280,7 @@ def _mint_403_cause(exc: urllib.error.HTTPError, name: str) -> str:
             "that is a caller sharing the gateway's user and mount namespaces, so a "
             "different namespace is refused even at the same uid, and on macOS it is a "
             "caller running outside a sandbox profile. Mint from a host process that "
-            "meets this platform's condition."
+            "meets this platform's condition.\n  " + runtime.AGENT_POD_TOOLS_HINT
         )
     if code == "loopback_only":
         return (
@@ -420,6 +420,12 @@ def _pod_mint_secret(cfg: PodConfig, name: str, port: int) -> str:
     )
 
 
+# How long a pod token mint waits for the gateway's answer. A pod gateway that
+# is up but busy can take more than a few seconds to answer, so the mint waits
+# as long as `kirocrew token` waits for the main gateway.
+_MINT_RESPONSE_TIMEOUT_SECS = 20.0
+
+
 def mint_token(cfg: PodConfig, name: str, ttl: str = "2h") -> str:
     port = runtime_ports.derive_port(cfg, name)
     secret = _pod_mint_secret(cfg, name, port)
@@ -454,7 +460,9 @@ def mint_token(cfg: PodConfig, name: str, ttl: str = "2h") -> str:
         req = urllib.request.Request(url, headers={"X-Local-Secret": secret})
         try:
             with tcp_verified_urlopen(  # nosemgrep
-                req, 5, verify_peer=_attested_gateway_tcp_verifier(cfg, name, port)
+                req,
+                _MINT_RESPONSE_TIMEOUT_SECS,
+                verify_peer=_attested_gateway_tcp_verifier(cfg, name, port),
             ) as resp:
                 token = json.loads(resp.read()).get("token", "")
         except (urllib.error.URLError, OSError, ValueError) as exc:
@@ -479,7 +487,10 @@ def mint_token(cfg: PodConfig, name: str, ttl: str = "2h") -> str:
         # window on the socket itself: a same-UID process that rebinds the path
         # fails the kernel peer-pid check and never sees the header.
         with unix_socket_urlopen(  # nosemgrep
-            req, timeout=5, socket_path=socket_path, verify_peer=verify_peer
+            req,
+            timeout=_MINT_RESPONSE_TIMEOUT_SECS,
+            socket_path=socket_path,
+            verify_peer=verify_peer,
         ) as resp:
             token = json.loads(resp.read()).get("token", "")
     except urllib.error.HTTPError as exc:
@@ -715,7 +726,8 @@ def pod_api(
             f"credential this command mints would be sent to whatever answered.\n"
             f"  Is it healthy? kirocrew pod status {name}\n"
             f"  Its logs:      kirocrew pod logs {name}\n"
-            f"  Restart it:    kirocrew pod down {name} && kirocrew pod up {name}"
+            f"  Restart it:    kirocrew pod down {name}\n"
+            f"                 kirocrew pod up {name}"
         )
     token = mint_token(cfg, name)
     verify_peer = _attested_gateway_verifier(cfg, name, port, socket_path)

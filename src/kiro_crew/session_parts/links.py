@@ -61,6 +61,11 @@ def get_session_for_thread(self: SessionManager, thread_ts: str) -> str | None:
     return self._session_map.get_session_for_thread(thread_ts)
 
 
+def slack_thread_owners(self: SessionManager, channel_id: str) -> list[str]:
+    """Return the session keys that own a Slack thread in *channel_id*."""
+    return self._session_map.slack_thread_owners(channel_id)
+
+
 def channel_key_for_stem(self: SessionManager, stem: str) -> str:
     """The real channel session key behind a transcript filename *stem*.
 
@@ -122,6 +127,17 @@ def mirror_link_nonce(self: SessionManager, key: str) -> str:
 def slack_link_nonce(self: SessionManager, key: str) -> str:
     """The per-binding nonce of the Slack thread ``get_slack_link`` returns (``""`` for none)."""
     return self._session_map.slack_link_nonce(key)
+
+
+def session_map_generation(self: SessionManager) -> tuple[int, int]:
+    """``(map identity, mutation counter)``: unchanged means no link read here can differ.
+
+    Every link, pause flag and nonce the accessors above return lives in the
+    one ``SessionMap``, whose counter moves after each mutation. The identity
+    covers a map swapped out from under the manager.
+    """
+    session_map = self._session_map
+    return id(session_map), session_map.mutation_generation()
 
 
 def set_mirror_opt_out(self: SessionManager, key: str, opted_out: bool) -> None:

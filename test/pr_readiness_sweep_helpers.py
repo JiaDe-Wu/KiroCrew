@@ -63,6 +63,11 @@ if [ "$1 ${2:-}" = "api graphql" ]; then
 fi
 if [ "$1" = "api" ]; then
   case "${2:-}" in
+    rate_limit)
+      # The core pool's "remaining limit", when a test sets one; otherwise the
+      # read fails and the sweep keeps its MAX_DISPATCH cap alone.
+      if [ -f "$FIXTURES/rate_remaining" ]; then cat "$FIXTURES/rate_remaining"; exit 0; fi
+      exit 1 ;;
     *"/actions/workflows/"*)
       # Active workflow_dispatch runs for pr-readiness.yml; display_title
       # is set by pr-readiness.yml run-name and carries pr+sha.
@@ -187,6 +192,35 @@ def _contexts(nodes, offset):
     }
 
 
+def _scan_reads():
+    """What the scan's two optional fields answer, or None to answer without them.
+
+    Absent: this server does not know the fields, which is the shape the plain
+    query gets and the one in which the sweep makes its REST reads.
+    """
+    return _read("scan_reads.json", None)
+
+
+def _descriptions():
+    payload = _read("status_payload.json", {})
+    return {entry.get("context"): entry.get("description") for entry in payload.get("statuses", [])}
+
+
+def _comments():
+    """The `comments(first: 1, orderBy: UPDATED_AT DESC)` connection."""
+    reads = _scan_reads()
+    if "newest_comment_at" in reads:
+        newest = reads["newest_comment_at"]
+        return None if newest == "__null__" else {"nodes": [{"updatedAt": newest}]}
+    stamps = [
+        comment.get("updated_at")
+        for page in _read("comments.json", [])
+        for comment in page
+        if comment.get("updated_at")
+    ]
+    return {"nodes": [{"updatedAt": max(stamps)}] if stamps else []}
+
+
 def _commit(pr):
     sha = str(pr.get("headRefOid", ""))
     contexts = [
@@ -197,6 +231,10 @@ def _commit(pr):
         }
         for entry in _statuses(sha)
     ]
+    if _scan_reads() is not None:
+        descriptions = _descriptions()
+        for context in contexts:
+            context["description"] = descriptions.get(context["context"])
     return {
         "status": {"contexts": contexts},
         "statusCheckRollup": {"contexts": _contexts(_check_nodes(), 0)},
@@ -221,6 +259,9 @@ def _pr_page(args):
         }
         for pr in window
     ]
+    if _scan_reads() is not None:
+        for node in nodes:
+            node["comments"] = _comments()
     return {
         "data": {
             "repository": {
@@ -258,11 +299,14 @@ if __name__ == "__main__":
 '''
 
 
+SWEEP_STEP = "Re-fire readiness for stale pull requests"
+
+
 def _script() -> str:
     spec = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     steps = spec["jobs"]["sweep"]["steps"]
-    runs = [s["run"] for s in steps if "run" in s]
-    assert len(runs) == 1, f"sweep step count changed: {len(runs)}"
+    runs = [s["run"] for s in steps if s.get("name") == SWEEP_STEP]
+    assert len(runs) == 1, f"expected exactly one {SWEEP_STEP!r} step, got {len(runs)}"
     return runs[0]
 
 
@@ -312,6 +356,8 @@ class Runner:
             "STATUS_CONTEXT": "PR Readiness",
             "STALE_MINUTES": "15",
             "MAX_DISPATCH": "10",
+            "RATE_RESERVE_PERCENT": "20",
+            "DISPATCH_COST": "25",
         }
 
     def sweep(
@@ -335,6 +381,11 @@ class Runner:
         status_read_fails: bool = False,
         review_at: str | None = None,
         active_wd_runs: list[dict] | None = None,
+        running_checks: int = 0,
+        rate_remaining: int | None = None,
+        rate_limit: int = 15000,
+        scan_reads: bool = False,
+        scan_newest_comment_at: str | None = None,
     ) -> list[str]:
         """Run the sweep over ONE pull request; return the dispatches recorded.
 
@@ -356,6 +407,17 @@ class Runner:
         degrades when it cannot classify a pending.
 
         `review_at` is the newest human review submission or dismissal.
+
+        `running_checks` adds that many check-runs that are still in progress,
+        and `rate_remaining` / `rate_limit` are what `/rate_limit` reports for
+        the core pool (``rate_remaining=None``: the read fails).
+
+        `scan_reads=True` makes the GraphQL stub answer the scan's two optional
+        fields from these same fixtures: each status's description, and the
+        newest `updated_at` across the issue comments. False answers without
+        them, as the plain query is answered, and the sweep then makes its
+        REST reads. `scan_newest_comment_at` replaces the comment timestamp the
+        stub would derive (``"__null__"`` nulls the whole connection).
 
         `active_wd_runs` is a list of dicts each with keys ``id`` (int),
         ``pr`` (str), ``sha`` (str) and ``status`` (``queued`` or
@@ -422,6 +484,14 @@ class Runner:
                 }
             ]
         )
+        runs += [
+            {"status": "in_progress", "conclusion": None, "completed_at": None}
+        ] * running_checks
+        rate = self.fixtures / "rate_remaining"
+        if rate_remaining is None:
+            rate.unlink(missing_ok=True)
+        else:
+            rate.write_text(f"{rate_remaining} {rate_limit}")
         # Slurped shape again: an array of PAGES, each `{"check_runs": [...]}`.
         # `extra_check_page` adds a second page so the pagination fix is exercised
         # rather than assumed -- unslurped, jq would emit one `max` per page.
@@ -467,6 +537,14 @@ class Runner:
                 }
             )
         )
+        reads = self.fixtures / "scan_reads.json"
+        if scan_reads:
+            answer = {}
+            if scan_newest_comment_at is not None:
+                answer["newest_comment_at"] = scan_newest_comment_at
+            reads.write_text(json.dumps(answer))
+        else:
+            reads.unlink(missing_ok=True)
         fails = self.fixtures / "status_read_fails"
         if status_read_fails:
             fails.write_text("")

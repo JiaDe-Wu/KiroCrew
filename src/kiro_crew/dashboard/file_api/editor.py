@@ -15,12 +15,14 @@ from aiohttp import web
 if TYPE_CHECKING:
     from kiro_crew.dashboard.handlers.files import (
         _CRED_RUN_REVERSED_RE,
+        _FILE_BUSY_ERROR,
         _FILE_DIFF_MAX_BYTES,
         _FILE_READ_CAP,
         _MAX_UPLOAD_BYTES,
         _READ_PATH_EXTRA_MAGIC,
         _STREAM_HOLDBACK_JWT_MAX,
         _STREAM_HOLDBACK_MAX,
+        _UNC_PATH_REFUSED_ERROR,
         SNIFF_BYTES,
         _file_write_blocking,
         _open_checked,
@@ -36,8 +38,11 @@ if TYPE_CHECKING:
         _resolve_project_relative,
         _run_path_probe,
         _sel,
+        _unc_path_refused,
+        bounded_read,
         git_command_env,
         is_sensitive_path,
+        platform_compat,
         read_bounded_json,
         redact,
         redact_owner_view_via_context,
@@ -136,6 +141,10 @@ async def api_file_read(request: web.Request) -> web.Response:
             outcome="denied",
             resources=raw_path,
         )
+        if _unc_path_refused(raw_path):
+            return web.json_response(
+                {"error": _UNC_PATH_REFUSED_ERROR, "code": "unc_path_refused"}, status=400
+            )
         return web.json_response({"error": "invalid or forbidden path"}, status=400)
     if outcome.kind in ("dir", "missing"):
         # Both a directory and a missing path are 404 for a READ — there is no
@@ -163,6 +172,17 @@ async def api_file_read(request: web.Request) -> web.Response:
             session_key="dashboard", tool_name="file_read", outcome="success", resources=path
         )
         return web.Response(status=200, headers={"X-Path-Kind": "file"})
+    if outcome.kind == "busy":
+        # Another program holds the file without sharing it. The prefix logged
+        # the cause; the same read succeeds once that program closes the file.
+        _sel().log_tool_invocation(
+            session_key="dashboard",
+            tool_name="file_read",
+            outcome="failure",
+            resources=path,
+            error="file_busy",
+        )
+        return web.json_response({"error": _FILE_BUSY_ERROR, "code": "file_busy"}, status=503)
     try:
         if outcome.kind == "read_failed":
             raise OSError(f"file_read could not read {path}")
@@ -346,7 +366,10 @@ def _resolve_diff_path(raw: str) -> tuple[str, bool]:
 
     Blocking (``realpath`` then ``isfile``) -- callers run it on a worker thread.
     """
-    path = os.path.realpath(os.path.expanduser(raw))
+    try:
+        path = os.path.realpath(os.path.expanduser(raw))
+    except ValueError:  # a NUL byte or a lone surrogate in the path
+        return raw, False
     return path, os.path.isfile(path)
 
 
@@ -496,8 +519,10 @@ async def api_file_diff(request: web.Request) -> web.Response:
     _env: dict[str, str] = {}
 
     def _run() -> dict:
+        # Each git call's timeout ends git's whole tree: on Windows `git` is often
+        # a launcher whose child would otherwise hold the pipes past it.
         try:
-            subprocess.run(
+            platform_compat.run_killing_tree_on_timeout(
                 [*_git, "rev-parse", "--git-dir"],
                 cwd=dirpath,
                 capture_output=True,
@@ -522,7 +547,7 @@ async def api_file_diff(request: web.Request) -> web.Response:
             return {"diff": "", "original": "", "status": "not_git"}
         try:
             # Get HEAD content
-            root = subprocess.run(
+            root = platform_compat.run_killing_tree_on_timeout(
                 [*_git, "rev-parse", "--show-toplevel"],
                 cwd=dirpath,
                 capture_output=True,
@@ -532,7 +557,8 @@ async def api_file_diff(request: web.Request) -> web.Response:
                 timeout=5,
                 env=_env,
             ).stdout.strip()
-            rel = os.path.relpath(raw_path, root)
+            # `HEAD:<path>` takes forward slashes only; Windows' relpath gives backslashes.
+            rel = os.path.relpath(raw_path, root).replace(os.sep, "/")
             # `diff HEAD` and `status` run a repo-named `filter.<name>.clean` on
             # the file, and `diff.textconv=` does not reach `diff.<name>.command`
             # or a config-defined hook. None has a key to pin, so such a repo
@@ -542,7 +568,7 @@ async def api_file_diff(request: web.Request) -> web.Response:
             # Probed with the same bare `git` the calls below run.
             if repo_exec_driver_reason(dirpath, git="git"):
                 return {"diff": "", "original": "", "status": "error"}
-            head = subprocess.run(
+            head = platform_compat.run_killing_tree_on_timeout(
                 # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args -- fixed git argv; the path is repo-relative and passed as one argument
                 [*_git, "show", "--no-textconv", f"HEAD:{rel}"],
                 cwd=dirpath,
@@ -554,7 +580,7 @@ async def api_file_diff(request: web.Request) -> web.Response:
                 env=_env,
             )
             original = head.stdout if head.returncode == 0 else ""
-            r = subprocess.run(
+            r = platform_compat.run_killing_tree_on_timeout(
                 [*_git, "diff", "--no-textconv", "--no-ext-diff", "HEAD", "--", raw_path],
                 cwd=dirpath,
                 capture_output=True,
@@ -567,7 +593,7 @@ async def api_file_diff(request: web.Request) -> web.Response:
             diff = r.stdout.strip() if r.returncode == 0 else ""
             if not diff:
                 # Check for untracked file
-                r2 = subprocess.run(
+                r2 = platform_compat.run_killing_tree_on_timeout(
                     [*_git, "status", "--porcelain", "--", raw_path],
                     cwd=dirpath,
                     capture_output=True,
@@ -578,7 +604,7 @@ async def api_file_diff(request: web.Request) -> web.Response:
                     env=_env,
                 )
                 if r2.returncode == 0 and r2.stdout.strip().startswith("??"):
-                    r3 = subprocess.run(
+                    r3 = platform_compat.run_killing_tree_on_timeout(
                         [
                             *_git,
                             "diff",
@@ -686,7 +712,7 @@ async def api_file_diff(request: web.Request) -> web.Response:
                 if isinstance(checked, _OpenDenied):
                     raise OSError(checked.code)
                 with checked.file as fh:
-                    data = fh.read(_FILE_DIFF_MAX_BYTES + 1)
+                    data = bounded_read(fh, _FILE_DIFF_MAX_BYTES + 1)
                 if len(data) > _FILE_DIFF_MAX_BYTES:
                     result["status"] = "error"
                     return result

@@ -8,6 +8,7 @@ of MemoryStore, this one aims at the guard clauses and failure branches.
 
 from __future__ import annotations
 
+import codecs
 from datetime import datetime, timedelta
 
 import pytest
@@ -60,6 +61,18 @@ class TestLegacyMemoryPresent:
         md.mkdir(parents=True)
         (md / "preferences.md").write_text("# User Preferences\n")
         (md / "projects.md").write_text("# Active Projects\n\n- wxyv project\n")
+        assert legacy_memory_present() is True
+
+    def test_true_for_a_lone_bullet_behind_a_utf8_byte_order_mark(self, fake_config_dir):
+        md = fake_config_dir / "workspace" / "memory"
+        md.mkdir(parents=True)
+        (md / "preferences.md").write_bytes(codecs.BOM_UTF8 + b"- zzqqx mode\r\n")
+        assert legacy_memory_present() is True
+
+    def test_true_for_a_lone_utf16_file_so_the_migration_names_it(self, fake_config_dir):
+        md = fake_config_dir / "workspace" / "memory"
+        md.mkdir(parents=True)
+        (md / "preferences.md").write_bytes("- zzqqx mode\r\n".encode("utf-16"))
         assert legacy_memory_present() is True
 
     def test_true_for_any_history_file(self, fake_config_dir):
@@ -277,14 +290,14 @@ class TestFtsErrorPaths:
         store.write_preferences("# User Preferences\n\n- qqzz\n")
         assert "qqzz" in store.read_preferences()
 
-    def test_rebuild_index_still_counts_files_when_db_fails(self, tmp_path):
+    def test_rebuild_index_reports_zero_when_db_fails(self, tmp_path):
         store = MemoryStore(workspace=tmp_path)
         store.init()
         (tmp_path / "memory" / "history" / "2026-01-01.md").write_text("# 2026-01-01\n")
         self._break_db(store)
 
-        # preferences.md + projects.md + one history file
-        assert store.rebuild_index() == 3
+        # Three source files exist, but nothing was committed, so none counts as indexed.
+        assert store.rebuild_index() == 0
 
     def test_search_returns_empty_list_when_db_fails(self, tmp_path):
         store = MemoryStore(workspace=tmp_path)

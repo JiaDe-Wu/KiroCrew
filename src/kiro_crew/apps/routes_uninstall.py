@@ -183,8 +183,23 @@ async def handle_uninstall_app(request: web.Request) -> web.Response:
     if denied is not None:
         return denied
     name = request.match_info["name"]
-    info = get_app(name)
+    # Off-loop: the row reads the app's provenance (``agent_tools_grant_row``).
+    info = await asyncio.to_thread(get_app, name)
     if not info:
+        # No installed record, but a Bot chat may still run the app's tools.
+        from kiro_crew.bot_chat_ending_fence import stop_tracked_bot_chats
+
+        failed = await stop_tracked_bot_chats(request.app.get("state"), name)
+        if failed:
+            return web.json_response(
+                {
+                    "error": f"app {name!r} is not installed, but its Bot chats could not be stopped",
+                    "code": "bot_chat_stop_incomplete",
+                    "bot_chat_stop_failed": failed,
+                    "retryable": True,
+                },
+                status=409,
+            )
         return web.json_response({"error": f"app {name!r} not installed"}, status=404)
 
     lifecycle = info.get("lifecycle", "gateway")
@@ -213,9 +228,10 @@ async def handle_uninstall_app(request: web.Request) -> web.Response:
         if isinstance(raw_keep, list):
             keep_specific = [k for k in raw_keep if isinstance(k, str) and k]
     except Exception:
+        # A missing or malformed body keeps the safe defaults set above.
         pass
 
-    return await _run_uninstall(
+    resp = await _run_uninstall_fenced(
         request,
         name,
         info,
@@ -223,6 +239,9 @@ async def handle_uninstall_app(request: web.Request) -> web.Response:
         keep_dependencies=keep_dependencies,
         keep_specific=keep_specific,
     )
+    # Bot chat stop is handled inside _run_uninstall so all callers (dashboard,
+    # uninstall_app_in_process, handle_migrate_cleanup) are covered.
+    return resp
 
 
 async def _run_uninstall(
@@ -234,8 +253,17 @@ async def _run_uninstall(
     keep_dependencies: bool,
     keep_specific: list[str],
     retired_builtin: bool = False,
+    caller: str = "dashboard",
 ) -> web.Response:
-    """Run the uninstall preconditions and teardown for an owner-authorized request."""
+    """Run the uninstall preconditions and teardown for an owner-authorized request.
+
+    Every caller reaches it through :func:`_run_uninstall_fenced`, which holds the
+    app's stop fence around it.
+
+    *request* is read only for ``request.app`` (the gateway state), so an in-process
+    caller passes a stand-in that carries the application; *caller* names it in the
+    audit records.
+    """
     operation = "app_migrate_cleanup" if retired_builtin else "app_uninstall"
     resources = info.get("resources", "gateway")
     manifest = info.get("manifest", {})
@@ -266,13 +294,14 @@ async def _run_uninstall(
     # will still resume, and `dropped` on its own reads as a clean sweep.
     dropped = 0
     pointer_flush_failed = False
+    _uninstall_bot_chat_stop_failed: list[str] = []
     async with app_lifecycle_lock(name):
         if retired_builtin:
             from kiro_crew.apps.manager import migrated_builtin_cleanup_applies
 
             if not await asyncio.to_thread(migrated_builtin_cleanup_applies, name):
                 sel().log_api_access(
-                    caller="dashboard",
+                    caller=caller,
                     operation=operation,
                     outcome="denied",
                     resources=name,
@@ -313,7 +342,7 @@ async def _run_uninstall(
                 grant_blocked,
             )
             sel().log_api_access(
-                caller="dashboard",
+                caller=caller,
                 operation=operation,
                 outcome="denied",
                 resources=f"app={name}",
@@ -380,7 +409,7 @@ async def _run_uninstall(
                 # partially-cleaned state.
                 removed = await _deregister_crons_with_retry(name, cron_service)
                 sel().log_api_access(
-                    caller="dashboard",
+                    caller=caller,
                     operation="app_crons_deregister",
                     outcome="completed",
                     resources=f"app={name} removed={removed}",
@@ -394,7 +423,7 @@ async def _run_uninstall(
                     exc,
                 )
                 sel().log_api_access(
-                    caller="dashboard",
+                    caller=caller,
                     operation=operation,
                     outcome="denied",
                     resources=f"app={name}",
@@ -431,7 +460,7 @@ async def _run_uninstall(
                     exc,
                 )
                 sel().log_api_access(
-                    caller="dashboard",
+                    caller=caller,
                     operation=operation,
                     outcome="denied",
                     resources=f"app={name}",
@@ -469,7 +498,7 @@ async def _run_uninstall(
                     exc,
                 )
                 sel().log_api_access(
-                    caller="dashboard",
+                    caller=caller,
                     operation=operation,
                     outcome="denied",
                     resources=f"app={name}",
@@ -516,6 +545,41 @@ async def _run_uninstall(
             if script_output.get("failed"):
                 uninstall_log.append("onUninstall script failed (exit code non-zero)")
 
+        # Step 2.5: Stop Bot chats that have this app's servers mounted.
+        # This is the ONE place the bot stop runs for the uninstall path, so
+        # uninstall_app_in_process and handle_migrate_cleanup (via _run_uninstall)
+        # are covered too.  Runs before the in-process teardown to close the tool
+        # surface first.
+        try:
+            from kiro_crew.bot_chat_app_tools import (
+                revoke_app_generation,
+                stop_app_bot_chat_servers,
+            )
+
+            revoke_app_generation(name)
+            _bot_stopped, _bot_failed = await stop_app_bot_chat_servers(
+                request.app.get("state"), name
+            )
+            if _bot_failed:
+                logger.warning(
+                    "uninstall of %r: could not stop Bot chats for slugs %s", name, _bot_failed
+                )
+                # Not a warning as well: the frontend names these Bots from
+                # bot_chat_stop_failed in its own notice, as disable does.
+                uninstall_log.extend(
+                    f"Bot chat stop incomplete for slot {slug}" for slug in _bot_failed
+                )
+                # Rule D: expose the failure set under the key the frontend reads
+                # (LibraryPage.uninstallBotChatStopFailedNotice reads
+                # result.bot_chat_stop_failed).  Set it now so the value is
+                # available when _run_uninstall builds the final response dict.
+                _uninstall_bot_chat_stop_failed.extend(_bot_failed)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("uninstall of %r: bot chat stop failed: %s", name, exc, exc_info=True)
+            # stop_app_bot_chat_servers raised: unknown stop state.
+            # Surface via bot_chat_stop_failed so the caller knows cleanup is incomplete.
+            _uninstall_bot_chat_stop_failed.append("unknown")
+
         # Step 3: Stop the backend, then deregister gateway-managed resources.
         #
         # The stop runs for EVERY app; `resources` does not gate it. That field
@@ -539,7 +603,7 @@ async def _run_uninstall(
         # uninstalled app's `backend.hooks` routes keep answering until the hook
         # reconciler's next tick. Reported, never an abort, for the same reason as
         # the port below.
-        in_process = await stop_app_hooks_for_uninstall(name)
+        in_process = await stop_app_hooks_for_uninstall(name, state=request.app.get("state"))
         for note in (*in_process.warnings, *in_process.failures):
             backend_warnings.append(note)
             uninstall_log.append(note)
@@ -619,7 +683,7 @@ async def _run_uninstall(
 
         # Step 5: Remove files. Off-loop: rmtree of a large installed tree is
         # blocking filesystem I/O. (uninstall_app shares the
-        # ``.{name}-data-tmp`` move-aside path with install/update — covered
+        # ``.{name}-data-tmp`` move-aside path with install — covered
         # by the lifecycle lock held above.)
         #
         # Held under the SHARED config lock because `uninstall_app` also runs
@@ -793,7 +857,7 @@ async def _run_uninstall(
                             uninstall_log.append(f"Removed workspace for {app_reg_name}")
     if not result.ok:
         sel().log_api_access(
-            caller="dashboard",
+            caller=caller,
             operation=operation,
             outcome="failed",
             resources=name,
@@ -808,6 +872,16 @@ async def _run_uninstall(
     # leftover tabs UNDISMISSABLE -- `notify_slot_closed` returns False when the
     # hook raises and `api_chat_slot_delete` refuses the close on that.
     forget_app_hooks(name)
+    # The deregistration removed an enabled, gateway-managed app's MCP servers from the
+    # agent spec: end as an MCP page write does, so a chat already open drops them too
+    # (app-kit-platform §1).
+    if resources == "gateway" and info.get("enabled") and manifest.get("mcpServers"):
+        from kiro_crew.dashboard.handlers.template_server_request import _reach_sessions
+
+        try:
+            await _reach_sessions(request)
+        except Exception:  # noqa: BLE001 - bookkeeping must not fail an uninstall
+            logger.warning("Open chats did not get %s's MCP change", name, exc_info=True)
 
     if dropped:
         if pointer_flush_failed:
@@ -818,9 +892,7 @@ async def _run_uninstall(
         else:
             uninstall_log.append(f"Dropped {dropped} conversation pointer(s)")
 
-    sel().log_api_access(
-        caller="dashboard", operation=operation, outcome="completed", resources=name
-    )
+    sel().log_api_access(caller=caller, operation=operation, outcome="completed", resources=name)
     resp = result.to_dict()
     if retired_builtin:
         from kiro_crew.security import redact
@@ -841,7 +913,110 @@ async def _run_uninstall(
         resp["warnings"] = backend_warnings
     if cleaned_deps:
         resp["cleaned_dependencies"] = cleaned_deps
+    if _uninstall_bot_chat_stop_failed:
+        # The key the frontend reads: LibraryPage.uninstallBotChatStopFailedNotice
+        # returns a warning only when result.bot_chat_stop_failed is set.
+        resp["bot_chat_stop_failed"] = _uninstall_bot_chat_stop_failed
+    # Reconcile after the uninstall so live Bot chats that were affected reload.
+    try:
+        from kiro_crew.bot_chat_app_tools import after_app_change
+
+        await after_app_change(request.app.get("state"))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("uninstall of %r: after_app_change failed: %s", name, exc, exc_info=True)
     return web.json_response(resp)
+
+
+async def _run_uninstall_fenced(
+    request: web.Request,
+    name: str,
+    info: dict[str, Any],
+    *,
+    keep_data: bool,
+    keep_dependencies: bool,
+    keep_specific: list[str],
+    retired_builtin: bool = False,
+    caller: str = "dashboard",
+) -> web.Response:
+    """:func:`_run_uninstall` inside the app's stop fence.
+
+    The fence (``bot_chat_app_tools.app_stop_fence``) spans the whole sequence, the
+    lifecycle lock and the removal from disk included, so no Bot chat mounts the app
+    in between; it is released on every exit.
+    """
+    from kiro_crew.bot_chat_app_tools import app_stop_fence
+
+    async with app_stop_fence(name):
+        return await _run_uninstall(
+            request,
+            name,
+            info,
+            keep_data=keep_data,
+            keep_dependencies=keep_dependencies,
+            keep_specific=keep_specific,
+            retired_builtin=retired_builtin,
+            caller=caller,
+        )
+
+
+class _InProcessRequest:
+    """The one part of a request ``_run_uninstall`` reads: the gateway application."""
+
+    def __init__(self, app: web.Application) -> None:
+        self.app = app
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return default
+
+
+async def uninstall_app_in_process(
+    app: web.Application, name: str, *, caller: str
+) -> dict[str, Any]:
+    """Uninstall *name* from code running inside the gateway, keeping its ``data/``.
+
+    The same sequence as ``POST /api/apps/{name}/uninstall`` (cron cleanup first,
+    onUninstall, backend stop, deregistration, dependency cleanup, file removal,
+    conversation pointers), for a caller that has no owner request: an edition
+    retiring an app at startup. It never purges ``data/``. Authorizing the call is
+    the caller's job; *caller* is recorded in every audit record it writes.
+
+    Returns the route's JSON payload plus ``status``, the HTTP status the route
+    would have answered (``ok`` is true only below 400).
+    """
+    info = await asyncio.to_thread(get_app, name)
+    if not info:
+        from kiro_crew.bot_chat_ending_fence import stop_tracked_bot_chats
+
+        failed = await stop_tracked_bot_chats(app.get("state"), name)
+        if failed:
+            return {
+                "ok": False,
+                "status": 409,
+                "error": f"app {name!r} is not installed, but its Bot chats could not be stopped",
+                "code": "bot_chat_stop_incomplete",
+                "bot_chat_stop_failed": failed,
+                "retryable": True,
+            }
+        return {"ok": False, "status": 404, "error": f"app {name!r} not installed"}
+    if info.get("lifecycle", "gateway") == "locked":
+        return {
+            "ok": False,
+            "status": 400,
+            "error": f"app {name!r} cannot be uninstalled (lifecycle=locked)",
+        }
+    response = await _run_uninstall_fenced(
+        _InProcessRequest(app),  # type: ignore[arg-type]
+        name,
+        info,
+        keep_data=True,
+        keep_dependencies=False,
+        keep_specific=[],
+        caller=caller,
+    )
+    payload = json.loads(response.text or "{}")
+    payload["ok"] = response.status < 400
+    payload["status"] = response.status
+    return payload
 
 
 async def handle_migrate_cleanup(request: web.Request) -> web.Response:
@@ -881,6 +1056,20 @@ async def handle_migrate_cleanup(request: web.Request) -> web.Response:
     if _check_path_safety(name):
         meta = await asyncio.to_thread(_read_installed, name)
         if meta is None:
+            # No installed record, but a Bot chat may still run the app's tools.
+            from kiro_crew.bot_chat_ending_fence import stop_tracked_bot_chats
+
+            failed = await stop_tracked_bot_chats(request.app.get("state"), name)
+            if failed:
+                return web.json_response(
+                    {
+                        "error": f"app {name!r} is not installed, but its Bot chats could not be stopped",
+                        "code": "bot_chat_stop_incomplete",
+                        "bot_chat_stop_failed": failed,
+                        "retryable": True,
+                    },
+                    status=409,
+                )
             result = AppResult(ok=True, name=name, message="not installed — nothing to clean up")
         elif meta.origin != "builtin":
             result = AppResult(
@@ -889,7 +1078,7 @@ async def handle_migrate_cleanup(request: web.Request) -> web.Response:
         elif await asyncio.to_thread(migrated_builtin_cleanup_applies, name):
             info = await asyncio.to_thread(get_app, name)
             if info is not None:
-                response = await _run_uninstall(
+                response = await _run_uninstall_fenced(
                     request,
                     name,
                     info,

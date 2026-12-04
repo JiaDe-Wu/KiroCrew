@@ -230,7 +230,7 @@ _USER_TOKEN_RE = re.compile(r"/[a-z][a-z0-9-]*")
 # surfaces only, so it is not a quick prompt at all. ``test_quick_prompts.py``
 # pins this set against every source.
 _RESERVED_TOKENS = frozenset(QUICK_PROMPTS) | frozenset("""
-    /agent /agents /bg /btw /cancel /changelog /chat /clear /code /commands
+    /agent /agents /bg /bot /bots /btw /cancel /changelog /chat /clear /code /commands
     /compact /context /cron /crons /dashboard /editor /exit /experiment /fork /goal
     /help /hooks /incognito /init /issue /kb /kirocrew /link /logdump /mcp
     /model /models /new /onboarding /paste /ping /prompts /q /queue /quit
@@ -266,7 +266,12 @@ def _read_user_prompt(path: Path, root: str) -> UserQuickPrompt | None:
         return None
     if raw is None:
         return None
-    text = raw.decode("utf-8", errors="replace")
+    # ``utf-8-sig`` drops one leading byte-order mark, which a file saved
+    # "UTF-8 with BOM" (Notepad, PowerShell ``Set-Content -Encoding UTF8``)
+    # carries. Left in, the mark sits in front of the column-0 ``---`` fence,
+    # so the frontmatter parses as empty and the opt-in is lost; it would also
+    # land in the spliced body. A file without the mark decodes as before.
+    text = raw.decode("utf-8-sig", errors="replace")
     try:
         meta = parse_frontmatter(text, SKILL_LOADER)
     except ValueError:
@@ -305,4 +310,22 @@ def user_quick_prompt_menu() -> list[dict[str, str]]:
     tokens = sorted({f"/{path.stem.lower()}" for path in _user_prompts_dir().glob("*.md")})
     return [
         {"name": t, "description": p.description} for t in tokens if (p := user_quick_prompt(t))
+    ]
+
+
+def reserved_user_prompts() -> list[Path]:
+    """The opted-in prompts in ``~/.kiro/prompts`` that a built-in command shadows.
+
+    A file named after a reserved token never expands and has no menu row, so
+    ``kirocrew doctor`` names it and asks for a rename. A directory scan.
+    """
+    prompts_dir = _user_prompts_dir()
+    try:
+        root = str(prompts_dir.resolve())
+    except (OSError, RuntimeError):
+        return []
+    return [
+        path
+        for path in sorted(prompts_dir.glob("*.md"))
+        if f"/{path.stem.lower()}" in _RESERVED_TOKENS and _read_user_prompt(path, root)
     ]

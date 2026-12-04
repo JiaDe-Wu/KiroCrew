@@ -124,18 +124,20 @@ class TestTheSpecParse:
         assert client._judges_permission_requests is True
 
     @pytest.mark.parametrize(
-        "body",
+        ("body", "mounted"),
         [
-            {"mcpServers": {}},  # no tools key: no restriction stated
-            {"tools": ["@kirocrew-core"], "mcpServers": {}},
-            {"tools": "none", "mcpServers": {}},  # not a list: not a ban
+            ({"mcpServers": {}}, []),  # no tools key: no restriction stated
+            ({"tools": ["@kirocrew-core"], "mcpServers": {}}, ["kirocrew-core"]),
+            ({"tools": "none", "mcpServers": {}}, []),  # not a list: not a ban
         ],
     )
-    def test_an_ordinary_spec_leaves_it_off(self, agents_dir, tmp_path, body):
+    def test_an_ordinary_spec_leaves_it_off(self, agents_dir, tmp_path, body, mounted):
+        # Non-member key: an ordinary pi session carries only Crew's control plane,
+        # and only when the spec's ``tools`` names it.
         _write_spec(agents_dir, "pi-normal", body)
         client = _client(tmp_path, "dashboard_abc123", backend=ACP_BACKEND_PI)
         client._agent = "pi-normal"
-        assert client._resolve_session_mcp_servers() == []
+        assert [e["name"] for e in client._resolve_session_mcp_servers()] == mounted
         assert client.spec_zero_tools is False
         assert client._enforces_zero_tool_ban is False
 

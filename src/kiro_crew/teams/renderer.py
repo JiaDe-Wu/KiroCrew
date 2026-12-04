@@ -44,6 +44,7 @@ import os
 import time
 from typing import TYPE_CHECKING, Any
 
+from kiro_crew.messaging.approval import approval_input_text
 from kiro_crew.messaging.display_safety import redact_for_display
 from kiro_crew.messaging.outbound_files import (
     OutboundFile,
@@ -55,6 +56,7 @@ from kiro_crew.messaging.renderer import (
     _default_redactor,
     apply_options_cap,
     count_redaction_tags,
+    mcp_identity_line,
     new_approval_nonce,
     redaction_notice,
     split_options_trailer,
@@ -92,6 +94,9 @@ _PROGRESS_THROTTLE_S = 3.0
 _TYPING_REFRESH_S = 4.0
 
 _ERROR_TEXT = "⚠️ Something went wrong — please try again."
+
+#: What the progress bubble becomes when the reply has no text to replace it with.
+_PROGRESS_DONE_TEXT = "✅ Done"
 
 # Refusal lines appended to one answer before they are summarized. A reply that
 # referenced a dozen unusable paths must explain itself without burying the answer.
@@ -139,6 +144,15 @@ def _persisted_upload_root(session_key: str) -> str:
 
     root = SessionMap().get_cwd(session_key)
     return root if root and os.path.isabs(root) else ""
+
+
+def _identity_code_span(name: str) -> str:
+    """One MCP identity name in backticks, as the card writes the tool title.
+
+    A backtick in the name is swapped for the look-alike ``ˋ`` (U+02CB) and its
+    whitespace collapsed, so the name cannot end its span or the line early.
+    """
+    return "`" + " ".join(name.split()).replace("`", "\u02cb") + "`"
 
 
 def _display_safe(text: str) -> str:
@@ -223,6 +237,9 @@ class TeamsRenderer(Renderer):
         # activity: without this flag a failed open would be retried on every
         # subsequent tool call, posting a fresh bubble each time.
         self._progress_opened = False
+        # Whether an approval card was posted after the progress message, so the
+        # answer goes out as a new message below the card instead of editing it.
+        self._progress_above_card = False
         self._tool_title = ""
         # Approved root for outbound file extraction: the provider's working
         # directory. Absolute or nothing -- a relative root is no boundary at all.
@@ -314,9 +331,6 @@ class TeamsRenderer(Renderer):
     ) -> None:
         """Post the Approve / Trust session / Deny card for one tool request.
 
-        ``tool_input`` is accepted and not rendered: the card already carries the
-        tool's title and purpose.
-
         The nonce is armed on the decider BEFORE the card is posted: a click can
         arrive as soon as the card renders, and a resolve against an un-armed
         prompt is refused as stale.
@@ -346,9 +360,22 @@ class TeamsRenderer(Renderer):
         # sees `AKIA**…**` as broken; the rendered card would show it whole.
         title = await asyncio.to_thread(_display_safe, title)
         purpose = await asyncio.to_thread(_display_safe, purpose) if purpose else ""
+        # The request's own arguments, so the approver sees WHAT runs, not only the
+        # tool's name. Off-loop: the screen can read a whole large write.
+        shown = await asyncio.to_thread(approval_input_text, tool_input)
         nonce = new_approval_nonce()
         self._decider.arm(rid, nonce)
-        card = approval_card(title=title, purpose=purpose, request_id=rid, nonce=nonce)
+        # The trusted server and tool, in backticks like the title. Not model text,
+        # so no display-form scan.
+        identity = mcp_identity_line(*self.prompt_mcp_identity, fmt=_identity_code_span)
+        card = approval_card(
+            title=title,
+            purpose=purpose,
+            request_id=rid,
+            nonce=nonce,
+            identity=identity,
+            tool_input=shown,
+        )
         activity_id = await self._post_card(card)
         if not activity_id and not self._card_posted:
             # The card never reached the conversation, so nobody can click it. Refuse
@@ -364,6 +391,8 @@ class TeamsRenderer(Renderer):
         # A prompt whose buttons stay live after it was answered invites a second
         # click that resolves nothing.
         self._pending_prompts[rid] = (activity_id, title)
+        # An edit does not move a message, so the bubble now sits above this card.
+        self._progress_above_card = self._progress_above_card or bool(self._progress_id)
 
     async def on_compaction(self, context_usage_pct: float) -> None:
         logger.debug("Teams: compaction status %.0f%%", context_usage_pct)
@@ -397,10 +426,17 @@ class TeamsRenderer(Renderer):
             self.capabilities.max_message_chars,
             _default_redactor,
         ) or ([] if (kept or files) else ["…"])
+        if self._progress_id and (not chunks or self._progress_above_card):
+            # Settle the bubble when no text chunk takes it over: a reply of only
+            # chips or images has none, and a bubble above an approval card must
+            # not carry the answer, which would land above the card.
+            await self._client.update_message(
+                self._conversation_id, self._progress_id, _PROGRESS_DONE_TEXT, self._service_url
+            )
         for index, chunk in enumerate(chunks):
             # Reuse the progress bubble for the first chunk so a turn that showed
             # "🔧 …" does not leave it stranded above the answer.
-            if index == 0 and self._progress_id:
+            if index == 0 and self._progress_id and not self._progress_above_card:
                 if await self._client.update_message(
                     self._conversation_id, self._progress_id, chunk, self._service_url
                 ):
@@ -424,13 +460,11 @@ class TeamsRenderer(Renderer):
         # redaction came from one would otherwise announce none.
         cred_count, url_count = count_redaction_tags("\n".join(chunks))
         if cred_count or url_count:
-            # The answer above carries a redaction placeholder, so a follow-up
-            # notice tells the reader the text was rewritten. Counted over the
-            # DELIVERED body (a failed chunk raises out of the loop above, so
-            # reaching here means the text shipped), and best-effort by the
-            # shared contract: the answer is already out, so a failed notice
-            # send is logged, never raised. Posted before the options card so
-            # the card stays adjacent to the choices it asks about.
+            # The answer holds a redaction placeholder, so tell the reader the
+            # text was rewritten. Counted over the DELIVERED body (a failed chunk
+            # raises above, so the text shipped). Best-effort: the answer is
+            # out, so a failed send is logged, never raised. Sent before the
+            # options card so the card stays next to its choices.
             try:
                 await self._client.send_message(
                     self._conversation_id,
@@ -786,7 +820,7 @@ class TeamsRenderer(Renderer):
         # ``_IMAGE_MARKER`` is the cheapest sound pre-check: extraction only ever
         # acts on ``![…](…)``, so a reply without the marker needs neither the root
         # lookup nor the scan. Wrong only in the safe direction.
-        if body and self.capabilities.files_outbound and _IMAGE_MARKER in body:
+        if self.capabilities.files_outbound and _IMAGE_MARKER in body:
             body, files = await self._extract_uploads(body)
         safe, redacted = await asyncio.to_thread(redact_for_display, body, _default_redactor)
         safe_choices: list[str] = []

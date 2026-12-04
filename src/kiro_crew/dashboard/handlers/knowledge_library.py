@@ -12,18 +12,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import date
 from functools import partial
 
 from aiohttp import web
 
 from kiro_crew._sqlite_compat import fts5_segment_for_index
-from kiro_crew.dashboard.handlers._shared import read_bounded_json
-from kiro_crew.dashboard.handlers.knowledge_access import (
-    _audited_write,
-    _require_knowledge_owner,
-    _sel_log,
-    _store,
+from kiro_crew.dashboard.handlers._shared import (
+    read_bounded_json,
+    require_owner_for_dashboard_caller,
 )
+from kiro_crew.dashboard.handlers.knowledge_access import _audited_write, _sel_log, _store
 from kiro_crew.executors import run_in_embed_pool
 from kiro_crew.knowledge.retrieval import HybridRetriever, vector_leg
 from kiro_crew.validation import clamp_query_offset
@@ -45,7 +44,7 @@ def _namespace_rows(store) -> list:
 
 async def list_namespaces(request: web.Request) -> web.Response:
     """GET /api/knowledge/namespaces -- all namespaces with item counts."""
-    owner_denied = await _require_knowledge_owner(request, "knowledge.namespaces.read")
+    owner_denied = await require_owner_for_dashboard_caller(request, "knowledge.namespaces.read")
     if owner_denied is not None:
         return owner_denied
     store = _store(request)
@@ -58,13 +57,21 @@ async def list_namespaces(request: web.Request) -> web.Response:
 # ---------- Items ----------
 
 
-def _attach_file_paths(store, items: list[dict]) -> None:
+def _attach_file_paths(store, items: list[dict], scope_source: str | None = None) -> None:
     """Attach _file_path to items for sub-grouping in the Sources UI.
 
     Folder/vault sources group by file path (from folder_file_state); the
     aggregate ``artifact`` source groups per-artifact, labelled with the
-    artifact name (from artifact_item_state, falling back to the slug)."""
-    source_ids = {i["source_id"] for i in items if i.get("source_id")}
+    artifact name (from artifact_item_state, falling back to the slug).
+
+    Under a source scope the labels come from THAT source's state only: an item
+    it holds by location is owned elsewhere, and the owner's file name is not
+    this source's. Such an item gets this source's label when its state lists
+    it, and none otherwise."""
+    if scope_source and scope_source != _NO_SOURCE:
+        source_ids = {scope_source}
+    else:
+        source_ids = {i["source_id"] for i in items if i.get("source_id")}
     if not source_ids:
         return
     ph = ",".join("?" * len(source_ids))
@@ -130,32 +137,51 @@ _SCOPED_SEARCH_START = 200
 _SCOPED_SEARCH_MAX = 20000
 
 
-async def _search_until_exhausted(retriever, q: str, limit: int) -> list[dict]:
+async def _search_until_exhausted(retriever, q: str, limit: int, status: str | None) -> list[dict]:
     """Retrieve hybrid-search candidates until the retriever runs out.
 
     A source scope is applied *after* ranking, so a fixed window can hide every
     matching item behind higher-ranked hits from other sources. Growing the
     window until the retriever returns fewer rows than requested means the
     caller has seen the whole ranking, so its filtered count is the true total.
+    ``status`` is passed to the retriever (``None`` searches every status).
     """
     want = max(limit * 3, _SCOPED_SEARCH_START)
     results: list[dict] = []
     while True:
-        results = await run_in_embed_pool(retriever.search, q, limit=want)
+        results = await run_in_embed_pool(retriever.search, q, limit=want, status=status)
         # Short read means the ranking is exhausted; nothing further to fetch.
         if len(results) < want or want >= _SCOPED_SEARCH_MAX:
             return results
         want = min(want * 2, _SCOPED_SEARCH_MAX)
 
 
-def _matches_source(item: dict, source_id: str) -> bool:
-    """True when `item` belongs to `source_id`. The `__none__` sentinel matches
+#: An item a source holds: it owns it, or it is a location of it after a
+#: duplicate collapse (`source_locations`). Binds the source id twice. The
+#: same union `source_counts` counts, so a source's list matches its badge.
+_HELD_BY_SOURCE = (
+    "(i.source_id = ? OR EXISTS (SELECT 1 FROM source_locations sl "
+    "WHERE sl.item_id = i.id AND sl.source_id = ?))"
+)
+
+
+def _located_item_ids(store, source_id: str) -> frozenset[str]:
+    """Ids of the items `source_id` holds by location rather than ownership."""
+    rows = store.db.execute(
+        "SELECT item_id FROM source_locations WHERE source_id = ?", (source_id,)
+    ).fetchall()
+    return frozenset(r["item_id"] for r in rows)
+
+
+def _matches_source(item: dict, source_id: str, located: frozenset[str] = frozenset()) -> bool:
+    """True when `source_id` holds `item`: it owns it, or `item` is in `located`
+    (the items the source is a location of). The `__none__` sentinel matches
     items with no source (NULL or empty string), mirroring how the list view
     groups sourceless items into a single 'No source' bucket."""
     own = item.get("source_id")
     if source_id == _NO_SOURCE:
         return not own
-    return own == source_id
+    return own == source_id or item.get("id") in located
 
 
 def _load_items_by_id(store, item_ids: list[str]) -> dict[str, dict]:
@@ -181,8 +207,37 @@ def _load_items_by_id(store, item_ids: list[str]) -> dict[str, dict]:
     return out
 
 
+# The list's orders. The default groups by source; a date order sorts by the day
+# the item was added (``created_at``), with the rowid making page edges stable.
+_SOURCE_ORDER = "s.updated_at DESC, i.chunk_index ASC"
+_DATE_ORDER = {
+    "newest": "i.created_at DESC, i.rowid DESC",
+    "oldest": "i.created_at ASC, i.rowid ASC",
+}
+
+
+def _is_day(value: str) -> bool:
+    """True for a calendar day spelled ``YYYY-MM-DD``, the prefix ``created_at`` carries."""
+    try:
+        return date.fromisoformat(value).isoformat() == value
+    except ValueError:
+        return False
+
+
+def _added_within(item: dict, added_from: str, added_to: str) -> bool:
+    """True when the item's added day is inside the inclusive range (an empty bound is open)."""
+    day = (item.get("created_at") or "")[:10]
+    return (not added_from or day >= added_from) and (not added_to or day <= added_to)
+
+
 def _items_page(
-    store, where_clause: str, params: list, limit: int, offset: int
+    store,
+    where_clause: str,
+    params: list,
+    limit: int,
+    offset: int,
+    order_by: str,
+    scope_source: str | None = None,
 ) -> tuple[int, list[dict]]:
     """One page of the item listing, with its total, in one off-loop take.
 
@@ -198,17 +253,17 @@ def _items_page(
         f"SELECT COUNT(*) FROM items i WHERE {where_clause}", params  # noqa: S608
     ).fetchone()[0]
     rows = store.db.execute(
-        f"SELECT i.* FROM items i LEFT JOIN sources s ON i.source_id = s.id WHERE {where_clause} ORDER BY s.updated_at DESC, i.chunk_index ASC LIMIT ? OFFSET ?",  # noqa: S608, E501
+        f"SELECT i.* FROM items i LEFT JOIN sources s ON i.source_id = s.id WHERE {where_clause} ORDER BY {order_by} LIMIT ? OFFSET ?",  # noqa: S608, E501
         [*params, limit, offset],
     ).fetchall()
     items = [store._serialize_item(r) for r in rows]
-    _attach_file_paths(store, items)
+    _attach_file_paths(store, items, scope_source)
     return total, items
 
 
 async def list_items(request: web.Request) -> web.Response:
     """GET /api/knowledge/items -- list/search with pagination."""
-    owner_denied = await _require_knowledge_owner(request, "knowledge.items.read")
+    owner_denied = await require_owner_for_dashboard_caller(request, "knowledge.items.read")
     if owner_denied is not None:
         return owner_denied
     store = _store(request)
@@ -220,11 +275,21 @@ async def list_items(request: web.Request) -> web.Response:
     # group, so its pager math must see that source's total, not the global one.
     # The sentinel "__none__" selects items with no source at all.
     source_id = request.query.get("source_id")
+    sort = request.query.get("sort") or ""
+    added_from = request.query.get("added_from") or ""
+    added_to = request.query.get("added_to") or ""
     try:
         page = max(1, int(request.query.get("page", 1)))
         limit = min(100, max(1, int(request.query.get("limit", 20))))
     except ValueError:
         return web.json_response({"error": "invalid page/limit"}, status=400)
+    if (sort and sort not in _DATE_ORDER) or not all(
+        _is_day(d) for d in (added_from, added_to) if d
+    ):
+        return web.json_response(
+            {"error": "invalid sort/added_from/added_to", "code": "invalid_query_params"},
+            status=400,
+        )
 
     if q:
         # Use hybrid search: FTS5 keyword + graph traversal + optional vector + RRF fusion.
@@ -243,6 +308,9 @@ async def list_items(request: web.Request) -> web.Response:
         # escalate the candidate pool until retrieval is exhausted (it returns
         # fewer rows than asked for), which makes the scoped total exact.
         offset = (page - 1) * limit
+        located: frozenset[str] = frozenset()
+        if source_id and source_id != _NO_SOURCE:
+            located = await asyncio.to_thread(_located_item_ids, store, source_id)
 
         async def _ranked_matches(results: list[dict]) -> list[dict]:
             # Batch fetch all candidate items (avoid N+1). The candidate pool
@@ -263,15 +331,23 @@ async def list_items(request: web.Request) -> web.Response:
                     continue
                 if namespace and item.get("namespace") != namespace:
                     continue
-                if source_id and not _matches_source(item, source_id):
+                if source_id and not _matches_source(item, source_id, located):
+                    continue
+                if not _added_within(item, added_from, added_to):
                     continue
                 item["_score"] = r["score"]
                 item["_match_type"] = r["match_type"]
                 matches.append(item)
             return matches
 
+        # The status filter goes into retrieval too, so every leg ranks only
+        # that status, and "All statuses" (no status) searches every status.
+        # Agent search keeps the retriever's "active" default.
+        search_status = status or None
         if source_id:
-            filtered = await _ranked_matches(await _search_until_exhausted(retriever, q, limit))
+            filtered = await _ranked_matches(
+                await _search_until_exhausted(retriever, q, limit, search_status)
+            )
         else:
             # type/status/namespace are post-ranking filters too, but the
             # dashboard sends status=active on every search, so exhausting the
@@ -281,10 +357,14 @@ async def list_items(request: web.Request) -> web.Response:
             # rows: a narrow filter finds its matches, and a filter most hits
             # pass costs one retriever call, as an unfiltered search does.
             want = limit * 3
-            need = max(want, offset + limit)
-            narrowed = bool(item_type or status or namespace)
+            # A date order re-sorts the whole window, so its size must not
+            # depend on the page asked for, or pages would slice different orders.
+            need = want if sort else max(want, offset + limit)
+            narrowed = bool(item_type or status or namespace or added_from or added_to)
             while True:
-                results = await run_in_embed_pool(retriever.search, q, limit=want)
+                results = await run_in_embed_pool(
+                    retriever.search, q, limit=want, status=search_status
+                )
                 filtered = await _ranked_matches(results)
                 if (
                     not narrowed
@@ -294,9 +374,12 @@ async def list_items(request: web.Request) -> web.Response:
                 ):
                     break
                 want = min(max(want * 2, _SCOPED_SEARCH_START), _SCOPED_SEARCH_MAX)
+        if sort:
+            # Stable, so items added at the same moment keep their relevance order.
+            filtered.sort(key=lambda i: i.get("created_at") or "", reverse=sort == "newest")
         total = len(filtered)
         items = filtered[offset : offset + limit]
-        await asyncio.to_thread(_attach_file_paths, store, items)
+        await asyncio.to_thread(_attach_file_paths, store, items, source_id)
         return web.json_response({"items": items, "total": total, "page": page, "limit": limit})
     else:
         where, params = ["1=1"], []  # type: list[str], list[object]
@@ -312,15 +395,30 @@ async def list_items(request: web.Request) -> web.Response:
         if source_id == _NO_SOURCE:
             where.append("(i.source_id IS NULL OR i.source_id = '')")
         elif source_id:
-            where.append("i.source_id = ?")
-            params.append(source_id)
+            # What the source HOLDS, as `source_counts` counts it: owned items
+            # plus items it is a location of after a duplicate collapse.
+            where.append(_HELD_BY_SOURCE)
+            params.extend((source_id, source_id))
+        if added_from:
+            where.append("substr(i.created_at, 1, 10) >= ?")
+            params.append(added_from)
+        if added_to:
+            where.append("substr(i.created_at, 1, 10) <= ?")
+            params.append(added_to)
         where_clause = " AND ".join(where)
         # The derived offset is bound as a SQLite parameter below, so it takes
         # the same ceiling every offset-binding route applies; the search branch
         # above slices a Python list and needs none.
         offset = clamp_query_offset((page - 1) * limit)
         total, items = await asyncio.to_thread(
-            _items_page, store, where_clause, params, limit, offset
+            _items_page,
+            store,
+            where_clause,
+            params,
+            limit,
+            offset,
+            _DATE_ORDER.get(sort, _SOURCE_ORDER),
+            source_id,
         )
         return web.json_response({"items": items, "total": total, "page": page, "limit": limit})
 
@@ -380,7 +478,7 @@ def _item_detail(store, item_id: str) -> dict | None:
 
 async def get_item(request: web.Request) -> web.Response:
     """GET /api/knowledge/items/{id} -- single item with entities, relations, source_locations."""
-    owner_denied = await _require_knowledge_owner(request, "knowledge.item.read")
+    owner_denied = await require_owner_for_dashboard_caller(request, "knowledge.item.read")
     if owner_denied is not None:
         return owner_denied
     store = _store(request)
@@ -392,7 +490,7 @@ async def get_item(request: web.Request) -> web.Response:
 
 async def update_item(request: web.Request) -> web.Response:
     """PATCH /api/knowledge/items/{id} -- update fields."""
-    owner_denied = await _require_knowledge_owner(request, "knowledge.item.update")
+    owner_denied = await require_owner_for_dashboard_caller(request, "knowledge.item.update")
     if owner_denied is not None:
         return owner_denied
     store = _store(request)
@@ -412,6 +510,21 @@ async def update_item(request: web.Request) -> web.Response:
             del fields[column]
     if not fields:
         return web.json_response({"error": "no valid fields"}, status=400)
+    # JSON allows escaped lone surrogates; UTF-8 does not, and SQLite binds a
+    # string as UTF-8. A list or dict is stored as ASCII-escaped JSON, so only
+    # a plain string can fail here.
+    for column, value in fields.items():
+        if isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                return web.json_response(
+                    {
+                        "error": f"{column} contains characters that cannot be encoded",
+                        "code": "text_not_encodable",
+                    },
+                    status=400,
+                )
     await _audited_write(
         partial(store.update_item, item_id, **fields),
         event="item.update",
@@ -422,7 +535,7 @@ async def update_item(request: web.Request) -> web.Response:
 
 async def delete_item(request: web.Request) -> web.Response:
     """DELETE /api/knowledge/items/{id}."""
-    owner_denied = await _require_knowledge_owner(request, "knowledge.item.delete")
+    owner_denied = await require_owner_for_dashboard_caller(request, "knowledge.item.delete")
     if owner_denied is not None:
         return owner_denied
     store = _store(request)
@@ -454,7 +567,7 @@ async def delete_item(request: web.Request) -> web.Response:
 
 async def get_item_content(request: web.Request) -> web.Response:
     """GET /api/knowledge/items/{id}/content -- plain text for clipboard."""
-    owner_denied = await _require_knowledge_owner(request, "knowledge.item.content.read")
+    owner_denied = await require_owner_for_dashboard_caller(request, "knowledge.item.content.read")
     if owner_denied is not None:
         return owner_denied
     store = _store(request)
@@ -482,7 +595,7 @@ def _entity_list_rows(store, where_clause: str, params: list) -> list:
 
 async def list_entities(request: web.Request) -> web.Response:
     """GET /api/knowledge/entities."""
-    owner_denied = await _require_knowledge_owner(request, "knowledge.entities.read")
+    owner_denied = await require_owner_for_dashboard_caller(request, "knowledge.entities.read")
     if owner_denied is not None:
         return owner_denied
     store = _store(request)
@@ -507,7 +620,7 @@ async def list_entities(request: web.Request) -> web.Response:
 
 async def get_entity_graph(request: web.Request) -> web.Response:
     """GET /api/knowledge/entities/{id}/graph -- D3-compatible subgraph."""
-    owner_denied = await _require_knowledge_owner(request, "knowledge.entity.graph.read")
+    owner_denied = await require_owner_for_dashboard_caller(request, "knowledge.entity.graph.read")
     if owner_denied is not None:
         return owner_denied
     store = _store(request)
@@ -534,7 +647,7 @@ async def get_entity_graph(request: web.Request) -> web.Response:
 
 async def get_entity_items(request: web.Request) -> web.Response:
     """GET /api/knowledge/entities/by-name/{name}/items -- items containing entity."""
-    owner_denied = await _require_knowledge_owner(request, "knowledge.entity.items.read")
+    owner_denied = await require_owner_for_dashboard_caller(request, "knowledge.entity.items.read")
     if owner_denied is not None:
         return owner_denied
     store = _store(request)
@@ -604,7 +717,7 @@ def _related_items(store, item_id: str, limit: int) -> list[dict]:
 
 async def get_related_items(request: web.Request) -> web.Response:
     """GET /api/knowledge/items/{id}/related -- items sharing entities with given item."""
-    owner_denied = await _require_knowledge_owner(request, "knowledge.item.related.read")
+    owner_denied = await require_owner_for_dashboard_caller(request, "knowledge.item.related.read")
     if owner_denied is not None:
         return owner_denied
     store = _store(request)
@@ -626,7 +739,7 @@ async def get_full_graph(request: web.Request) -> web.Response:
       source_id: comma-separated source IDs to filter entities by. When set,
         only entities mentioned in items belonging to those sources are included.
     """
-    owner_denied = await _require_knowledge_owner(request, "knowledge.graph.read")
+    owner_denied = await require_owner_for_dashboard_caller(request, "knowledge.graph.read")
     if owner_denied is not None:
         return owner_denied
     store = _store(request)
@@ -712,7 +825,7 @@ async def source_counts(request: web.Request) -> web.Response:
     source's unfiltered, all-namespace total and would over-report whenever a
     filter is on. Sourceless items are reported under the `__none__` key.
     """
-    owner_denied = await _require_knowledge_owner(request, "knowledge.source_counts.read")
+    owner_denied = await require_owner_for_dashboard_caller(request, "knowledge.source_counts.read")
     if owner_denied is not None:
         return owner_denied
     store = _store(request)
@@ -793,7 +906,7 @@ def _stats_counts(store, with_embedded: bool) -> tuple[dict, int]:
 
 async def get_stats(request: web.Request) -> web.Response:
     """GET /api/knowledge/stats."""
-    owner_denied = await _require_knowledge_owner(request, "knowledge.stats.read")
+    owner_denied = await require_owner_for_dashboard_caller(request, "knowledge.stats.read")
     if owner_denied is not None:
         return owner_denied
     store = _store(request)

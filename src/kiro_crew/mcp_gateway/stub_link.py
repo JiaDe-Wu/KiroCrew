@@ -14,6 +14,8 @@ read and patch them there. This module owns:
   typed refusal kiro-cli gets when the daemon is out of capacity
   (:func:`_serve_capacity_refusal`), and the ``initialize`` a reconnect replays
   (:func:`_replay_initialize`);
+* the server with no tools a ``--refuse`` stub answers as, never reaching the daemon
+  (:func:`_serve_refusal`);
 * the reconnect after a live connection dies: its budget, its backoff, and the bounded
   hold of kiro-cli's requests while the link is down (:func:`_reconnect`,
   :func:`_drain_while_disconnected`, :func:`_reconnect_while_draining`).
@@ -233,7 +235,8 @@ _CAPACITY_ERROR_CODE = -32001
 #: matching is the only classifier available for it. Only the stable leading
 #: clause is matched -- the remedy clause after it names an env prefix that HAS
 #: already changed across versions (``MC_MCP_TARGET_`` -> ``KIROCREW_MCP_TARGET_``).
-#: A test pins this against the live gatewayd string so the two cannot drift.
+#: A test builds the error from a copy of gatewayd's message, not from its raise
+#: site, so a change to that wording must update this fragment by hand.
 TARGET_UNKNOWN_REASON = "no target mapping for server"
 
 
@@ -312,11 +315,17 @@ def must_degrade_nonce_blind(server: str, poolable: bool, capabilities: list[str
 
 
 class FallbackRequestedError(Exception):
-    """Handshake cannot complete; caller must exec the real backend."""
+    """Handshake cannot complete; caller must exec the real backend.
 
-    def __init__(self, reason: str) -> None:
+    ``reject_class`` is the daemon's ``class`` on a ``rejected`` Register, so the
+    stub can tell a refusal of this caller (``isolation``, a confined runtime)
+    from any other reason to run the server itself.
+    """
+
+    def __init__(self, reason: str, reject_class: Optional[str] = None) -> None:
         super().__init__(reason)
         self.reason = reason
+        self.reject_class = reject_class
 
 
 class StaleGenerationError(FallbackRequestedError):
@@ -345,37 +354,55 @@ async def handshake(
     except (FileNotFoundError, ConnectionRefusedError, OSError) as exc:
         raise FallbackRequestedError(f"connect failed: {exc}") from exc
 
+    handed_off = False
     try:
-        await _write_frame(writer, payload)
-        resp = await _read_frame(reader)
-    except (OSError, ConnectionError, json.JSONDecodeError) as exc:
-        await _safe_close(writer)
-        raise FallbackRequestedError(f"register io failed: {exc}") from exc
+        try:
+            await _write_frame(writer, payload)
+            resp = await _read_frame(reader)
+        except (OSError, ConnectionError, json.JSONDecodeError) as exc:
+            raise FallbackRequestedError(f"register io failed: {exc}") from exc
 
-    if resp is None:
-        await _safe_close(writer)
-        raise FallbackRequestedError("gateway closed during handshake")
+        if resp is None:
+            raise FallbackRequestedError("gateway closed during handshake")
 
-    msg_type = resp.get("type")
-    if msg_type == "registered":
-        expected_generation = payload.get("stub_code_fingerprint")
-        if isinstance(expected_generation, str) and expected_generation:
-            daemon_generation = resp.get("fingerprint")
-            if not isinstance(daemon_generation, str) or not daemon_generation:
-                await _safe_close(writer)
-                raise StaleGenerationError(
-                    "gateway did not report its code fingerprint; using direct execution"
-                )
-            if daemon_generation != expected_generation:
-                await _safe_close(writer)
-                raise StaleGenerationError(
-                    "gateway code fingerprint does not match this stub; using direct execution"
-                )
-        return reader, writer, payload["stub_uuid"], resp
-    await _safe_close(writer)
-    if msg_type == "rejected":
-        raise FallbackRequestedError(f"gateway rejected: {resp.get('reason', '?')}")
-    raise FallbackRequestedError(f"unexpected handshake reply: type={msg_type!r}")
+        msg_type = resp.get("type")
+        if msg_type == "registered":
+            expected_generation = payload.get("stub_code_fingerprint")
+            if isinstance(expected_generation, str) and expected_generation:
+                daemon_generation = resp.get("fingerprint")
+                if not isinstance(daemon_generation, str) or not daemon_generation:
+                    raise StaleGenerationError(
+                        "gateway did not report its code fingerprint; using direct execution"
+                    )
+                if daemon_generation != expected_generation:
+                    raise StaleGenerationError(
+                        "gateway code fingerprint does not match this stub; using direct execution"
+                    )
+            result = (reader, writer, payload["stub_uuid"], resp)
+            handed_off = True
+            return result
+        if msg_type == "rejected":
+            cls = resp.get("class")
+            raise FallbackRequestedError(
+                f"gateway rejected: {resp.get('reason', '?')}",
+                reject_class=cls if isinstance(cls, str) else None,
+            )
+        raise FallbackRequestedError(f"unexpected handshake reply: type={msg_type!r}")
+    finally:
+        if not handed_off:
+            # A cancelled Register must release the pipe synchronously: awaiting
+            # wait_closed here can itself be cancelled or stall on a stuck peer.
+            try:
+                abort = getattr(writer.transport, "abort", None)
+                if callable(abort):
+                    try:
+                        abort()
+                    except Exception:
+                        writer.close()
+                else:
+                    writer.close()
+            except Exception:
+                logger.debug("failed to close unsuccessful gateway Register", exc_info=True)
 
 
 #: Replay outcomes. The distinction is the whole point: a REFUSAL will answer the
@@ -597,6 +624,115 @@ async def _serve_capacity_refusal(
         except (asyncio.TimeoutError, OSError, ValueError):
             return 1
     return 0
+
+
+#: The ``protocolVersion`` a refusing stub answers ``initialize`` with: the one Kiro
+#: Crew's own MCP servers answer kiro-cli with (``mcp_shared_dispatch``).
+_REFUSAL_PROTOCOL_VERSION = "2024-11-05"
+#: The list requests a refusing stub answers with an empty list, by result key.
+_REFUSAL_EMPTY_LISTS = {
+    "tools/list": "tools",
+    "prompts/list": "prompts",
+    "resources/list": "resources",
+    "resources/templates/list": "resourceTemplates",
+}
+#: JSON-RPC "method not found", the answer to any other request a refusing stub gets.
+_METHOD_NOT_FOUND = -32601
+#: The one tool a refusing stub that has a reason lists, so the reason reaches the
+#: model: a server with no tools, or one whose ``initialize`` fails, leaves the
+#: catalogue with nothing said.
+_UNAVAILABLE_TOOL = "unavailable"
+
+
+def _refusal_reply(msg: dict, server: str, reason: str = "") -> dict:
+    """What a refusing stub answers request *msg* with: the reply of a server with no tools.
+
+    With a *reason* the server names it instead: in the handshake's
+    ``instructions``, as the description of the one tool it lists
+    (:data:`_UNAVAILABLE_TOOL`), and as the tool error every call of it returns.
+    """
+    method = msg.get("method")
+    reply: dict = {"jsonrpc": "2.0", "id": msg["id"]}
+    if method == "initialize":
+        reply["result"] = {
+            "protocolVersion": _REFUSAL_PROTOCOL_VERSION,
+            "capabilities": {"tools": {}} if reason else {},
+            "serverInfo": {"name": server, "version": "0"},
+        }
+        if reason:
+            reply["result"]["instructions"] = reason
+    elif method == "ping":
+        reply["result"] = {}
+    elif reason and method == "tools/list":
+        schema = {"type": "object", "properties": {}}
+        tool = {"name": _UNAVAILABLE_TOOL, "description": reason, "inputSchema": schema}
+        reply["result"] = {"tools": [tool]}
+    elif reason and method == "tools/call":
+        reply["result"] = {"content": [{"type": "text", "text": reason}], "isError": True}
+    elif isinstance(method, str) and method in _REFUSAL_EMPTY_LISTS:
+        reply["result"] = {_REFUSAL_EMPTY_LISTS[method]: []}
+    else:
+        reply["error"] = {
+            "code": _METHOD_NOT_FOUND,
+            "message": reason or f"MCP server {server!r} serves nothing to this agent",
+        }
+    return reply
+
+
+async def _serve_refusal(
+    session: StubSession,
+    *,
+    server: str,
+    reason: str = "",
+    stop_event: Optional[asyncio.Event] = None,
+) -> int:
+    """Answer kiro-cli as an MCP server with no tools until it hangs up.
+
+    What a ``--refuse`` stub runs (``rewriter_spec._refusing_stub_entry``): the
+    agent's ``tools`` does not name *server*, whose env holds a ``secret://``
+    reference, and the entry exists so the host's own ``mcp.json`` merge, which
+    would start the server with the literal reference, is outranked. Nothing is
+    started and the gateway is never reached, so no approval of a target for
+    *server* can serve this agent its tools. Answering as an empty server, rather
+    than exiting, keeps the session from reporting a server that failed to start,
+    which is not what happened. Notifications are dropped (they have no id to
+    answer). Returns the process exit code.
+
+    A confined chat's stub runs it with a *reason* for a server it cannot start
+    itself (``stub_fallback._secret_refusal_reason``), so the model is told why the
+    server is not available (:func:`_refusal_reply`). *stop_event*, set by the
+    stub's signal handlers, ends the loop as stdin EOF does.
+    """
+    stop = asyncio.ensure_future(stop_event.wait()) if stop_event is not None else None
+    try:
+        while True:
+            read = asyncio.ensure_future(session.next_line())
+            waiting: "set[asyncio.Future[Any]]" = {read} if stop is None else {read, stop}
+            done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+            if read not in done:
+                read.cancel()
+                return 0
+            try:
+                line = read.result()
+            except Exception:  # pragma: no cover -- stdin reader died
+                return 1
+            if not line:
+                return 0
+            msg = parse_json_object_line(line)
+            if msg is None or "method" not in msg or "id" not in msg:
+                continue
+            reply = _refusal_reply(msg, server, reason)
+            payload = (json.dumps(reply, separators=(",", ":")) + "\n").encode("utf-8")
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(_write_stdout_line, payload),
+                    timeout=_ERROR_EMIT_TIMEOUT_SECS,
+                )
+            except (asyncio.TimeoutError, OSError, ValueError):
+                return 1
+    finally:
+        if stop is not None:
+            stop.cancel()
 
 
 def _split_abandoned_ids(session: StubSession) -> tuple[list, Any]:
@@ -968,6 +1104,9 @@ async def _reconnect(
                     # rejection): the target, not the moment. ``initialize`` is
                     # long consumed, so the cold-start exec is not available;
                     # refuse this generation.
+                    session.target_withdrawn = TARGET_UNKNOWN_REASON in str(
+                        (verdict or {}).get("reason") or ""
+                    )
                     logger.warning(
                         "stub reconnect: gateway rejected ensure_backend (%s: %s); "
                         "refusing pool=%s",

@@ -147,7 +147,9 @@ def _canonical_prefix(pattern: str, project_dir: str | Path | None = None) -> st
     The prefix is resolved through ``validate_file_path``, which applies the
     Windows UNC gate before any resolution and refuses sensitive paths: a
     mapping glob comes from an agent spec, possibly a project's, so resolving
-    it directly could open an SMB connection to a host the spec names. A
+    it directly could open an SMB connection to a host the spec names. It asks
+    the canonical gate, so a bulk caller off the event loop is answered inline
+    rather than with one ``mc-pathres`` round trip per glob. A
     prefix inside *project_dir* is never resolved, because project paths are
     walked by descriptor and not canonicalized before consent. Returns None
     for a refused, project-local or wildcard-first pattern.
@@ -163,7 +165,7 @@ def _canonical_prefix(pattern: str, project_dir: str | Path | None = None) -> st
             os.path.abspath(literal_prefix), (os.path.abspath(project_dir),)
         ):
             return None
-        return sk.validate_file_path(literal_prefix)
+        return sk.validate_file_path(literal_prefix, canonical_gate=True)
     except (OSError, ValueError):
         return None
 
@@ -215,8 +217,8 @@ def _spelled_canonically(pattern: str, project_dir: str | Path | None) -> bool:
     """True when *pattern*'s literal prefix already resolves to itself (POSIX only).
 
     :func:`_canonical_glob` then returns *pattern* whether the sensitive-path gate
-    admits the prefix or refuses it, so the gate's pooled check can be skipped
-    without changing the result. The ``realpath`` here is the one
+    admits the prefix or refuses it, so the gate can be skipped without changing
+    the result. The ``realpath`` here is the one
     ``validate_file_path`` runs on the same thread. Windows, and any UNC-shaped
     prefix, always take the gate: ``realpath`` on a UNC prefix is the SMB probe the
     gate screens first. A project-local prefix is never resolved, as in
@@ -258,8 +260,8 @@ def _with_canonical_globs(
     *cache* memoises each glob's canonical spelling across the calls of one
     pass. The dashboard annotation calls this once per agent, and many agents
     name the same skill path, so a shared memo resolves each DISTINCT glob once
-    (one ``realpath`` and at most one pooled sensitive-path check) instead of
-    once per mention. The spelling depends only on ``(glob, project_dir)`` and
+    (one ``realpath`` and at most one sensitive-path check) instead of once per
+    mention. The spelling depends only on ``(glob, project_dir)`` and
     the filesystem at that moment, so the memo is a single pass's scratch
     space; omit it for a one-off call.
     """
@@ -279,7 +281,7 @@ def _with_canonical_globs(
     return out
 
 
-def _matches_any(path: str, globs: list[str]) -> bool:
+def _matches_any(path: str, globs: list[str], resolved: dict[str, str] | None = None) -> bool:
     """True if *path* matches any fnmatch glob in *globs*.
 
     Narrows the injected skills block to an agent template's
@@ -288,15 +290,24 @@ def _matches_any(path: str, globs: list[str]) -> bool:
     listed path. Callers comparing against resolved catalog paths pass the
     globs through :func:`_with_canonical_globs` so a glob spelled through a
     symlink (a symlinked ``$HOME``) matches as well.
+
+    *resolved* memoises each path's resolved form (the path itself when it
+    does not resolve) across the calls of one pass, as that function's cache
+    does for globs: a caller matching one catalog against many resources
+    resolves each path once, not once per resource. Omit it for a one-off call.
     """
     if not path:
         return False
     if any(fnmatch.fnmatch(path, g) for g in globs):
         return True
-    try:
-        real = str(Path(path).resolve(strict=True))
-    except OSError:
-        return False
+    real = resolved.get(path) if resolved is not None else None
+    if real is None:
+        try:
+            real = str(Path(path).resolve(strict=True))
+        except OSError:
+            real = path
+        if resolved is not None:
+            resolved[path] = real
     return real != path and any(fnmatch.fnmatch(real, g) for g in globs)
 
 
@@ -676,7 +687,8 @@ def _snapshot_trusted_locked(loader: SkillsLoader) -> bool:
     watermark is per loader, so another loader's failed drop does not turn this
     one's tier off):
     ``_snapshot_clean_generation`` is the newest generation a committed drop
-    covers. An invalidation moves ``_catalog_generation`` before it drops, so the
+    covers, carried along by a root-set change (``_retire_root_set``), which
+    stales no stored row. An invalidation moves ``_catalog_generation`` before it drops, so the
     tier is off while that drop runs and stays off if it fails, until a later drop
     lands: another invalidation's, or the next build's, which folds it into its
     own store (``store_catalog(drop_first=True)``).
@@ -985,13 +997,16 @@ def _get_released_app_names(
     """The released apps (:func:`_released_app_names`) whose packaged copy *rows* hold.
 
     Asked only when a row's key is a packaged skill naming an app, so a catalog
-    holding no such copy reads no adoption state. The released set is kept for the
-    catalog TTL, like the disabled set.
+    holding no such copy reads no adoption state. A key whose copy the package does
+    not ship takes its app from ``skills_builtin_provenance._recorded_skill_apps``, so
+    a host's installed copy stays withheld. The released set is kept for the catalog
+    TTL, like the disabled set.
     """
     from kiro_crew import skills as sk  # circular import: the facade imports this module
+    from kiro_crew.skills_builtin_provenance import _recorded_skill_apps
 
-    claims = _packaged_app_claims(str(sk._BUILTIN_SKILLS_DIR))
-    owners = {claims[key] for key, _path, _within in rows if key in claims}
+    claims, recorded = _packaged_app_claims(str(sk._BUILTIN_SKILLS_DIR)), _recorded_skill_apps()
+    owners = {claims.get(k) or recorded[k] for k, _p, _w in rows if k in claims or k in recorded}
     if not owners:
         return frozenset()
     now = time.monotonic()
@@ -1000,6 +1015,36 @@ def _get_released_app_names(
     released = _released_app_names()
     loader._released_apps_cache = (now + sk._ITER_CACHE_TTL_SECS, released)
     return released & owners
+
+
+def _prime_gate_frontmatter(loader: SkillsLoader, rows: list[tuple[str, Path, str | None]]) -> None:
+    """Cache each flat row's saved metadata as its frontmatter, as ``list_skills`` does.
+
+    Until a walk vets the stored rows, the gate's read of a flat row's ``app:`` line
+    pays :func:`_vet_unconfined_path`; a saved row whose stat fingerprint still
+    matches answers it instead, as it answers every gate pass after the listing.
+    """
+    if loader._search_index is None:
+        return
+    answered = (loader._fm_cache, loader._walk_vetted)
+    unread = [
+        (key, path)
+        for key, path, within in rows
+        if within is None and "/" not in key and not any(str(path) in a for a in answered)
+    ]
+    if not unread:
+        return
+    saved = loader._search_index.metadata_snapshot()
+    for key, path in unread:
+        stored = saved.get(str(path))
+        if stored is None or stored[1].get("_catalog_key") != key:
+            continue
+        try:
+            st = path.stat()
+        except (OSError, ValueError):
+            continue
+        if stored[0] == f"{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}:{st.st_mtime_ns}:{st.st_size}":
+            loader._fm_cache[str(path)] = (st.st_mtime, stored[1])
 
 
 def _hidden_by_app(
@@ -1028,7 +1073,7 @@ def _iter_visible(
     """Return the first ``(name, skill_file, within)`` per key, minus app-gated skills.
 
     The gate is :func:`_hidden_by_app`. ``_owning_app`` resolves real paths, so
-    filtering the whole catalog costs a few ``realpath`` walks per skill, and
+    filtering the whole catalog costs a ``realpath`` walk per skill, and
     context assembly asks several times a turn. ``_iter_rows`` hands back the SAME
     cached list until the catalog is rebuilt, so the filtered rows are kept against
     that list object and the disabled and released sets and reused while all three
@@ -1048,11 +1093,9 @@ def _iter_visible(
     memo = loader._visible_memo.get(id(rows))
     if memo is not None and memo[0] is rows and memo[1] == gates:
         return memo[2]
-    visible = [
-        row
-        for row in _first_per_key(rows)
-        if not _hidden_by_app(loader, row, disabled_apps, released_apps)
-    ]
+    first = _first_per_key(rows)
+    _prime_gate_frontmatter(loader, first)
+    visible = [r for r in first if not _hidden_by_app(loader, r, disabled_apps, released_apps)]
     if len(rows) > _VISIBLE_MEMO_MAX_ROWS:
         return visible
     # Holding `rows` keeps its id from being reused while the entry lives; a
@@ -1212,6 +1255,8 @@ def _scoped_entries(
     for key, path, _within in rows:
         winners.setdefault(key, path)
     admitted_copy_roots = loader._snapshot_admitted_roots()
+    if disabled or released:
+        _prime_gate_frontmatter(loader, rows)
     entries = [
         sk._ScopedSkillEntry(*row)
         for row in rows
@@ -1340,36 +1385,20 @@ def _iter_uncached(
     seen = {name for name, _, _ in results}
     # A root listed twice, or linked into the skills dir, yields one copy twice;
     # only distinct copies are kept, compared in the resolved form used below.
-    kept = {(name, sk.validate_file_path(str(path)) or str(path)) for name, path, _ in results}
-    # (root, confine_to): only the project root is confined — see
-    # _iter_skill_files. Extra paths keep the provider-root allowance.
-    roots: list[tuple[Path, tuple[str, ...] | None]] = [
-        (extra, None) for extra in loader._extra_paths
-    ]
-    if project_key:
-        project_root = Path(project_key) / ".kiro" / "skills"
-        # Appended LAST so a repository cannot shadow a same-named skill
-        # the operator installed globally. The confined walker opens the
-        # project root and every descendant component relative to no-follow
-        # directory handles; no path probe occurs before that confinement.
-        roots.append((project_root, (project_key,)))
-    for root, confine in roots:
-        for name, skill_file in sk._iter_skill_files(root, confine_to=confine):
-            if confine is not None:
-                if name in seen:
-                    # A project copy never sits behind an operator-installed
-                    # one, so it is not kept for a mapping to select.
-                    continue
-                # The descriptor-anchored walker already admitted this
-                # lexical name. Resolving it here would reintroduce the
-                # link-swap/UNC probe the walk exists to prevent. Reads are
-                # re-confined at their own descriptor-pinned choke point.
-                results.append((name, skill_file, confine[0]))
-                seen.add(name)
-                continue
+    # canonical_gate: this walk runs on a worker thread, where the gate judges
+    # the realpath it computed inline instead of queueing on mc-pathres; on the
+    # event loop the same keyword keeps the bounded gate.
+    kept = {
+        (name, sk.validate_file_path(str(path), canonical_gate=True) or str(path))
+        for name, path, _ in results
+    }
+    # Extra paths keep the provider-root allowance (unconfined); only the project
+    # root is confined — see _iter_skill_files.
+    for extra in loader._extra_paths:
+        for name, skill_file in sk._iter_skill_files(extra, confine_to=None):
             # Route through hooks validation (resolves symlinks + sensitive
             # check) so files read later during trigger matching are vetted.
-            resolved = sk.validate_file_path(str(skill_file))
+            resolved = sk.validate_file_path(str(skill_file), canonical_gate=True)
             if resolved is None:
                 continue
             # The vetted root travels WITH the item. Containment is only
@@ -1382,7 +1411,54 @@ def _iter_uncached(
             kept.add((name, resolved))
             results.append((name, Path(resolved), None))
             seen.add(name)
+    if project_key:
+        results.extend(_project_rows(project_key, seen))
     return results
+
+
+def _project_rows(project_key: str, held: set[str]) -> list[tuple[str, Path, str | None]]:
+    """The project root's rows, each confined to *project_key*, whose names *held* lacks.
+
+    Appended LAST so a repository cannot shadow a same-named skill the operator
+    installed globally: *held* is every name an earlier root holds. The confined
+    walker opens the project root and every descendant component relative to
+    no-follow directory handles; no path probe occurs before that confinement.
+    """
+    from kiro_crew import skills as sk  # circular import: the facade imports this module
+
+    names = set(held)
+    rows: list[tuple[str, Path, str | None]] = []
+    project_root = Path(project_key) / ".kiro" / "skills"
+    for name, skill_file in sk._iter_skill_files(project_root, confine_to=(project_key,)):
+        if name in names:
+            # A project copy never sits behind an operator-installed
+            # one, so it is not kept for a mapping to select.
+            continue
+        # The descriptor-anchored walker already admitted this
+        # lexical name. Resolving it here would reintroduce the
+        # link-swap/UNC probe the walk exists to prevent. Reads are
+        # re-confined at their own descriptor-pinned choke point.
+        rows.append((name, skill_file, project_key))
+        names.add(name)
+    return rows
+
+
+def _project_catalog_rows(
+    loader: SkillsLoader, project_key: str
+) -> list[tuple[str, Path, str | None]]:
+    """The rows :func:`_iter_uncached` would end with for *project_key*: the project's own.
+
+    Which project skills an operator-installed skill shadows depends only on the
+    names the skills dir and the extra paths hold, which is the global scope's
+    catalog. Once this loader holds that catalog in memory (the list
+    ``list_skills`` serves beside these rows), only the project root is walked;
+    until then the whole walk runs, as for any uncached read.
+    """
+    with loader._catalog_lock:
+        cached = loader._iter_cache.get(loader._catalog_scope_key(None))
+    if cached is None:
+        return [row for row in loader._iter_uncached(project_key) if row[2] == project_key]
+    return _project_rows(project_key, {name for name, _path, _within in cached[1]})
 
 
 def _invalidate_iter_cache(loader: SkillsLoader) -> None:
@@ -1426,6 +1502,7 @@ def _invalidate_iter_cache(loader: SkillsLoader) -> None:
     loader._disabled_apps_cache = None
     loader._released_apps_cache = None
     loader._visible_memo.clear()
+    loader._shipped_root_memo.clear()
     with loader._catalog_lock:
         # Moved BEFORE the drop: it fences every walk already in flight, and it
         # turns the snapshot tier off (`_snapshot_trusted_locked`) until the drop
@@ -1457,6 +1534,52 @@ def _invalidate_iter_cache(loader: SkillsLoader) -> None:
                 del loader._iter_cache[scope]
     for scope in scopes:
         loader._request_catalog_refresh(scope)
+
+
+def _retire_root_set(loader: SkillsLoader) -> None:
+    """Retire this loader's lists after its root set changed; keep what is stored.
+
+    No file changed, and the stored rows are filed by root set
+    (``_catalog_scope_id``): the old set's stay under its own key and are never
+    read for the new one. So unlike ``_invalidate_iter_cache`` nothing is dropped
+    and the snapshot tier stays on if it was on, which lets the new set's stored
+    rows serve at once. The generation still moves, fencing a walk or a stored read
+    in flight over the old roots. As after a mutation, the paths a check admitted
+    are checked again, and the walk set stays until the re-walk queued for each
+    emptied scope replaces it.
+    """
+    loader._visible_memo.clear()
+    with loader._catalog_lock:
+        trusted = _snapshot_trusted_locked(loader)
+        loader._catalog_generation += 1
+        if trusted:
+            loader._snapshot_clean_generation = loader._catalog_generation
+        loader._read_vetted.clear()
+        loader._catalog_fingerprints = {}
+        loader._catalog_incomplete.clear()
+        scopes = list(loader._iter_cache)
+        loader._iter_cache.clear()
+    for scope in scopes:
+        loader._request_catalog_refresh(scope)
+
+
+def _owner_roots(loader: SkillsLoader) -> tuple[Path, Path]:
+    """The resolved apps and builtins roots, kept for the catalog TTL like the app sets.
+
+    Keyed on the apps root as spelled, so a moved data home is never answered stale.
+    """
+    from kiro_crew import skills as sk  # circular import: the facade imports this module
+    from kiro_crew.apps.manager import apps_dir
+
+    spelled = str(apps_dir())
+    now = time.monotonic()
+    cached = loader._owner_roots_cache
+    if cached is not None and now < cached[0] and cached[1] == spelled:
+        return cached[2]
+    package = Path(os.path.realpath(Path(sk.__file__).parent))
+    roots = (Path(os.path.realpath(spelled)), package / "apps" / "builtins")
+    loader._owner_roots_cache = (now + sk._ITER_CACHE_TTL_SECS, spelled, roots)
+    return roots
 
 
 def _owning_app(
@@ -1497,21 +1620,15 @@ def _owner_and_source(
     loader: SkillsLoader, name: str, skill_file: Path, within: str | None = None
 ) -> tuple[str | None, bool]:
     """:func:`_owning_app`, and whether the owner came ONLY from the ``app:`` frontmatter line."""
-    from kiro_crew import skills as sk  # circular import: the facade imports this module
-
     head = name.split("/", 1)[0]
     if head != name:
         return head, False
     try:
-        from kiro_crew.apps.manager import apps_dir
-
         real = Path(os.path.realpath(skill_file))
-        # Resolved like ``real``: the default data home keeps $HOME's spelling.
-        root = Path(os.path.realpath(apps_dir()))
+        root, builtins_root = _owner_roots(loader)
         if real.is_relative_to(root):
             # <apps root>/<app>/... — the segment directly under the root.
             return real.relative_to(root).parts[0], False
-        builtins_root = Path(os.path.realpath(Path(sk.__file__).parent)) / "apps" / "builtins"
         if real.is_relative_to(builtins_root):
             pkg_dir = builtins_root / real.relative_to(builtins_root).parts[0]
             return _builtin_dir_app_name(str(pkg_dir)), False

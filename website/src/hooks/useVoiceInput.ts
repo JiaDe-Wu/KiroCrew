@@ -7,6 +7,7 @@ import { acquireMicStream, activeDeviceId, humanizeMicError, createLevelMeter, c
 import { beginTranscription, settleTranscription, subscribeTranscripts, failedCapture, discardFailedCapture, takeFailedCapture } from './voiceTranscriptInbox'
 import type { SttModelProgress } from '../lib/sttProviders'
 import { i18nT } from '../i18n/t'
+import type { TranscriptParts } from '../lib/dictationText'
 
 function pickMimeType(): string {
   if (typeof MediaRecorder === 'undefined') return ''
@@ -117,7 +118,7 @@ export interface KeptRecording {
 
 interface Opts {
   streaming?: boolean
-  onPartial?: (text: string, sessionId: string | null) => void
+  onPartial?: (text: string, sessionId: string | null, parts: TranscriptParts) => void
   /** Fired when streaming semantic endpointing judges the utterance complete. */
   onEndpoint?: () => void
   /** Streaming capture stopped; final corrections may still arrive while typing. */
@@ -154,7 +155,15 @@ interface Opts {
  *  started it. */
 export type TranscriptOrigin = 'batch' | 'stream'
 
-export function useVoiceInput(onText: (text: string, sessionId: string | null, origin: TranscriptOrigin) => void, opts: Opts = {}) {
+export interface TranscriptDelivery {
+  (text: string, sessionId: string | null, origin: 'stream', parts: TranscriptParts): void
+  (text: string, sessionId: string | null, origin: 'batch'): void
+}
+
+export function useVoiceInput(
+  onText: TranscriptDelivery,
+  opts: Opts = {},
+) {
   const [recording, setRecording] = useState(false)
   const [transcribing, setTranscribing] = useState(false)
   // The slot that owns the current voice session — set when a recording
@@ -184,8 +193,8 @@ export function useVoiceInput(onText: (text: string, sessionId: string | null, o
   // is what the source picker renders its checkmark from, so the UI reports
   // the device that is really recording rather than the user's intent.
   const [deviceId, setDeviceId] = useState('')
-  // Latest partial hypothesis, mirrored so the dictation panel can render it
-  // muted. Cleared on final/stop so a stale partial can't linger as grey text.
+  // Latest partial hypothesis. Cleared on final/stop so a stale partial cannot
+  // be mistaken for the current in-flight recognition result.
   const [partial, setPartial] = useState('')
   // What the recogniser is doing while the live session waits for it: the
   // one-time model download, or the load that follows it. Surfaced to the
@@ -193,10 +202,14 @@ export function useVoiceInput(onText: (text: string, sessionId: string | null, o
   // microphone.
   const [download, setDownload] = useState<SttModelProgress | null>(null)
   // Unthrottled per-frame audio features, written in place by the level meter
-  // and read by the shader's render loop. A ref (not state) on purpose: this
+  // and sampled by the waveform loop. A ref (not state) on purpose: this
   // updates ~60x/sec and must never trigger a React render.
   const sampleRef = useRef(createAudioSample())
   const mediaRef = useRef<MediaRecorder | null>(null)
+  // Mute for a batch recording. The recorder pauses, so the muted stretch is
+  // left out of the file instead of sent as silence the transcriber may turn
+  // into words.
+  const [batchMuted, setBatchMuted] = useState(false)
   const chunksRef = useRef<Blob[]>([])
   /**
    * Re-entrancy latch for the async startup window: a second click during
@@ -257,11 +270,17 @@ export function useVoiceInput(onText: (text: string, sessionId: string | null, o
   const streamEnabled = !!opts.streaming && streamingSupported
   const optsPartial = opts.onPartial
   const streamOnPartial = useCallback(
-    (text: string) => { setPartial(text); optsPartial?.(text, streamSessionRef.current) },
+    (text: string, parts: TranscriptParts) => {
+      setPartial(text)
+      optsPartial?.(text, streamSessionRef.current, parts)
+    },
     [optsPartial],
   )
   const streamOnFinal = useCallback(
-    (text: string) => { setPartial(''); if (text) onText(text, streamSessionRef.current, 'stream') },
+    (text: string, parts: TranscriptParts) => {
+      setPartial('')
+      if (text) onText(text, streamSessionRef.current, 'stream', parts)
+    },
     [onText],
   )
   const optsEndpoint = opts.onEndpoint
@@ -276,7 +295,7 @@ export function useVoiceInput(onText: (text: string, sessionId: string | null, o
   // Destructure individual members so downstream useCallback deps track
   // stable references (start/stop/recording) instead of the hook's
   // always-new return object literal, preventing memoization churn.
-  const { recording: streamRecording, draining: streamDraining, start: streamStart, stop: streamStop, switchDevice: streamSwitchDevice, cancel: streamCancel } = useStreamingStt({
+  const { recording: streamRecording, draining: streamDraining, muted: streamMuted, setMuted: streamSetMuted, start: streamStart, stop: streamStop, switchDevice: streamSwitchDevice, cancel: streamCancel } = useStreamingStt({
     onPartial: streamOnPartial,
     onFinal: streamOnFinal,
     onCaptureStop: opts.onCaptureStop,
@@ -346,7 +365,7 @@ export function useVoiceInput(onText: (text: string, sessionId: string | null, o
     warmPromiseRef.current = null
     if (mediaRef.current) {
       mediaRef.current.stream.getTracks().forEach(t => t.stop())
-      if (mediaRef.current.state === 'recording') mediaRef.current.stop()
+      if (mediaRef.current.state !== 'inactive') mediaRef.current.stop()
       mediaRef.current = null
     }
   }, [])
@@ -366,7 +385,7 @@ export function useVoiceInput(onText: (text: string, sessionId: string | null, o
   const streamRecordingRef = useRef(false)
   streamRecordingRef.current = streamRecording
   const capturing = useCallback(
-    () => mediaRef.current?.state === 'recording' || streamRecordingRef.current,
+    () => (!!mediaRef.current && mediaRef.current.state !== 'inactive') || streamRecordingRef.current,
     [],
   )
   // The inbox request this instance currently displays as busy, if any.
@@ -606,6 +625,7 @@ export function useVoiceInput(onText: (text: string, sessionId: string | null, o
         levelStopRef.current?.()
         levelStopRef.current = null
         setLevel(0)
+        setBatchMuted(false)
         setDeviceLabel(''); setDeviceId('')
         stream?.getTracks().forEach(t => t.stop())
         // Cancelled (Esc): capture is already torn down above; drop the audio
@@ -624,6 +644,7 @@ export function useVoiceInput(onText: (text: string, sessionId: string | null, o
       }
       mr.start()
       mediaRef.current = mr
+      setBatchMuted(false)
       // Capture is running, so the last failed recording's offer ends here
       // (see the streaming path above for why not earlier).
       discardFailedCapture()
@@ -674,7 +695,7 @@ export function useVoiceInput(onText: (text: string, sessionId: string | null, o
     setPartial('')
     levelStopRef.current?.()
     levelStopRef.current = null
-    if (mediaRef.current?.state === 'recording') {
+    if (mediaRef.current && mediaRef.current.state !== 'inactive') {
       mediaRef.current.stop()
       mediaRef.current = null
     }
@@ -715,7 +736,7 @@ export function useVoiceInput(onText: (text: string, sessionId: string | null, o
     // releasing a warm mic, which exists on the batch path alone.
     const transport = ownTransportRef.current ?? startupTransport
     if (transport ? transport === 'stream' : streamEnabled) { streamCancel(); setSessionOwner(null); return }
-    if (mediaRef.current?.state === 'recording') {
+    if (mediaRef.current && mediaRef.current.state !== 'inactive') {
       // onstop drops the blob (see discardRef) and tears down the meter + stream.
       discardRef.current = true
       mediaRef.current.stop()
@@ -755,6 +776,33 @@ export function useVoiceInput(onText: (text: string, sessionId: string | null, o
    */
   const isRecording = ownTransport === 'stream' ? streamRecording : ownTransport === 'batch' ? recording : false
   const toggle = useCallback(() => { if (isRecording) stop(); else start() }, [isRecording, start, stop])
+  const muted = ownTransport === 'stream' ? streamMuted : ownTransport === 'batch' ? batchMuted : false
+  /**
+   * Mute or unmute the capture in flight. Returns whether it is now in the
+   * requested state; false when nothing is capturing.
+   *
+   * Batch pauses the recorder and disables the track, so the meter reads zero
+   * and the file has a gap rather than silence. Either step failing stops the
+   * recording: a mute that cannot be confirmed must not keep recording.
+   */
+  const setMuted = useCallback((next: boolean): boolean => {
+    if (ownTransportRef.current === 'stream') return streamSetMuted(next)
+    const mr = mediaRef.current
+    if (!mr || mr.state === 'inactive') return false
+    const tracks = mr.stream.getAudioTracks()
+    try {
+      if (next && tracks.length === 0) throw new Error('no audio track')
+      if (next && mr.state === 'recording') mr.pause()
+      if (!next && mr.state === 'paused') mr.resume()
+    } catch {
+      stop()
+      return false
+    }
+    tracks.forEach(t => { t.enabled = !next })
+    setBatchMuted(next)
+    if (next) setLevel(0)
+    return true
+  }, [streamSetMuted, stop])
   /**
    * Change the capture device from the in-chat picker.
    *
@@ -850,5 +898,5 @@ export function useVoiceInput(onText: (text: string, sessionId: string | null, o
   const shownError = error ?? kept?.message ?? null
   const shownKept = error ? null : keptRecording
 
-  return { recording: isRecording, transcribing: transcribing || !!streamDraining, transport: ownTransport, drainCancellable, sessionOwner, streamEnabled, toggle, start, stop, cancel, prewarm, error: shownError, keptRecording: shownKept, level, deviceLabel, deviceId, clearError, partial, download, sampleRef, switchDevice, deviceSwitchIsLive }
+  return { recording: isRecording, muted, setMuted, transcribing: transcribing || !!streamDraining, transport: ownTransport, drainCancellable, sessionOwner, streamEnabled, toggle, start, stop, cancel, prewarm, error: shownError, keptRecording: shownKept, level, deviceLabel, deviceId, clearError, partial, download, sampleRef, switchDevice, deviceSwitchIsLive }
 }

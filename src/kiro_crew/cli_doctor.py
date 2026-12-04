@@ -44,6 +44,7 @@ import sys
 import tempfile  # noqa: F401
 import textwrap  # noqa: F401
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from types import ModuleType
@@ -52,6 +53,7 @@ from typing import TYPE_CHECKING, Any
 from kiro_crew import __version__ as _mc_version
 from kiro_crew import agent as _agent
 from kiro_crew import (  # noqa: F401
+    agent_scratch,
     agent_state,
     dep_sync,
     diagnostics,
@@ -88,6 +90,7 @@ from kiro_crew.acp.types import ACP_BACKEND_KAS
 from kiro_crew.agent import AGENT_FILENAME, agent_spec_path
 from kiro_crew.agent_discovery import (
     _read_agent_spec,
+    plain_markdown_document,
     project_agent_files,
     project_agent_name,
 )
@@ -99,6 +102,8 @@ from kiro_crew.agent_spec_format import (  # noqa: F401
     SKILL_VIEW_PROJECTION_CEILING,
     count_authored_agent_files,
     is_agent_spec_name,
+    is_markdown_spec,
+    iter_agent_spec_files_strict,
     shadowed_markdown_specs,
     skill_view_ceiling,
 )
@@ -106,6 +111,7 @@ from kiro_crew.agents_janitor import sweep_agents_dir  # noqa: F401
 from kiro_crew.atomic_write import atomic_write
 from kiro_crew.cli_doctor_parts.host_probes import (
     _aws_auto_refreshes,
+    _aws_cli_is_v1,
     _aws_probe_env,
     _aws_profile_names,
     _credential_vendor_line,
@@ -121,8 +127,9 @@ from kiro_crew.cli_doctor_parts.host_probes import (
 from kiro_crew.cli_doctor_parts.kas_relay import (
     _doctor_kas,
     _kas_relay_help,
+    _kas_selectable,
     _kiro_cli_selected,
-    _kiro_pick_runs_on_kas,
+    _kiro_pick_verdict,
     _report_bundle_kiro_cli_refusal,
     _report_kas_backend,
     _report_kas_bundle,
@@ -135,6 +142,7 @@ from kiro_crew.cli_doctor_parts.mcp_sections import (
     _doctor_gated_off_mcps,
     _doctor_mcp_governance,
     _doctor_mcp_tools,
+    _doctor_unused_own_entries,
     _doctor_whoami_governance,
     _spec_gate_closed,
 )
@@ -150,6 +158,7 @@ from kiro_crew.config.loader import (  # noqa: F401
     CRED_DISCORD_BOT_TOKEN,
     config_dir,
     env_path,
+    inject_kiro_cli_api_key,
     normalize_agent_model,
     resolve_agent_bindings,
     resolve_effective_model,
@@ -177,11 +186,13 @@ from kiro_crew.cron import (  # noqa: F401
 )
 from kiro_crew.dashboard.crash_dump_store import (  # noqa: F401
     dump_age_seconds,
+    dump_fired_at,
     dump_first_stack_lines,
     dump_superseded,
     dumps_with_stacks,
     get_dumps_dir,
     newest_dump_with_stacks,
+    unexplained_exits,
 )
 from kiro_crew.dashboard.origin import (  # noqa: F401
     is_local_only,
@@ -189,6 +200,7 @@ from kiro_crew.dashboard.origin import (  # noqa: F401
     parse_dashboard_url,
 )
 from kiro_crew.deny_guidance import credential_vendor_server_ids
+from kiro_crew.deploy.engine import is_aws_cli_v1  # noqa: F401
 from kiro_crew.discord import install_url, intent_probe  # noqa: F401
 from kiro_crew.doctor_deadpath import doctor_dead_paths
 from kiro_crew.embeddings import (  # noqa: F401
@@ -238,6 +250,7 @@ from kiro_crew.platform.defaults import DefaultCapabilityManager
 from kiro_crew.platform.governance import (
     CU_MCP_SERVER,
     may_skip_gate_now,
+    withheld_by_auto_deny_tools,
     withheld_by_confirm_tools,
 )
 from kiro_crew.platform.tool_names import (
@@ -410,6 +423,26 @@ _NO_BLANKET_ALLOW_MCPS = frozenset({CU_MCP_SERVER, "kirocrew-guide", "kirocrew-m
 _OOM_KILLER_UNITS = ("systemd-oomd", "earlyoom")
 
 
+def _model_url_failure_text(exc: BaseException, url: str) -> str:
+    """Why the model url probe failed, never quoting a secret-bearing url.
+
+    urllib quotes pieces of a malformed url in its error text (only the tail
+    after the host's last ``:``), so masking the secret by value can miss part
+    of it. A url with a password, query or fragment gets a fixed line instead.
+    """
+    from kiro_crew.asset_downloader import network_failure_cause
+
+    cause = network_failure_cause(exc)
+    if cause:
+        return cause
+    try:
+        parts = urllib.parse.urlsplit(url)
+        carries_secret = bool(parts.password or parts.query or parts.fragment)
+    except ValueError:
+        carries_secret = True
+    return "the model url could not be opened" if carries_secret else str(exc)
+
+
 def _doctor_model_url_reachable(issues: list[str]) -> None:
     """Light HTTPS-reachability probe of the resolved embedding-model URL.
 
@@ -435,7 +468,8 @@ def _doctor_model_url_reachable(issues: list[str]) -> None:
         print("               Fix: set KIROCREW_EMBED_MODEL_URL (or memory.embed_model_url)")
         print("               to a mirror hosting the GGUF; the sha256 pin still verifies it.")
     except Exception as exc:
-        print(f"  model url:   ❌ unreachable ({exc}) {safe}")
+        why = _model_url_failure_text(exc, url)
+        print(f"  model url:   ❌ unreachable ({why}) {safe}")
         print("               Check network connectivity; the background download will")
         print("               keep retrying with backoff on every gateway boot.")
 
@@ -454,22 +488,22 @@ def _no_gateway_running() -> bool:
         return False
 
 
-def _doctor_enterprise_sign_in(issues: list[str]) -> None:
-    """Enterprise build only: the one sign-in the start check and rules fetch read (RFC D4).
+def _doctor_lts_sign_in(issues: list[str]) -> None:
+    """LTS build only: the one sign-in the start check and rules fetch read (RFC D4).
 
     Prints nothing in an ``oss`` build. A plain read of both stores (no refresh, no
     network); a refusal is a blocking issue, because the build will not start on it.
     """
     from kiro_crew import edition
 
-    if not edition.is_enterprise():
+    if not edition.is_lts():
         return
-    from kiro_crew import enterprise_sign_in
+    from kiro_crew import lts_sign_in
 
-    line = enterprise_sign_in.describe()
+    line = lts_sign_in.describe()
     print(f"  sign-in:     {line}")
     if line.startswith("❌"):
-        issues.append(f"enterprise sign-in: {line[2:].strip()}")
+        issues.append(f"LTS sign-in: {line[2:].strip()}")
 
 
 def _selected_roles_run_kiro_cli(cfg: KiroCrewConfig) -> tuple[bool, bool]:
@@ -479,10 +513,18 @@ def _selected_roles_run_kiro_cli(cfg: KiroCrewConfig) -> tuple[bool, bool]:
     backend or as the crewmate backend. Both fields arrive already resolved by the
     loader's selection gate. Positive tests, so a harness added later does not
     inherit a fatal row for a binary it never runs.
+
+    The KAS route is the spawn's own (``kas_bundle.kas_spawn_takes_bundle``), not
+    ``agent.kas_bundle`` alone: a build that prefers the engine runs the bundle with
+    the setting unset. Blocking (resolves kiro-cli and the sign-in stores).
+    shortcut: judged with no Bot pin, as the other role checks here read only the
+    two role fields; pass a pin if doctor learns ``agents.<name>.acp_backend``.
     """
     selected = (cfg.agent.acp_backend, cfg.agent.member_acp_backend)
     kiro_role = ACP_BACKEND_KIRO in selected
-    relay_kas_role = not cfg.agent.kas_bundle and ACP_BACKEND_KAS in selected
+    relay_kas_role = ACP_BACKEND_KAS in selected and not kas_bundle.kas_spawn_takes_bundle(
+        cfg.agent
+    )
     return kiro_role, relay_kas_role
 
 
@@ -499,10 +541,49 @@ def _selected_roles_run_claude(cfg: KiroCrewConfig) -> bool:
     return ACP_BACKEND_CLAUDE in (cfg.agent.acp_backend, cfg.agent.member_acp_backend)
 
 
+def _selected_roles_run_codex(cfg: KiroCrewConfig) -> bool:
+    """Whether the main or the crewmate backend selects the Codex harness.
+
+    The positive test of ``_selected_roles_run_claude``, for ``ACP_BACKEND_CODEX``,
+    and imported locally for the same reason.
+    """
+    from kiro_crew.acp_backends import ACP_BACKEND_CODEX
+
+    return ACP_BACKEND_CODEX in (cfg.agent.acp_backend, cfg.agent.member_acp_backend)
+
+
 _KIRO_VERSION_TIMEOUT_SECS = 5
 
 
-def _kiro_cli_version_row(kiro: str, issues: list[str], *, required: bool) -> str:
+def _kiro_cli_tested_range_rows(ver: str, *, relay_kas: bool) -> str:
+    """What follows the version *ver* on the ``kiro-cli`` row, ``""`` when it does not parse.
+
+    The tested range, then on the KAS relay route (*relay_kas*) the engine that
+    kiro-cli unpacked for it, then the notice a new chat shows when *ver* is
+    outside the range. Never an issue: sessions still start on such a release.
+    """
+    from kiro_crew.agent_sdk import kiro_cli_release
+    from kiro_crew.mcp_hot_reload import parse_kiro_cli_version
+
+    version = parse_kiro_cli_version(ver)
+    if version is None:
+        return ""
+    rows = f" (tested range {kiro_cli_release.kiro_cli_tested_range_label()})"
+    if relay_kas:
+        engine = kiro_cli_release.kas_relay_engine_version(version)
+        shown = ".".join(str(part) for part in engine) if engine else "version not read"
+        rows += f"\n               KAS engine: {shown} (unpacked by this kiro-cli for its relay)"
+    notice = kiro_cli_release.kiro_cli_untested_version_notice(
+        ".".join(str(part) for part in version)
+    )
+    if notice:
+        rows += f"\n               ⚠  {notice}"
+    return rows
+
+
+def _kiro_cli_version_row(
+    kiro: str, issues: list[str], *, required: bool, relay_kas: bool = False
+) -> str:
     """The Connectivity ``kiro-cli`` row: the version ``kiro --version`` prints.
 
     A binary that hangs past the timeout or cannot be launched (a dangling
@@ -510,10 +591,13 @@ def _kiro_cli_version_row(kiro: str, issues: list[str], *, required: bool) -> st
     rows after it and its summary. That failure is an issue when *required*
     (a selected route starts sessions through this launcher) and a warning
     otherwise. A non-zero exit stays the warning row it has always been.
+    A version that answers is followed by :func:`_kiro_cli_tested_range_rows`.
     """
     failure = ""
     try:
-        result = subprocess.run(
+        # A timeout ends the launched tree: on Windows a .cmd or exe shim's
+        # child would otherwise hold the pipes past the timeout.
+        result = platform_compat.run_killing_tree_on_timeout(
             [kiro, "--version"],
             capture_output=True,
             text=True,
@@ -533,11 +617,50 @@ def _kiro_cli_version_row(kiro: str, issues: list[str], *, required: bool) -> st
         return f"  kiro-cli:    ⚠  {failure} (optional backend)"
     if result.returncode == 0:
         ver = result.stdout.strip() or result.stderr.strip()
-        return f"  kiro-cli:    ✅ {ver}"
+        return f"  kiro-cli:    ✅ {ver}{_kiro_cli_tested_range_rows(ver, relay_kas=relay_kas)}"
     return "  kiro-cli:    ⚠  exits with error (optional backend)"
 
 
-def _doctor(platform_boot_error: "Exception | None" = None, bundle: bool = False) -> None:
+def _reconcile_memory() -> None:
+    """``doctor --reconcile-memory``: the full metadata pass a start skips.
+
+    An explicit repair, the one write ``doctor`` makes besides ``--bundle``'s zip.
+    """
+    from kiro_crew import memory_record_metadata, memory_stores, sqlite_wal
+    from kiro_crew._sqlite_compat import sqlite3
+
+    path = memory_stores.resolve_store_path(memory_stores.DEFAULT_MEMORY_STORE)
+    if not path.is_file():
+        print(f"  ⏭ no memory database at {path}")
+        return
+    try:
+        db = sqlite3.connect(str(path), timeout=30)
+        # The gateway may be writing through this -wal: this close must not delete it.
+        kept = sqlite_wal.keep_wal_on_close(db)
+        try:
+            with db:
+                # One transaction with the pass, as a store's own open does it: a
+                # database from before the metadata tables gets them first.
+                db.execute("BEGIN IMMEDIATE")
+                if not memory_record_metadata.schema_is_current(db):
+                    memory_record_metadata.ensure_schema(db)
+                changed = memory_record_metadata.reconcile(db, full=True)
+        finally:
+            if kept:
+                db.close()
+            else:
+                sqlite_wal.close_keeping_wal(db)
+    except sqlite3.Error as exc:
+        print(f"  ❌ memory reconcile failed: {exc}")
+        sys.exit(1)
+    print(f"  ✅ memory reconcile: every row checked, {changed} journaled")
+
+
+def _doctor(
+    platform_boot_error: "Exception | None" = None,
+    bundle: bool = False,
+    reconcile_memory: bool = False,
+) -> None:
     """Verify KiroCrew setup — check dependencies, config, credentials, connectivity.
 
     ``platform_boot_error`` carries a :class:`PlatformCompositionError` from
@@ -549,11 +672,16 @@ def _doctor(platform_boot_error: "Exception | None" = None, bundle: bool = False
     The order of the sections below IS the report: each section prints as it runs
     and appends to one ``issues`` list, and the closing line and exit status are
     decided from that list alone. The families are imported here, once the
-    ``--bundle`` mode has had its turn, so the ``kiro_crew.cli`` import every command
-    pays never loads them.
+    ``--bundle`` mode has had its turn (it loads ``services``, with the ``render``
+    helpers it imports, for the gateway version its ``versions.txt`` records), so
+    the ``kiro_crew.cli`` import every command pays never loads them.
     """
     print("Kiro Crew Doctor 👻\n")
     issues: list[str] = []
+
+    if reconcile_memory:
+        _reconcile_memory()
+        return
 
     # ── Diagnostics bundle (--bundle) ──
     # Short-circuit: collect logs + crash reports into a redacted zip and print
@@ -564,13 +692,16 @@ def _doctor(platform_boot_error: "Exception | None" = None, bundle: bool = False
     # scans printed output.
     if bundle:
         print("Collecting diagnostics bundle (secrets are redacted)...\n")
+        from kiro_crew.doctor_checks import services  # the one family a bundle reads
+
+        alignment = services._bundle_version_alignment()
         # The collector touches the filesystem in several places that can fail for
         # ordinary reasons — an unwritable data home, a plain FILE sitting where
         # `diagnostics/` should be, a full disk. Letting OSError escape prints a
         # traceback at the one moment the user is already trying to report a
         # failure, so fail with a readable message and a nonzero status instead.
         try:
-            result = diagnostics.collect_bundle()
+            result = diagnostics.collect_bundle(version_alignment=alignment, outside_gateway=True)
         except OSError as exc:
             print(f"  ❌ could not write the diagnostics bundle: {exc}")
             print("     Check that ~/.kiro/crew is writable and has free space.")
@@ -582,6 +713,11 @@ def _doctor(platform_boot_error: "Exception | None" = None, bundle: bool = False
         )
         if result.skipped:
             print(f"     skipped (not found): {', '.join(result.skipped)}")
+        refused_chat_log = diagnostics.refused_chat_log_override()
+        if refused_chat_log is not None:
+            print(f"     left out: KIRO_CHAT_LOG_FILE ({refused_chat_log}) is a sensitive path")
+        if result.login_residuals:
+            print(f"  ⚠️  {diagnostics.diagnostics_login.residual_warning(result.login_residuals)}")
         issue_url = diagnostics.terminal_issue_url(result)
         if issue_url:
             print("\n  Open a GitHub issue (then drag the zip in):")
@@ -609,7 +745,7 @@ def _doctor(platform_boot_error: "Exception | None" = None, bundle: bool = False
     # blocking issue with the remediation hint rather than letting it abort the
     # whole CLI before the doctor can run.
     print("Platform")
-    _doctor_enterprise_sign_in(issues)
+    _doctor_lts_sign_in(issues)
     if platform_boot_error is not None:
         print(f"  edition:     ❌ composition failed: {platform_boot_error}")
         issues.append(f"platform composition failed: {platform_boot_error}")
@@ -658,9 +794,9 @@ def _doctor(platform_boot_error: "Exception | None" = None, bundle: bool = False
     # ── Dependencies ──
     print("Dependencies")
     # kiro-cli is the DEFAULT agent backend and the floor every deployment keeps.
-    # Claude Code is selectable too (``BASELINE_SELECTABLE_BACKENDS``), so it is
-    # reported as a real optional backend -- present or absent -- rather than only
-    # when it happens to be installed. The verdict comes from the same owner the
+    # Claude Code and Codex are selectable too (``BASELINE_SELECTABLE_BACKENDS``), so
+    # each is reported as a real optional backend -- present or absent -- rather than
+    # only when it happens to be installed. The verdict comes from the same owner the
     # dashboard asks, so doctor and the panel cannot disagree.
     # Resolved the way the gateway resolves it -- KIROCREW_KIRO_BIN, then the
     # desktop app's bundled copy, then the known install dirs, then PATH -- so
@@ -692,6 +828,7 @@ def _doctor(platform_boot_error: "Exception | None" = None, bundle: bool = False
         print("               Install kiro-cli per its docs, then: kiro-cli login")
 
     agents._doctor_claude_backend(issues, required=_selected_roles_run_claude(cfg))
+    agents._doctor_codex_backend(issues, required=_selected_roles_run_codex(cfg))
     # After the install rows, and per harness rather than per provider: sign-in is a
     # different question from install with a different remedy, and every harness's
     # answer now comes from one declaration instead of a block written per backend.
@@ -717,7 +854,16 @@ def _doctor(platform_boot_error: "Exception | None" = None, bundle: bool = False
             installed_engine = None
         if installed_engine is not None:
             bundle_node_version = installed_engine.node_version or None
-    _report_node(issues, bundle_route=bundle_route, bundle_node_version=bundle_node_version)
+    # The node row treats PATH's Node as unused only when EVERY selected role runs
+    # on the bundle: a Bot role on another harness (Claude's adapter, say) spawns
+    # on the Node from PATH, so its floor still fails the run.
+    # shortcut: reads the two role fields as the other role checks here do, not a
+    # bot's own agents.<name>.acp_backend pin; widen if doctor learns those.
+    roles_on_bundle = bundle_route and all(
+        backend == ACP_BACKEND_KAS
+        for backend in (cfg.agent.acp_backend, cfg.agent.member_acp_backend)
+    )
+    _report_node(issues, bundle_route=roles_on_bundle, bundle_node_version=bundle_node_version)
 
     # venv detection — used by the runtime section below. Windows venvs put the
     # interpreter under .venv\Scripts\python.exe, not .venv/bin/python3, so a
@@ -767,6 +913,10 @@ def _doctor(platform_boot_error: "Exception | None" = None, bundle: bool = False
         issues.append("agent model pin")
     else:
         print("  model pins:  ✅ no unusable spellings in agent specs")
+    # The same specs' allowedCommands entries Kiro Crew's own gate cannot read.
+    agents._doctor_unreadable_allowed_commands(cfg, proj or None, issues)
+    # The same specs' shell and write allowlists, which a Codex session does not apply.
+    agents._doctor_codex_unenforced_allowlists(cfg, proj or None, issues)
 
     # ── Config ──
     dashboard = services._doctor_configuration(cfg, issues)
@@ -784,6 +934,7 @@ def _doctor(platform_boot_error: "Exception | None" = None, bundle: bool = False
 
     # ── Installed services must carry the launch-class marker ──
     services._doctor_managed_service_policy(issues)
+    services._doctor_dropped_host_env(issues)
 
     # ── Data Home (+ leftover legacy home) ──
     install._doctor_data_home()
@@ -799,7 +950,10 @@ def _doctor(platform_boot_error: "Exception | None" = None, bundle: bool = False
     mcp._doctor_strict_identity(cfg)
     mcp._doctor_mcp_gateway_daemon(issues)
     mcp._doctor_mcp_share_refused(cfg, issues)
+    mcp._doctor_dropped_mcp_servers(issues)
     mcp._doctor_unresolved_mcp_refs()
+    mcp._doctor_authored_agent_mcp_refs(cfg)
+    mcp._doctor_fork_edition_refs(cfg)
     mcp._doctor_template_mcp_additions()
     mcp._doctor_backend_ability_cards(cfg)
     mcp._doctor_selected_backend_projection(cfg)
@@ -886,15 +1040,14 @@ def _doctor(platform_boot_error: "Exception | None" = None, bundle: bool = False
         # _doctor_gated_off_mcps).
         gated_off = _doctor_gated_off_mcps()
         _doctor_mcp_tools(agent_path, issues, gated_off=gated_off)
+        _doctor_unused_own_entries()
         # After the probe, deliberately: the probe reporting green is the exact
         # condition this section exists to explain.
         _doctor_mcp_governance(agent_path, issues, gated_off=gated_off)
     # After the probe for the same reason: the probe starts kirocrew-core outside
     # kiro-cli's own sandbox, so it passes on the host where that sandbox stops every
     # session. Fatal only when a selected role spawns kiro-cli.
-    confinement._doctor_kiro_sandbox_blocks_crew_mcp(
-        issues, required=any(_selected_roles_run_kiro_cli(cfg))
-    )
+    confinement._doctor_kiro_sandbox_blocks_crew_mcp(issues, required=kiro_role or relay_kas_role)
 
     # ── Python Runtime ──
     print("\nRuntime")
@@ -954,15 +1107,27 @@ def _doctor(platform_boot_error: "Exception | None" = None, bundle: bool = False
 
     # ── Vector Memory (in-process embeddings) ──
     features._doctor_vector_memory(issues)
+    features._doctor_memory_index(cfg)
 
     # ── Speech-to-Text (optional) ──
     features._doctor_speech_to_text(cfg, issues)
 
+    # ── Saved prompts (only when a built-in command shadows one) ──
+    features._doctor_saved_prompts()
+
     # ── Slack (optional) ──
-    channels._doctor_slack(cfg, dashboard.creds, dashboard.has_slack, issues)
+    channels._doctor_slack(
+        cfg,
+        dashboard.creds,
+        dashboard.has_slack,
+        issues,
+        creds_unreadable=dashboard.creds_unreadable,
+    )
 
     # ── Discord (optional) ──
-    channels._doctor_discord(cfg, dashboard.creds, dashboard.port, issues)
+    channels._doctor_discord(
+        cfg, dashboard.creds, dashboard.port, issues, creds_unreadable=dashboard.creds_unreadable
+    )
 
     # ── WhatsApp (optional) ──
     # Its own section rather than a line in the Slack one: WhatsApp's
@@ -971,10 +1136,15 @@ def _doctor(platform_boot_error: "Exception | None" = None, bundle: bool = False
     channels._doctor_whatsapp(cfg, issues)
 
     # ── Every other channel (optional) ──
-    channels._doctor_other_channels(cfg, dashboard.creds, issues)
+    channels._doctor_other_channels(
+        cfg, dashboard.creds, issues, creds_unreadable=dashboard.creds_unreadable
+    )
 
     # ── Loop-stall crash dumps ──
     workload._doctor_crash_dumps(issues)
+
+    # ── Session tree checkpoint ──
+    workload._doctor_session_tree_checkpoint(issues)
 
     # ── Connectivity ──
     print("\nConnectivity")
@@ -993,7 +1163,7 @@ def _doctor(platform_boot_error: "Exception | None" = None, bundle: bool = False
         # Relay KAS enters through the launcher unless Crew's vault names a
         # sibling chat binary for it (``relay_entry``).
         launcher_role = kiro_role or (relay_kas_role and relay_entry is None)
-        print(_kiro_cli_version_row(kiro, issues, required=launcher_role))
+        print(_kiro_cli_version_row(kiro, issues, required=launcher_role, relay_kas=relay_kas_role))
     else:
         print("  kiro-cli:    ⏭  skipped (not installed)")
     # The launcher answers ``--version`` itself; this row asks the chat binary

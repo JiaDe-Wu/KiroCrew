@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { CSSProperties, ReactNode } from 'react'
 import { Pin, X } from 'lucide-react'
 import { Reorder, useReducedMotion } from 'framer-motion'
+import { AllTabsMenu, type AllTabsRow } from './AllTabsMenu'
 import { useAppSelector } from '../store'
 import { useScrollEdges } from '../hooks/useScrollEdges'
 import { useWheelToHorizontal } from '../hooks/useWheelToHorizontal'
@@ -21,6 +22,7 @@ import {
 import { offlineProps } from '../utils/offline'
 import { i18nT } from '../i18n/t'
 import { useLongPressReorder } from '../hooks/useLongPressReorder'
+import { OWNS_SCROLL_X_PROPS } from '../hooks/useTrackpadSwipe'
 import { isUntitledSession, sessionDisplayTitle } from '../utils/sessionDisplayTitle'
 
 /**
@@ -45,6 +47,21 @@ const FLASH_FADE_MS = 400
 const REORDER_SPRING = { type: 'spring', stiffness: 700, damping: 45 } as const
 const INSTANT = { duration: 0 } as const
 const NO_PINS: readonly string[] = []
+
+/**
+ * A finger's tap target for the tab's 11px close and pin glyphs: on a coarse
+ * pointer each button pads out to 24px (WCAG 2.5.8) and takes the same amount
+ * back as negative margin, so the tab looks and lays out as before.
+ *
+ * Not `mc-touch-hit`, even with the tab's clip lifted: its 44px areas would
+ * overlap, the close's covering most of the pin glyph 8px away and reaching
+ * past the tab onto its neighbour. A 24px box fits inside the tab's 8px end
+ * padding and its height. The pin gives back 1.5px less at its end, which
+ * widens the gap before the close from 8px to 13px, so the two targets meet
+ * without overlapping.
+ */
+const CLOSE_TOUCH_TARGET_CLS = '[@media(pointer:coarse)]:p-[6.5px] [@media(pointer:coarse)]:-m-[6.5px]'
+const PIN_TOUCH_TARGET_CLS = '[@media(pointer:coarse)]:p-[6.5px] [@media(pointer:coarse)]:-my-[6.5px] [@media(pointer:coarse)]:-ml-[6.5px] [@media(pointer:coarse)]:-mr-[1.5px]'
 
 interface SessionTabProps {
   value: string
@@ -352,6 +369,7 @@ export default function SessionTabStrip({ tabs, pinned = NO_PINS, activeKey, cue
   if (tabs.length < 2) return null
 
   const instant = reduceMotion || freeze !== null
+  const menuRows: AllTabsRow[] = []
   const items = tabs.map(key => {
     const slot = slots.find(s => s.key === key)
     // An untitled tab reads "Untitled session", never its key; the key
@@ -375,6 +393,13 @@ export default function SessionTabStrip({ tabs, pinned = NO_PINS, activeKey, cue
     const tooltip = statusWord
       ? i18nT('components.sessionTabStrip.tab_name_with_status', { name: hoverTitle, status: statusWord })
       : hoverTitle
+    menuRows.push({
+      id: key,
+      glyph: <span aria-hidden="true" className="block w-1.5 h-1.5 rounded-full" style={{ background: TAB_STATUS_COLOR[status] }} />,
+      title,
+      secondary: statusWord || undefined,
+      tooltip,
+    })
     return (
       <ReorderableSessionTab
         key={key}
@@ -453,7 +478,7 @@ export default function SessionTabStrip({ tabs, pinned = NO_PINS, activeKey, cue
             aria-pressed={isPinned}
             title={isPinned ? i18nT('components.sessionTabStrip.unpin_tab_hint') : i18nT('components.sessionTabStrip.pin_tab_hint')}
             onClick={e => { e.stopPropagation(); onTogglePin(key) }}
-            className={`shrink-0 bg-transparent border-none p-0 leading-none cursor-pointer transition-opacity ${
+            className={`shrink-0 bg-transparent border-none p-0 leading-none cursor-pointer transition-opacity ${PIN_TOUCH_TARGET_CLS} ${
               isPinned
                 ? 'opacity-60 hover:opacity-100 hover:text-text'
                 : 'opacity-0 group-hover/tab:opacity-60 [@media(hover:none)]:opacity-60 group-focus-within/tab:opacity-60 hover:!opacity-100 hover:text-text'
@@ -478,7 +503,7 @@ export default function SessionTabStrip({ tabs, pinned = NO_PINS, activeKey, cue
             // focused button: a keyboard close, which must not freeze.
             if (e.detail === 0) { setFreeze(null); onClose(key) } else closeByPointer(key)
           }}
-          className={`shrink-0 bg-transparent border-none p-0 leading-none cursor-pointer transition-opacity ${isPinned ? 'invisible' : ''} ${
+          className={`shrink-0 bg-transparent border-none p-0 leading-none cursor-pointer transition-opacity ${CLOSE_TOUCH_TARGET_CLS} ${isPinned ? 'invisible' : ''} ${
             active
               ? 'opacity-60 hover:opacity-100 hover:text-text'
               : 'opacity-0 group-hover/tab:opacity-60 [@media(hover:none)]:opacity-60 group-focus-within/tab:opacity-60 hover:!opacity-100 hover:text-text'
@@ -529,12 +554,13 @@ export default function SessionTabStrip({ tabs, pinned = NO_PINS, activeKey, cue
     // the gutter and leave a notch. Drawing it once, on the shell, keeps the
     // hairline continuous across the full width.
     <div
-      className="relative shrink-0 min-w-0"
+      className="flex items-center shrink-0 min-w-0 pr-1.5"
       style={{ background: 'var(--bg)' }}
       // The shell drawer sees this touch before a long-press can arm, so the
       // strip claims both horizontal directions from touchstart.
       data-owns-swipe="left right"
     >
+      <div className="relative min-w-0 flex-1" {...OWNS_SCROLL_X_PROPS}>
       {/* The scroller is a wrapper, not the group. Framer's drag auto-scroll
           looks for a scrollable ANCESTOR of the Reorder.Group, so a group
           that scrolls itself never scrolls while a tab is held at its edge,
@@ -554,6 +580,18 @@ export default function SessionTabStrip({ tabs, pinned = NO_PINS, activeKey, cue
       {edges.right && (
         <div aria-hidden="true" data-testid="session-tab-cue-right" className="pointer-events-none absolute right-0 top-0 bottom-0 w-6 z-10 bg-gradient-to-l from-bg to-transparent" />
       )}
+      </div>
+      <AllTabsMenu
+        groups={[{ id: 'sessions', rows: menuRows }]}
+        currentId={activeKey}
+        // Picking the active tab changes nothing, so bring it into view directly.
+        onSelect={key => {
+          if (key === activeKey) tabRefs.current[key]?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+          else onSelect(key)
+        }}
+        label={i18nT('pages.chat.sidePanel.all_tabs')}
+        offlineVerb={connected ? undefined : i18nT('utils.offline.switch_sessions')}
+      />
     </div>
   )
 }

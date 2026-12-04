@@ -1,23 +1,29 @@
-import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { AlertTriangle, Download, Loader2, X } from 'lucide-react'
 
 import { i18nT } from '../i18n/t'
+import { updateInfoQuery } from '../api/updateInfoQuery'
+import { useAppSelector } from '../store'
+import { foldStableStamp } from '../utils/displayVersion'
+import { compareVersions } from '../utils/releaseVersion'
 import type { UpdateState } from '../hooks/useUpdateSubscription'
-import { gatewayStopCommand } from '../hooks/useUpdateSubscription'
+import { editionOwnsUpdatePrompts, gatewayStopCommand } from '../hooks/useUpdateSubscription'
 import { useInstallDispatch } from '../hooks/useInstallDispatch'
 import { useDialogFocusTrap } from '../hooks/useDialogFocusTrap'
+import { ESCAPE_PRIORITY, useEscapeLayer } from '../hooks/useEscapeLayer'
+import { escapeFromAnotherDialog } from './chat-input/escapeOwners'
 import { CopyCommand } from './agentHarness/CopyCommand'
 import ErrorNotice from './ErrorNotice'
 
-// Escape stays on this modal's own window listener (below), so the trap is
+// Escape stays on this modal's own Escape-stack layer (below), so the trap is
 // wired with Escape off and a stable no-op in its place.
 const NO_ESCAPE = () => {}
 
 /**
  * Keep keystrokes inside the dialog away from the page's global shortcuts, as
  * `Modal` does: one of those would open a second overlay whose own trap then
- * fights this one for focus. Escape is left to travel to the window listener.
+ * fights this one for focus. Escape is left to the Escape stack.
  */
 function isolateKeys(e: ReactKeyboardEvent) {
   if (e.key !== 'Escape') e.stopPropagation()
@@ -27,9 +33,8 @@ function isolateKeys(e: ReactKeyboardEvent) {
  * The "update ready" dialog node. Mounted only while the dialog is open, so the
  * focus trap's focus-in and focus-restore run on the dialog's own open and close.
  */
-function UpdateReadyDialog({ label, children }: { label: string; children: ReactNode }) {
+function UpdateReadyDialog({ label, dialogRef, children }: { label: string; dialogRef: RefObject<HTMLDivElement>; children: ReactNode }) {
   // Tab stays inside and focus returns on close.
-  const dialogRef = useRef<HTMLDivElement>(null)
   useDialogFocusTrap(dialogRef, NO_ESCAPE, { handleEscape: false })
   // Focus lands on the dialog node rather than its first control: the dialog
   // can open by itself mid-typing, and a Space or Enter meant for the composer
@@ -37,7 +42,7 @@ function UpdateReadyDialog({ label, children }: { label: string; children: React
   // after the trap's focus-in and the trap still holds the element to restore.
   useEffect(() => {
     dialogRef.current?.focus({ preventScroll: true })
-  }, [])
+  }, [dialogRef])
   return (
     // eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- the handler only stops keystrokes reaching page shortcuts; it performs no action, so there is nothing for a keyboard user to reach
     <div
@@ -58,15 +63,21 @@ function UpdateReadyDialog({ label, children }: { label: string; children: React
  *
  * Consumes the shared ['update-state'] query cache populated by the
  * useUpdateSubscription hook (mounted once in shell/appShell.tsx). When an update has
- * finished downloading we surface this modal so the user can restart-and-
- * install on their terms. "Install Update & Restart App" calls back into Electron, which
- * stops the bundled gateway gracefully before ShipIt swaps the .app bundle,
- * then relaunches.
+ * finished downloading we surface this modal so the user can choose when it
+ * installs. "Install when I quit" only ARMS the update: nothing stops or
+ * restarts while the app runs, and the install happens on the user's own quit,
+ * after the bundled gateway has stopped. Once armed (the main process re-emits
+ * 'downloaded' with `armed: true`) the dialog says so and offers "Restart now",
+ * a plain quit and relaunch whose quit applies the armed update.
  *
  * Replayed states (payload.replayed — seeded from getInfo() after a renderer
  * reload) never open the modal: the user already saw and possibly dismissed
  * this prompt before the reload, and a staged build re-offers itself through
  * the About card and nav dot. Only a LIVE 'downloaded' event interrupts.
+ *
+ * Below the minimum version the dialog is `locked` (see there) until the
+ * build is set to install on quit: it cannot be closed, and a replayed state
+ * opens it too.
  *
  * No-ops entirely in the browser (query cache never gets populated without
  * the Electron preload), so it's safe to mount unconditionally in App.
@@ -84,32 +95,76 @@ export default function UpdateModal({ held = false }: { held?: boolean } = {}) {
     staleTime: Infinity,
   })
 
-  const [dismissed, setDismissed] = useState(false)
+  // Which surface the user closed: the "update ready" dialog or the install
+  // takeover. One value names it, so closing the dialog never hides a later
+  // install started from Settings > About.
+  const [dismissed, setDismissed] = useState<'ready' | 'takeover' | null>(null)
   // Re-open on each fresh "downloaded" event (version change resets dismiss).
   // Replayed payloads are excluded from both the reset and the open: a reload
   // must not undo the user's dismissal of this same staged version.
   const [lastVersion, setLastVersion] = useState<string | undefined>(undefined)
   if (update?.state === 'downloaded' && !update.replayed && update.version !== lastVersion) {
     setLastVersion(update.version)
-    setDismissed(false)
+    setDismissed(null)
   }
+  // A new install attempt shows its takeover again, even after the user left
+  // an earlier failure with Back to dashboard.
+  if (update?.state === 'installing' && dismissed === 'takeover') setDismissed(null)
 
   // Install-and-restart, with its one-way latch and the reset for a refused or
   // aborted handoff (see useInstallDispatch).
-  const { installMutation, dispatched: installing, dispatchInstall } = useInstallDispatch(update)
+  const {
+    installMutation, dispatched: installing, dispatchInstall,
+    armed, canArmOnQuit, canRestartNow, restartNow, restartNowPending, restartNowFailed,
+  } = useInstallDispatch(update)
 
-  const open = !!update && update.state === 'downloaded' && !update.replayed && !dismissed && !held
+  // Mandatory update: the gateway says this install is below the minimum
+  // version, and the downloaded build reaches it. The dialog is then locked
+  // (no close control; neither an earlier Later nor a reload keeps it shut)
+  // only until the person sets the build to install on quit, and only while
+  // that button can be pressed. Once set, it can be closed.
+  // Nothing restarts until the person presses the restart button.
+  const gwRequired = useAppSelector(s => s.dashboard.status?.update_required === true)
+  const gwMinVersion = useAppSelector(s => s.dashboard.status?.update_min_version) || ''
+  const downloaded = update?.state === 'downloaded'
+  // The followed channel: a promoted stable build keeps its candidate's stamp
+  // and is folded before the comparison, as the update-found prompt does. A
+  // read that fails leaves the stamp unfolded, so the dialog stays the ordinary
+  // one: like every other floor check, it fails toward the closable dialog.
+  const { data: info } = useQuery({ ...updateInfoQuery, enabled: downloaded && gwRequired })
+  // An unorderable version or floor never locks the dialog.
+  const required = downloaded && gwRequired && !!update.version
+    && (compareVersions(foldStableStamp(update.version, info?.channel), gwMinVersion) ?? -1) >= 0
+  const locked = required && !installMutation.isError && !armed && canArmOnQuit
+  // A dialog the lock opened stays until the person closes it: an arm that
+  // succeeds or fails drops the lock, and what it says must still show.
+  const [lockOpened, setLockOpened] = useState(false)
+  if (locked && !lockOpened) {
+    setLockOpened(true)
+    setDismissed(null)
+  }
+  if (!locked && lockOpened && dismissed !== null) setLockOpened(false)
+
+  // An edition whose own update widget owns the prompts (editionOwnsUpdatePrompts)
+  // gets no ready dialog: on its lane `downloaded` also answers an arm the widget
+  // made, and the widget already says when that update installs.
+  const open = downloaded && !held && !editionOwnsUpdatePrompts(update)
+    && (locked || ((lockOpened || !update.replayed) && dismissed === null))
 
   // Escape dismisses the modal (unless an install is in flight), matching the
-  // backdrop-click affordance and keeping the overlay keyboard-accessible.
-  useEffect(() => {
-    if (!open) return
-    const handler = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !installing) setDismissed(true)
-    }
-    window.addEventListener('keydown', handler)
-    return () => window.removeEventListener('keydown', handler)
-  }, [open, installing])
+  // backdrop-click affordance and keeping the overlay keyboard-accessible. It
+  // answers through the page-wide Escape stack (#25202), so one press closes
+  // the dialog and leaves a flyout or menu open underneath. During an install
+  // the press passes to the layer below, as it reached the page before. A
+  // press from inside another dialog in front (the command bar) is that
+  // dialog's.
+  const readyRef = useRef<HTMLDivElement>(null)
+  useEscapeLayer(open && !locked, e => {
+    if (e.isComposing || escapeFromAnotherDialog(e, readyRef.current)) return 'yield'
+    if (installing) return 'pass'
+    setDismissed('ready')
+    return 'take'
+  }, ESCAPE_PRIORITY.dialog)
 
   // A live 'installing' push takes over the whole screen: the gateway is
   // being stopped ON PURPOSE, so every surface underneath is about to look
@@ -135,7 +190,7 @@ export default function UpdateModal({ held = false }: { held?: boolean } = {}) {
       <ErrorNotice
         variant="inline"
         askAgent
-        onHandoff={() => setDismissed(true)}
+        onHandoff={() => setDismissed('takeover')}
         message={i18nT('pages.settings.aboutPanel.update_error_gateway_still_running')}
         testId="update-modal-gateway-refusal"
       />
@@ -143,7 +198,7 @@ export default function UpdateModal({ held = false }: { held?: boolean } = {}) {
     </div>
   ) : null
   const showsWindowsInstaller = update?.installHandoff === 'windows-installer'
-  const takeover = (update?.state === 'installing' || installFailed) && !dismissed
+  const takeover = update?.state === 'installing' || (installFailed && dismissed !== 'takeover')
   // The takeover takes focus when it appears. The "update ready" dialog it
   // replaces gives focus back to its opener as it unmounts, and that opener now
   // sits hidden under this screen. This effect runs after that restore.
@@ -172,7 +227,7 @@ export default function UpdateModal({ held = false }: { held?: boolean } = {}) {
                 <ErrorNotice
                   variant="inline"
                   askAgent
-                  onHandoff={() => setDismissed(true)}
+                  onHandoff={() => setDismissed('takeover')}
                   message={i18nT('components.updateModal.install_failed_body')}
                   testId="update-modal-install-failed"
                 />
@@ -181,7 +236,7 @@ export default function UpdateModal({ held = false }: { held?: boolean } = {}) {
             <button
               type="button"
               className="mt-1 px-3 py-1.5 text-sm rounded-md bg-accent text-accent-fg hover:opacity-90 cursor-pointer"
-              onClick={() => setDismissed(true)}
+              onClick={() => setDismissed('takeover')}
             >
               {i18nT('components.updateModal.back_to_dashboard')}
             </button>
@@ -204,13 +259,15 @@ export default function UpdateModal({ held = false }: { held?: boolean } = {}) {
 
   const version = update!.version || ''
   const notes = (update!.notes || '').trim()
-  const dismiss = () => { if (!installing) setDismissed(true) }
+  const dismiss = () => { if (!installing && !locked) setDismissed('ready') }
   // The header is the dialog's status claim, so it follows a rejected request:
   // "Update ready" above a failure notice would leave both standing. Each key
   // stays a literal argument so the i18n key gate can resolve it.
   const header = installMutation.isError
     ? i18nT('components.updateModal.install_failed')
-    : i18nT('components.updateModal.update_ready')
+    : required
+      ? i18nT('components.updateFoundModal.update_required')
+      : i18nT('components.updateModal.update_ready')
 
   return (
     // The dismissible "update ready" dialog is ordinary chrome, not the
@@ -224,51 +281,81 @@ export default function UpdateModal({ held = false }: { held?: boolean } = {}) {
     // the body-level overlay root, a separate stacking context, while a z-[100] in THIS
     // context would tie the DOM-earlier takeover and win on document order,
     // painting a dismissible dialog over the surface meant to hide everything.
+    // eslint-disable-next-line jsx-a11y/no-static-element-interactions -- the scrim is a button unless the dialog is locked; a locked one dismisses nothing, so it is presentation, as in UpdateFoundModal
     <div
       className="fixed inset-0 z-[65] bg-bg/80 backdrop-blur-xs flex items-center justify-center animate-rise p-safe"
-      role="button"
+      role={locked ? 'presentation' : 'button'}
       tabIndex={-1}
-      aria-label={i18nT('components.updateModal.dismiss_update_dialog')}
+      aria-label={locked ? undefined : i18nT('components.updateModal.dismiss_update_dialog')}
       // Only dismiss when the click lands on the backdrop itself, not when it
       // bubbles up from the dialog — avoids needing a stopPropagation handler
       // (and its a11y warning) on the non-interactive dialog element.
       onClick={e => { if (e.target === e.currentTarget) dismiss() }}
       onKeyDown={e => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); dismiss() } }}
     >
-      <UpdateReadyDialog label={header}>
+      <UpdateReadyDialog label={header} dialogRef={readyRef}>
         <div className="flex items-center justify-between px-4 py-2.5 border-b border-border bg-bg-elevated">
           <div className="flex items-center gap-2">
             <Download className="lucide-inline text-accent" size={16} />
             <span className="text-sm font-semibold text-text">{header}</span>
           </div>
-          <button
-            type="button"
-            className="text-muted hover:text-text cursor-pointer bg-transparent border-none disabled:opacity-50"
-            onClick={dismiss}
-            disabled={installing}
-            aria-label={i18nT('components.updateModal.dismiss')}
-          >
-            <X size={16} />
-          </button>
+          {!locked && (
+            <button
+              type="button"
+              className="text-muted hover:text-text cursor-pointer bg-transparent border-none disabled:opacity-50"
+              onClick={dismiss}
+              disabled={installing}
+              aria-label={i18nT('components.updateModal.dismiss')}
+            >
+              <X size={16} />
+            </button>
+          )}
         </div>
 
         <div className="px-4 py-3 text-sm text-text">
           {/* While the request has failed, the failure notice below is the only
               status claim: "ready to install" beside "failed to install" leaves
               the reader unable to tell which is true, or whether retrying helps. */}
-          {!installMutation.isError && (
+          {!installMutation.isError && !armed && (
             <p>{i18nT('components.updateModal.kirocrew')} {version && <span className="font-semibold">{version}</span>} {i18nT('components.updateModal.is_downloaded_and_ready_to_install')}</p>
+          )}
+          {armed && (
+            <p data-testid="update-modal-armed">{i18nT('components.updateModal.armed_installs_on_quit', { version })}</p>
+          )}
+          {required && !installMutation.isError && (
+            // Why the update is required.
+            <p data-testid="update-modal-required-note" className="mt-2 text-[12px] text-danger">
+              {i18nT('components.updateFoundModal.this_version_is_below_minimum', { version: gwMinVersion })}
+            </p>
           )}
           {notes && (
             <p className="mt-2 text-[13px] text-muted whitespace-pre-wrap max-h-40 overflow-auto">{notes}</p>
           )}
           {/* Not beside a failed request: "will close and relaunch automatically"
               would contradict the failure notice below it. */}
-          {!installMutation.isError && (
+          {!canArmOnQuit && !armed && (
+            <p className="mt-2 text-[12px] text-muted" data-testid="update-modal-app-too-old">
+              {i18nT('components.updateModal.armed_app_too_old')}
+            </p>
+          )}
+          {!installMutation.isError && !armed && canArmOnQuit && (
             <p className="mt-2 text-[12px] text-muted">
-              {i18nT('components.updateModal.install_restart_timing')}
+              {i18nT('components.updateModal.install_on_quit_timing')}
               {showsWindowsInstaller && ` ${i18nT('components.updateModal.windows_installer_handoff')}`}
             </p>
+          )}
+          {/* The restart request itself was refused or threw: nothing restarted,
+              and the update is still armed for the next quit. */}
+          {armed && restartNowFailed && (
+            <div className="mt-2">
+              <ErrorNotice
+                variant="inline"
+                message={i18nT('components.updateModal.restart_now_failed')}
+                askAgent
+                onHandoff={() => setDismissed('ready')}
+                testId="update-modal-restart-error"
+              />
+            </div>
           )}
           {/* The install IPC itself rejected (the main process threw before any
               update state was pushed), so nothing else on screen reports it and
@@ -280,7 +367,7 @@ export default function UpdateModal({ held = false }: { held?: boolean } = {}) {
                 variant="inline"
                 message={i18nT('pages.settings.aboutPanel.update_error_install_unknown')}
                 askAgent
-                onHandoff={() => setDismissed(true)}
+                onHandoff={() => setDismissed('ready')}
                 testId="update-modal-install-error"
               />
             </div>
@@ -288,26 +375,41 @@ export default function UpdateModal({ held = false }: { held?: boolean } = {}) {
         </div>
 
         <div className="flex items-center justify-end gap-2 px-4 py-2.5 border-t border-border bg-bg-elevated">
-          <button
-            type="button"
-            className="px-3 py-1.5 text-sm text-muted hover:text-text bg-transparent border-none cursor-pointer disabled:opacity-50"
-            onClick={dismiss}
-            disabled={installing}
-          >
-            {i18nT('components.updateModal.later')}
-          </button>
-          <button
-            type="button"
-            className="px-3 py-1.5 text-sm rounded-md bg-accent text-accent-fg hover:opacity-90 cursor-pointer disabled:opacity-50"
-            onClick={dispatchInstall}
-            disabled={installing}
-          >
-            {installing
-              ? i18nT('components.updateModal.restarting')
-              : installMutation.isError
+          {!locked && (
+            <button
+              type="button"
+              className="px-3 py-1.5 text-sm text-muted hover:text-text bg-transparent border-none cursor-pointer disabled:opacity-50"
+              onClick={dismiss}
+              disabled={installing}
+            >
+              {i18nT('components.updateModal.later')}
+            </button>
+          )}
+          {armed ? (
+            canRestartNow && (
+              <button
+                type="button"
+                className="px-3 py-1.5 text-sm rounded-md bg-accent text-accent-fg hover:opacity-90 cursor-pointer disabled:opacity-50"
+                onClick={restartNow}
+                disabled={restartNowPending}
+              >
+                {restartNowPending
+                  ? i18nT('components.updateModal.restarting')
+                  : i18nT('components.updateModal.restart_now')}
+              </button>
+            )
+          ) : canArmOnQuit && (
+            <button
+              type="button"
+              className="px-3 py-1.5 text-sm rounded-md bg-accent text-accent-fg hover:opacity-90 cursor-pointer disabled:opacity-50"
+              onClick={dispatchInstall}
+              disabled={installing}
+            >
+              {installMutation.isError
                 ? i18nT('pages.settings.aboutPanel.try_again')
-                : i18nT('components.updateModal.restart_update')}
-          </button>
+                : i18nT('components.updateModal.install_on_quit')}
+            </button>
+          )}
         </div>
       </UpdateReadyDialog>
     </div>

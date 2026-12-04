@@ -45,7 +45,10 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Final
+
+from kiro_crew.config import paths as _paths  # stdlib-only leaf, safe at import
 
 logger = logging.getLogger(__name__)
 
@@ -84,10 +87,9 @@ def _pool() -> ThreadPoolExecutor:
     return _executor
 
 
-def _key(slot: str, name: str) -> "tuple[str, str, str]":
-    from kiro_crew.config.paths import data_home
-
-    return (str(data_home()), slot, name)
+def _key(slot: str, name: str, home: "Path | None" = None) -> "tuple[str, str, str]":
+    """The state key of *slot*'s *name* under *home* (the live data home when ``None``)."""
+    return (str(home if home is not None else _paths.data_home()), slot, name)
 
 
 def schedule(slot: str, name: str, *, for_reader: bool = False) -> bool:
@@ -106,7 +108,10 @@ def schedule(slot: str, name: str, *, for_reader: bool = False) -> bool:
             # fold every unit for a value nobody keeps -- once per request. The eager
             # worker skips such a cell for the same reason.
             return False
-        key = _key(slot, name)
+        # The prime folds the home its key names: the pool thread runs through
+        # ``config.paths.run_with_data_home``, so it never reads ``KIROCREW_HOME``.
+        home = _paths.data_home()
+        key = _key(slot, name, home)
         now = time.monotonic()
         with _lock:
             held = _state.get(key)
@@ -129,7 +134,7 @@ def schedule(slot: str, name: str, *, for_reader: bool = False) -> bool:
                     del _state[oldest]
             held.running = True
             held.rerun = False
-        _pool().submit(_run, key, slot, name)
+        _pool().submit(_paths.run_with_data_home, home, _run, key, slot, name)
         return True
     except Exception:
         _log_exc("crew log slot prime could not be scheduled for %s/%s", slot, name)
@@ -138,7 +143,7 @@ def schedule(slot: str, name: str, *, for_reader: bool = False) -> bool:
 
 def _run(key: "tuple[str, str, str]", slot: str, name: str) -> None:
     """Fold one cell cold on the prime thread, publish it, and settle its state."""
-    from kiro_crew.crew_log import eager, projection
+    from kiro_crew.crew_log import eager
 
     # The prime is background folding of the same kind the eager worker does, so it
     # records the same ``fold.start`` / ``fold.apply`` points, on its own thread.
@@ -149,7 +154,8 @@ def _run(key: "tuple[str, str, str]", slot: str, name: str) -> None:
         started = eager._begin_pass()
         try:
             with _fold_gate:
-                folded = projection.read_slot_projection(slot, name)
+                _prime_siblings(key, slot, name)
+                folded = _read_backfilled(slot, name)
             ok = True
         except Exception:
             _log_exc("crew log slot prime failed for %s/%s", slot, name)
@@ -190,6 +196,46 @@ def _run(key: "tuple[str, str, str]", slot: str, name: str) -> None:
         if _catch_up(key, slot, name):
             continue
         return
+
+
+def _prime_siblings(key: "tuple[str, str, str]", slot: str, name: str) -> None:
+    """Fold *name* and every cell of *slot* queued with it over one walk. Never raises."""
+    try:
+        from kiro_crew.crew_log import slot_backfill_child
+        from kiro_crew.crew_log.projection_slot_share import prime_slot_projections
+
+        # shortcut: while the backfill child is usable it folds each cold cell alone; share
+        # those walks too by batching the child's request.
+        with _lock:
+            names = {k[2] for k, at in _state.items() if k[:2] == key[:2] and at.running}
+        cold = not slot_backfill_child.usable()
+        prime_slot_projections(slot, sorted(names | {name}), cold=cold)
+    except Exception:
+        _log_exc("crew log slot prime could not share a walk for %s", slot)
+
+
+def _read_backfilled(slot: str, name: str) -> Any:
+    """*slot*'s *name*, folded cold in a child when one can be used, else on this thread.
+
+    The child stages a savepoint (:mod:`kiro_crew.crew_log.slot_backfill_child`), and the
+    warm read after it admits that savepoint and resumes from it. Any child failure, or a
+    savepoint the read refuses, leaves the cold fold on this thread, as before.
+    """
+    from kiro_crew.crew_log import projection, slot_backfill_child
+    from kiro_crew.crew_log.projection_slot_memo import SlotFoldNotReady
+
+    if slot_backfill_child.usable():
+        try:
+            return projection.read_slot_projection(slot, name, cold=False)
+        except SlotFoldNotReady:
+            pass
+        if slot_backfill_child.backfill(slot, name):
+            try:
+                return projection.read_slot_projection(slot, name, cold=False)
+            except SlotFoldNotReady:
+                pass
+    # The child is off, failed, or staged nothing this read could use: fold here.
+    return projection.read_slot_projection(slot, name)
 
 
 def _catch_up(key: "tuple[str, str, str]", slot: str, name: str) -> bool:

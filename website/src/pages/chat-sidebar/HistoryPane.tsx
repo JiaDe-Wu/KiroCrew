@@ -28,13 +28,14 @@ import type { SidebarScope } from './scope'
 /** The splitter, the footer and the pane, as the sidebar root draws them. */
 export function renderHistoryPane(shell: SidebarScope): React.ReactNode {
   const { clearClosedSessionsWithConfirm, collapsedHistoryGroups, connected, defaultAgent,
-    deleteHistorySessionWithConfirm, dispatch, folderSortMode, folders, history, historyDragging,
+    deleteHistorySessionWithConfirm, dispatch, folderSortMode, allFolders, history, historyDragging,
     historyFilter, historyHasMore, historyHeight, historyOpen, historyResize, historySearchFailed, historySearchResults,
     historySearchScan, openHistoryPane, selectInstance, setCollapsedHistoryGroups, setHistoryFilter, setHistoryOpen, sortKey: listSortKey,
     tintAgents } = shell
   // Older sessions have no place in the manual order (it orders the open ones),
-  // so under Manual this pane keeps its own newest-first order and date groups.
-  const sortKey = listSortKey === 'manual' ? 'date-desc' : listSortKey
+  // and none is running, so under Manual and "In progress, then newest" this pane
+  // keeps its own newest-first order and date groups.
+  const sortKey = listSortKey === 'manual' || listSortKey === 'active-then-date' ? 'date-desc' : listSortKey
   return (
     <>
       {historyOpen ? (
@@ -51,7 +52,8 @@ export function renderHistoryPane(shell: SidebarScope): React.ReactNode {
           className="relative h-[6px] cursor-ns-resize z-10 group/drag flex items-center justify-center select-none"
           style={{ touchAction: 'none' }}
         >
-          <div className={`w-full transition-all duration-200 ${historyDragging ? 'h-[2px] bg-accent-hover' : 'h-px bg-border group-hover/drag:h-[2px] group-hover/drag:bg-accent'}`} />
+          {/* group-active: a pressed style is what makes Chromium treat the handle as a touch target */}
+          <div className={`w-full transition-all duration-200 group-active/drag:bg-accent-hover ${historyDragging ? 'h-[2px] bg-accent-hover' : 'h-px bg-border group-hover/drag:h-[2px] group-hover/drag:bg-accent'}`} />
         </div>
       ) : (
         <div className="border-t border-border" />
@@ -77,7 +79,7 @@ export function renderHistoryPane(shell: SidebarScope): React.ReactNode {
            44px below its own hairline, and 14+16+14 matches that exactly. The
            symmetric padding is what keeps the clock and label optically centred
            in the band. */
-        className="flex justify-between items-center px-3 pt-[14px] pb-[14px] cursor-pointer select-none"
+        className="flex justify-between items-center px-3 pt-[14px] pb-[14px] cursor-pointer select-none focus-visible:outline-offset-[-2px] focus-visible:rounded-b-[inherit]"
         aria-expanded={historyOpen}
         aria-controls="history-pane"
         aria-label={i18nT('pages.chatSidebar.older_sessions')}
@@ -329,7 +331,7 @@ export function renderHistoryPane(shell: SidebarScope): React.ReactNode {
                 // relevance-ranked results under collapsible folder headers (+ Unfiled)
                 // by the folder each session was filed in, instead of date segments.
                 if (searchActive) {
-                  return groupHistoryByFolder(sortedHistory, folders, folderSortMode).map(({ key: gid, folder, rows }) => {
+                  return groupHistoryByFolder(sortedHistory, allFolders, folderSortMode).map(({ key: gid, folder, rows }) => {
                     const collapsed = collapsedHistoryGroups.has(gid)
                     const groupName = folder ? folder.name : i18nT('pages.chatSidebar.unfiled')
                     return (

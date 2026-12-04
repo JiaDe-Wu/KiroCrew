@@ -1,7 +1,12 @@
-"""The tool catalogue the cron MCP server returns for ``tools/list``.
+"""The tool catalogue the cron MCP server returns for ``tools/list``, and the server's declaration.
 
 One definition per cron tool: its name, description and input schema, with the
-display titles :mod:`kiro_crew.mcp_tool_titles` adds.
+display titles :mod:`kiro_crew.mcp_tool_titles` adds; and :data:`SERVER`, what
+``initialize`` says about the server.
+
+Nothing here imports a tool handler: an agent engine holds a session's first prompt
+until every MCP server has listed its tools, so this is all the server loads before it
+answers (``kiro_crew.mcp_shared_listing``).
 
 Served through :mod:`kiro_crew.mcp_cron`, which callers and tests import and
 patch; this module never imports it.
@@ -16,6 +21,8 @@ from kiro_crew.cron_service.model import (
     _AUTO_PAUSE_MAX,
     _AUTO_PAUSE_THRESHOLD,
 )
+from kiro_crew.mcp_instructions import CRON as _INSTRUCTIONS
+from kiro_crew.mcp_shared_listing import StdioServer
 from kiro_crew.mcp_tool_titles import with_titles
 
 # ``auto_pause_after_failures`` description for the ``cron_add`` and ``cron_update``
@@ -103,13 +110,27 @@ def _list_tools() -> list[dict[str, Any]]:
                 "'schedule'. Requires name + message, plus one of: every "
                 "(seconds), cron_expr, at (unix timestamp), delay (seconds "
                 "from now), or at_time (human string like '5pm', "
-                "'tomorrow 9am', 'in 2 hours')."
+                "'tomorrow 9am', 'in 2 hours'). For 'remind me to X', set "
+                "notify_only=true: the message reaches the user as written and "
+                "no agent turn or tool runs. Without it, message is a prompt an "
+                "agent acts on at each run. A Bot's scheduled agent turn "
+                "runs on its worker, cannot message other sessions, and comes "
+                "back to the Bot's chat as a worker report; to hand work to "
+                "another session at a time, have the turn report back and send "
+                "the message from the Bot's own chat when the report arrives."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": {"type": "string", "description": "Job name"},
                     "message": {"type": "string", "description": "Message to send to agent"},
+                    "notify_only": {
+                        "type": "boolean",
+                        "description": "A reminder: each run delivers message to the user "
+                        "as written (dashboard bell, plus the job's channel) and starts no "
+                        "agent turn, so no tool runs (default false). Not with command or "
+                        "script.",
+                    },
                     "every": {
                         "type": "integer",
                         "description": "Interval in seconds (min 60)",
@@ -138,7 +159,9 @@ def _list_tools() -> list[dict[str, Any]]:
                         "Examples: '5pm', '17:00', 'tomorrow 9:30am', 'in 2 hours', "
                         "'in 3 days', '2026-03-28 14:00'. A clock time, and a relative "
                         "day or week count, is read in 'timezone' when given, "
-                        "else the global config timezone, then 'local'. "
+                        "else the global config timezone, then 'local'. An ISO 8601 "
+                        "time with its own zone ('2026-03-28T14:00:00Z', "
+                        "'2026-03-28T14:00+02:00') names an instant and ignores 'timezone'. "
                         "Prefer this over 'at' for absolute times.",
                     },
                     "channel": {
@@ -207,6 +230,12 @@ def _list_tools() -> list[dict[str, Any]]:
                         "id (e.g. 'Veille'). A missing name is created. Empty or omitted "
                         "leaves the job ungrouped.",
                     },
+                    "chat_folder_id": {
+                        "type": "string",
+                        "description": "Files this job's chat in the sidebar chat folder "
+                        "with this id (from chat_folder_tree). Persistent or new_chat_per_run "
+                        "agent jobs only. Not `folder`. Empty or omitted: not filed.",
+                    },
                     "persistent_session": {
                         "type": "boolean",
                         "description": "Whether this cron reuses one agent session across "
@@ -223,6 +252,15 @@ def _list_tools() -> list[dict[str, Any]]:
                         "when that is omitted. Agent crons only; hide_in_chat still wins. "
                         "Use it only for infrequent jobs: every run keeps a tab, so the "
                         "schedule must leave at least 24 hours between runs or it is refused.",
+                    },
+                    "on_tab_close": {
+                        "type": "string",
+                        "enum": ["resume", "fresh"],
+                        "description": "What the job's chat tab shows when a run reopens it "
+                        "after the user closed it: 'resume' (default) brings its history back; "
+                        "'fresh' reopens the tab empty and lists the messages it hid in History "
+                        "as a chat of their own. The agent's memory of earlier runs is unchanged. "
+                        "Applies to the job's own tab (a persistent job).",
                     },
                     "minimal_context": {
                         "type": "boolean",
@@ -258,16 +296,22 @@ def _list_tools() -> list[dict[str, Any]]:
                         "ctx.set_session_mode() to open, seed and set the approval "
                         "mode (trust or trust_reads) of a dashboard session (never "
                         "shell out to 'kirocrew token'; the sandboxed child is "
-                        "refused). "
+                        "refused). ctx.send_to_session() and ctx.set_session_mode() "
+                        "reach only sessions this cron created: a session another "
+                        "creator made, the chat that armed the job included, is "
+                        "refused with not_creator, and ctx.set_session_mode() "
+                        "refuses a closed session as unknown slot. "
+                        "ctx.send_to_session() on a name no session uses yet "
+                        "opens a new session for this cron. "
                         "When set, 'message' is passed to the script as ctx.message "
                         "(used for arguments) rather than being sent to an LLM.",
                     },
                     "command": {
                         "type": "string",
-                        "description": "Shell command for code-based cron execution "
-                        "(bypasses LLM entirely). Mutually exclusive with 'script'. "
-                        "When set, 'message' is neither sent to an LLM nor passed "
-                        "to the command: put any arguments in the command itself.",
+                        "description": "Shell command, no LLM; exclusive with 'script'. "
+                        "'message' is neither sent to an LLM nor passed to the command. "
+                        "Clean stdout: bell + launch channel_type/target_id, not a chat; "
+                        "else Slack --channel too, if its cron profile allows; silent: none.",
                     },
                     "timeout": {
                         "type": "integer",
@@ -336,6 +380,13 @@ def _list_tools() -> list[dict[str, Any]]:
                         "or id. A missing name is created. Empty string moves the job out "
                         "of its folder (ungrouped).",
                     },
+                    "chat_folder_id": {
+                        "type": "string",
+                        "description": "Files this job's chat in the sidebar chat folder "
+                        "with this id (from chat_folder_tree); a persistent job's chat moves too. "
+                        "Persistent or new_chat_per_run agent jobs only. Not `folder`. "
+                        "Empty string: not filed.",
+                    },
                     "thread_ts": {
                         "type": "string",
                         "description": "New thread timestamp to reply in.",
@@ -381,6 +432,15 @@ def _list_tools() -> list[dict[str, Any]]:
                         "when that is omitted; persistent_session true turns it off. "
                         "Use it only for infrequent jobs: every run keeps a tab, so the "
                         "schedule must leave at least 24 hours between runs or it is refused.",
+                    },
+                    "on_tab_close": {
+                        "type": "string",
+                        "enum": ["resume", "fresh"],
+                        "description": "What the job's chat tab shows when a run reopens it "
+                        "after the user closed it: 'resume' (default) brings its history back; "
+                        "'fresh' reopens the tab empty and lists the messages it hid in History "
+                        "as a chat of their own. The agent's memory of earlier runs is unchanged. "
+                        "Applies to the job's own tab (a persistent job).",
                     },
                     "minimal_context": {
                         "type": "boolean",
@@ -490,3 +550,29 @@ def _list_tools() -> list[dict[str, Any]]:
         },
     ]
     return with_titles("kirocrew-cron", tools)
+
+
+def _redeem_pickup() -> None:
+    """Redeem an enforced harness's one-time pickup, when this process carries one.
+
+    As ``kirocrew-core`` does (``mcp_core_tool_list._redeem_pickup``): such a harness
+    withholds the gateway secret, so without it every cron tool is refused, and the
+    listing already reads this session's tool policy from the gateway.
+    """
+    from kiro_crew.agent_ipc_client import redeem_server_pickup
+
+    redeem_server_pickup()
+
+
+#: The server as ``initialize`` describes it. ``kiro_crew.mcp_cron.run_mcp_server``
+#: passes the loop these same values, so the answers written before the handlers load
+#: and the ones the loop writes after cannot differ.
+SERVER = StdioServer(
+    name="kirocrew-cron",
+    version="1.0.0",
+    list_tools=_list_tools,
+    advertise_caller_identity=True,
+    error_prefix_is_error=True,
+    instructions=_INSTRUCTIONS,
+    before_first_request=_redeem_pickup,
+)

@@ -116,7 +116,7 @@ test("managed check() with updateCommand+checkCommand emits found with the print
   });
   // Sibling contract: exit 0 and stdout IS the version (the packager authors
   // checkCommand to print the target version alone).
-  const { commands, restore } = stubSpawn({ code: 0, out: "0.5.0.5\n" });
+  const { commands, restore } = stubSpawn({ code: 0, out: "1.5.0.5\n" });
   t.after(restore);
   const u = initAutoUpdate(deps);
   assert.strictEqual(u.disabled, undefined, "a marker with an updateCommand is NOT disabled");
@@ -124,12 +124,36 @@ test("managed check() with updateCommand+checkCommand emits found with the print
   assert.deepStrictEqual(commands, ["pkgtool check kirocrew"], "check must shell the checkCommand");
   const found = states.find((s) => s.state === "found");
   assert.ok(found, "an available update must surface a 'found' state");
-  assert.strictEqual(found.version, "0.5.0.5", "trimmed stdout is the version");
+  assert.strictEqual(found.version, "1.5.0.5", "trimmed stdout is the version");
   assert.strictEqual(
     found.installHandoff,
     "automatic-relaunch",
     "managed Windows updates run the marker command and must not promise an NSIS window",
   );
+});
+
+test("a managed edition build stamped -N reports stable bytes, after a check too", async (t) => {
+  // An edition's Toolbox install: build-desktop.sh carries its 0.13.0.11 into
+  // the shell as 0.13.0-11. About keys the prerelease note on stampedChannel,
+  // and the managed lane never records a lane answer that could exempt the
+  // bytes, so the stamp itself has to read as the stable release it builds.
+  const { deps } = makeDeps({
+    appVersion: "0.13.0-11",
+    externallyManaged: {
+      managedBy: "toolbox",
+      updateCommand: "toolbox update kirocrew",
+      checkCommand: "toolbox check kirocrew",
+    },
+  });
+  const { restore } = stubSpawn({ code: 1, out: "" });
+  t.after(restore);
+  const u = initAutoUpdate(deps);
+  await u.check();
+  const info = u.getInfo();
+  assert.strictEqual(info.version, "0.13.0-11");
+  assert.strictEqual(info.stampedChannel, "stable");
+  assert.strictEqual(info.channel, "stable");
+  assert.strictEqual(info.runningAheadOfLane, null, "a managed lane answers no feed comparison");
 });
 
 test("managed check(): non-zero exit -> not-available (ran, nothing new)", async (t) => {
@@ -142,6 +166,57 @@ test("managed check(): non-zero exit -> not-available (ran, nothing new)", async
   await u.check();
   assert.ok(states.some((s) => s.state === "not-available"), "a non-zero check is up-to-date");
   assert.ok(!states.some((s) => s.state === "found"));
+});
+
+test("managed check(): a printed version that is not newer than the running app -> not-available", async (t) => {
+  // A checkCommand that answers "the latest version" rather than "a newer one"
+  // prints the build already installed; offering it shows "Update available"
+  // for the version the person is on.
+  for (const [appVersion, printed] of [["1.0.0", "1.0.0"], ["1.0.0", "0.9.0"], ["0.13.0-11", "0.13.0.11"]]) {
+    const { deps, states, appOnce } = makeDeps({
+      appVersion,
+      externallyManaged: { managedBy: "m", updateCommand: "apply", checkCommand: "check" },
+    });
+    deps.getAutoDownloadPreference = () => true;
+    const { restore } = stubSpawn({ code: 0, out: `${printed}\n` });
+    try {
+      const u = initAutoUpdate(deps);
+      await u.check();
+      assert.ok(states.some((s) => s.state === "not-available"), `${printed} on ${appVersion} is up to date`);
+      assert.ok(!states.some((s) => s.state === "found"), `${printed} on ${appVersion} must not be offered`);
+      assert.ok(!appOnce.some((r) => r.ev === "before-quit"), "nothing to apply on quit");
+    } finally {
+      restore();
+    }
+  }
+});
+
+test("managed check(): a newer build on an edition-stamped shell is still offered", async (t) => {
+  const { deps, states } = makeDeps({
+    appVersion: "0.13.0-11",
+    externallyManaged: { managedBy: "m", updateCommand: "apply", checkCommand: "check" },
+  });
+  const { restore } = stubSpawn({ code: 0, out: "0.13.0.12" });
+  t.after(restore);
+  const u = initAutoUpdate(deps);
+  await u.check();
+  const found = states.find((s) => s.state === "found");
+  assert.ok(found && found.version === "0.13.0.12");
+});
+
+test("managed check(): a line that is more than a bare version is still offered", async (t) => {
+  // semver reads `kirocrew 0.13.0.12` as 0.13.0 and drops the build, which
+  // would rank a real update as not newer than 0.13.0-11.
+  const { deps, states } = makeDeps({
+    appVersion: "0.13.0-11",
+    externallyManaged: { managedBy: "m", updateCommand: "apply", checkCommand: "check" },
+  });
+  const { restore } = stubSpawn({ code: 0, out: "kirocrew 0.13.0.12\n" });
+  t.after(restore);
+  const u = initAutoUpdate(deps);
+  await u.check();
+  const found = states.find((s) => s.state === "found");
+  assert.ok(found && found.version === "kirocrew 0.13.0.12", "an unranked line must not be hidden");
 });
 
 test("managed check(): exit 0 but no version printed -> check error (not 'latest')", async (t) => {
@@ -180,7 +255,7 @@ test("managed check(): a discovered update that later clears disarms the quit-ap
   deps.getAutoDownloadPreference = () => true;
   deps.app.relaunch = () => relaunches.push(true);
   const { restore } = stubSpawn(() =>
-    phase === "found" ? { code: 0, out: "0.5.0.5" } : { code: 1, out: "" });
+    phase === "found" ? { code: 0, out: "1.5.0.5" } : { code: 1, out: "" });
   t.after(restore);
   const u = initAutoUpdate(deps);
   await u.check(); // discovers -> arms before-quit
@@ -201,7 +276,7 @@ test("managed check(): no checkCommand -> check error (cannot discover, not 'lat
   const { deps, states } = makeDeps({
     externallyManaged: { managedBy: "m", updateCommand: "apply", checkCommand: "" },
   });
-  const { commands, restore } = stubSpawn({ code: 0, out: "0.5.0.5" });
+  const { commands, restore } = stubSpawn({ code: 0, out: "1.5.0.5" });
   t.after(restore);
   const u = initAutoUpdate(deps);
   await u.check();
@@ -211,7 +286,7 @@ test("managed check(): no checkCommand -> check error (cannot discover, not 'lat
   assert.ok(!states.some((s) => s.state === "not-available"));
 });
 
-// A spawn script for an apply that installs: the check offers 0.5.0.5 until
+// A spawn script for an apply that installs: the check offers 1.5.0.5 until
 // `applyCommand` runs, then reports up to date (non-zero), as a real check does
 // once the version is installed.
 function installsOnApply(applyCommand) {
@@ -221,7 +296,7 @@ function installsOnApply(applyCommand) {
       applied = true;
       return { code: 0, out: "" };
     }
-    return applied ? { code: 1 } : { code: 0, out: "0.5.0.5" };
+    return applied ? { code: 1 } : { code: 0, out: "1.5.0.5" };
   };
 }
 
@@ -232,72 +307,15 @@ async function untilExited(exits) {
   }
 }
 
-test("managed install() runs updateCommand then relaunch+exit", async (t) => {
-  const relaunches = [];
-  const exits = [];
-  const { deps, states } = makeDeps({
-    externallyManaged: { managedBy: "m", updateCommand: "pkgtool update kirocrew", checkCommand: "check" },
-  });
-  deps.app.relaunch = () => relaunches.push(true);
-  deps.app.exit = (c) => exits.push(c);
-  const { commands, restore } = stubSpawn(installsOnApply("pkgtool update kirocrew"));
-  t.after(restore);
-  const u = initAutoUpdate(deps);
-  await u.check();
-  await u.install();
-  assert.ok(commands.includes("pkgtool update kirocrew"), "install must shell the updateCommand");
-  assert.ok(states.some((s) => s.state === "installing"));
-  assert.strictEqual(relaunches.length, 1, "a successful install relaunches");
-  assert.deepStrictEqual(exits, [0], "a successful install exits(0)");
-});
 
-test("managed install() failure emits an install-phase error and calls onInstallFailed", async (t) => {
-  const failed = [];
-  const { deps, states } = makeDeps({
-    externallyManaged: { managedBy: "m", updateCommand: "apply", checkCommand: "check" },
-  });
-  deps.onInstallFailed = () => failed.push(true);
-  deps.app.relaunch = () => { throw new Error("must not relaunch on failure"); };
-  const { restore } = stubSpawn((cmd) =>
-    cmd === "check" ? { code: 0, out: "0.5.0.5" } : { code: 7, out: "boom" });
-  t.after(restore);
-  const u = initAutoUpdate(deps);
-  await u.check();
-  await u.install();
-  assert.strictEqual(failed.length, 1, "onInstallFailed must fire on a non-zero apply");
-  const err = states.find((s) => s.state === "error");
-  assert.ok(err && err.phase === "install", "a failed apply emits an install-phase error");
-});
 
-test("managed auto-on-restart: pref true + found arms before-quit that runs updateCommand", async (t) => {
-  const relaunches = [];
-  const exits = [];
-  const { deps, appOnce } = makeDeps({
-    externallyManaged: { managedBy: "m", updateCommand: "pkgtool update kirocrew", checkCommand: "check" },
-  });
-  deps.getAutoDownloadPreference = () => true;
-  deps.app.relaunch = () => relaunches.push(true);
-  deps.app.exit = (c) => exits.push(c);
-  const { commands, restore } = stubSpawn(installsOnApply("pkgtool update kirocrew"));
-  t.after(restore);
-  const u = initAutoUpdate(deps);
-  await u.check();
-  const quit = appOnce.find((r) => r.ev === "before-quit");
-  assert.ok(quit, "pref true + found must arm a before-quit handler");
-  const event = { preventDefault: () => {} };
-  quit.fn(event);
-  await untilExited(exits);
-  assert.ok(commands.includes("pkgtool update kirocrew"), "before-quit must run the updateCommand");
-  assert.strictEqual(relaunches.length, 1);
-  assert.deepStrictEqual(exits, [0]);
-});
 
 test("managed auto-on-restart: pref false does NOT arm before-quit", async (t) => {
   const { deps, appOnce } = makeDeps({
     externallyManaged: { managedBy: "m", updateCommand: "apply", checkCommand: "check" },
   });
   deps.getAutoDownloadPreference = () => false;
-  const { restore } = stubSpawn({ code: 0, out: "0.5.0.5" });
+  const { restore } = stubSpawn({ code: 0, out: "1.5.0.5" });
   t.after(restore);
   const u = initAutoUpdate(deps);
   await u.check();
@@ -314,7 +332,7 @@ test("managed auto-on-restart: pref flipped OFF between check and quit is honore
   deps.getAutoDownloadPreference = () => pref;
   deps.app.relaunch = () => relaunches.push(true);
   const { commands, restore } = stubSpawn((cmd) =>
-    cmd === "check" ? { code: 0, out: "0.5.0.5" } : { code: 0, out: "" });
+    cmd === "check" ? { code: 0, out: "1.5.0.5" } : { code: 0, out: "" });
   t.after(restore);
   const u = initAutoUpdate(deps);
   await u.check();
@@ -329,111 +347,21 @@ test("managed auto-on-restart: pref flipped OFF between check and quit is honore
   assert.strictEqual(relaunches.length, 0);
 });
 
-test("managed auto-on-restart: a FAILED apply on quit exits without relaunching", async (t) => {
-  const relaunches = [];
-  const exits = [];
-  const failed = [];
-  const { deps, appOnce } = makeDeps({
-    externallyManaged: { managedBy: "m", updateCommand: "apply", checkCommand: "check" },
-  });
-  deps.getAutoDownloadPreference = () => true;
-  deps.onInstallFailed = () => failed.push(true);
-  deps.app.relaunch = () => relaunches.push(true);
-  deps.app.exit = (c) => exits.push(c);
-  const { restore } = stubSpawn((cmd) =>
-    cmd === "check" ? { code: 0, out: "0.5.0.5" } : { code: 7, out: "boom" });
-  t.after(restore);
-  const u = initAutoUpdate(deps);
-  await u.check();
-  const quit = appOnce.find((r) => r.ev === "before-quit");
-  assert.ok(quit, "pref true + found arms the quit-apply");
-  quit.fn({ preventDefault: () => {} });
-  await new Promise((r) => setImmediate(() => setImmediate(r)));
-  assert.strictEqual(relaunches.length, 0, "a failed apply must NOT relaunch into an uninstalled version");
-  assert.deepStrictEqual(exits, [0], "the quit is still honored (exit 0)");
-  assert.strictEqual(failed.length, 1, "onInstallFailed fires on a failed quit-apply");
-});
 
-test("managed install(): an apply the check still offers again does not relaunch", async (t) => {
-  const failed = [];
-  const exits = [];
-  const { deps, states } = makeDeps({
-    externallyManaged: { managedBy: "m", updateCommand: "apply", checkCommand: "check" },
-  });
-  deps.onInstallFailed = () => failed.push(true);
-  deps.app.relaunch = () => { throw new Error("must not relaunch into the same version"); };
-  deps.app.exit = (c) => exits.push(c);
-  const { commands, restore } = stubSpawn((cmd) =>
-    cmd === "check" ? { code: 0, out: "0.5.0.5" } : { code: 0, out: "" });
-  t.after(restore);
-  const u = initAutoUpdate(deps);
-  await u.check();
-  await u.install();
-  assert.deepStrictEqual(commands, ["check", "apply", "check"], "the check runs again after the apply");
-  assert.deepStrictEqual(exits, [], "the app keeps running");
-  assert.strictEqual(failed.length, 1, "onInstallFailed fires so the gateway comes back");
-  const err = states.find((s) => s.state === "error");
-  assert.ok(err && err.phase === "install", "an unchanged install is an install-phase error");
-  assert.match(err.message, /did not change/);
-});
 
-test("managed install(): a re-check offering another version still relaunches", async (t) => {
-  const relaunches = [];
-  const { deps } = makeDeps({
-    externallyManaged: { managedBy: "m", updateCommand: "apply", checkCommand: "check" },
-  });
-  deps.app.relaunch = () => relaunches.push(true);
-  deps.app.exit = () => {};
-  let version = "0.5.0.5";
-  const { restore } = stubSpawn((cmd) => {
-    if (cmd === "check") return { code: 0, out: version };
-    version = "0.5.0.6";
-    return { code: 0, out: "" };
-  });
-  t.after(restore);
-  const u = initAutoUpdate(deps);
-  await u.check();
-  await u.install();
-  assert.strictEqual(relaunches.length, 1, "a newer version on offer is not the same-version loop");
-});
 
-test("managed auto-on-restart: an apply on quit the check still offers quits without relaunching", async (t) => {
-  const relaunches = [];
-  const exits = [];
-  const failed = [];
-  const { deps, appOnce } = makeDeps({
-    externallyManaged: { managedBy: "m", updateCommand: "apply", checkCommand: "check" },
-  });
-  deps.getAutoDownloadPreference = () => true;
-  deps.onInstallFailed = () => failed.push(true);
-  deps.app.relaunch = () => relaunches.push(true);
-  deps.app.exit = (c) => exits.push(c);
-  const { commands, restore } = stubSpawn((cmd) =>
-    cmd === "check" ? { code: 0, out: "0.5.0.5" } : { code: 0, out: "" });
-  t.after(restore);
-  const u = initAutoUpdate(deps);
-  await u.check();
-  const quit = appOnce.find((r) => r.ev === "before-quit");
-  assert.ok(quit, "pref true + found arms the quit-apply");
-  quit.fn({ preventDefault: () => {} });
-  await untilExited(exits);
-  assert.deepStrictEqual(commands, ["check", "apply", "check"]);
-  assert.strictEqual(relaunches.length, 0, "an unchanged install must NOT relaunch");
-  assert.deepStrictEqual(exits, [0], "the quit is still honored (exit 0)");
-  assert.strictEqual(failed.length, 1);
-});
 
 test("managed check(): the version comes from stdout only, ignoring stderr warnings", async (t) => {
   const { deps, states } = makeDeps({
     externallyManaged: { managedBy: "m", updateCommand: "apply", checkCommand: "check" },
   });
-  const { restore } = stubSpawn({ code: 0, out: "0.5.0.5\n", err: "WARNING: config deprecated\n" });
+  const { restore } = stubSpawn({ code: 0, out: "1.5.0.5\n", err: "WARNING: config deprecated\n" });
   t.after(restore);
   const u = initAutoUpdate(deps);
   await u.check();
   const found = states.find((s) => s.state === "found");
   assert.ok(found, "an exit-0 check with a version on stdout is 'found'");
-  assert.strictEqual(found.version, "0.5.0.5", "a stderr warning must not leak into the version");
+  assert.strictEqual(found.version, "1.5.0.5", "a stderr warning must not leak into the version");
 });
 
 test("managed download() lights the Install action (downloaded) without applying", async (t) => {
@@ -441,12 +369,12 @@ test("managed download() lights the Install action (downloaded) without applying
     externallyManaged: { managedBy: "m", updateCommand: "apply", checkCommand: "check" },
   });
   const { commands, restore } = stubSpawn((cmd) =>
-    cmd === "check" ? { code: 0, out: "0.5.0.5" } : { code: 0, out: "" });
+    cmd === "check" ? { code: 0, out: "1.5.0.5" } : { code: 0, out: "" });
   t.after(restore);
   const u = initAutoUpdate(deps);
   await u.download(); // no prior check -> discovers first
   const dl = states.find((s) => s.state === "downloaded");
-  assert.ok(dl && dl.version === "0.5.0.5", "download surfaces 'downloaded' with the found version");
+  assert.ok(dl && dl.version === "1.5.0.5", "download surfaces 'downloaded' with the found version");
   assert.ok(!commands.includes("apply"), "download must NOT run the apply command");
 });
 
@@ -457,7 +385,7 @@ test("managed check(): overlapping calls share ONE run and emit ONE verdict", as
   const { deps, states } = makeDeps({
     externallyManaged: { managedBy: "m", updateCommand: "apply", checkCommand: "check" },
   });
-  const { commands, restore } = stubSpawn({ code: 0, out: "0.5.0.5" });
+  const { commands, restore } = stubSpawn({ code: 0, out: "1.5.0.5" });
   t.after(restore);
   const u = initAutoUpdate(deps);
   await Promise.all([u.check(), u.check()]);
@@ -470,7 +398,7 @@ test("managed check(): a check finishing after Download keeps the ready state", 
   const { deps, states } = makeDeps({
     externallyManaged: { managedBy: "m", updateCommand: "apply", checkCommand: "check" },
   });
-  const { restore } = stubSpawn({ code: 0, out: "0.5.0.5" });
+  const { restore } = stubSpawn({ code: 0, out: "1.5.0.5" });
   t.after(restore);
   const u = initAutoUpdate(deps);
   await u.check();
@@ -478,7 +406,7 @@ test("managed check(): a check finishing after Download keeps the ready state", 
   await u.check(); // e.g. the poll, or Check clicked again while the dialog is up
   const last = states[states.length - 1];
   assert.strictEqual(last.state, "downloaded", "the same version must not demote the ready dialog");
-  assert.strictEqual(last.version, "0.5.0.5");
+  assert.strictEqual(last.version, "1.5.0.5");
 });
 
 test("managed check(): a later check after Download never leaves the ready state", async (t) => {
@@ -488,7 +416,7 @@ test("managed check(): a later check after Download never leaves the ready state
   const { deps, states } = makeDeps({
     externallyManaged: { managedBy: "m", updateCommand: "apply", checkCommand: "check" },
   });
-  const { restore } = stubSpawn({ code: 0, out: "0.5.0.5" });
+  const { restore } = stubSpawn({ code: 0, out: "1.5.0.5" });
   t.after(restore);
   const u = initAutoUpdate(deps);
   await u.check();
@@ -505,7 +433,7 @@ test("managed check(): a check that fails after Download keeps the ready state",
   const { deps, states } = makeDeps({
     externallyManaged: { managedBy: "m", updateCommand: "apply", checkCommand: "check" },
   });
-  const { restore } = stubSpawn(() => (checkWorks ? { code: 0, out: "0.5.0.5" } : { error: true }));
+  const { restore } = stubSpawn(() => (checkWorks ? { code: 0, out: "1.5.0.5" } : { error: true }));
   t.after(restore);
   const u = initAutoUpdate(deps);
   await u.check();
@@ -528,7 +456,7 @@ test("managed check(): the Check button over a ready update brings the card back
     const { deps, states } = makeDeps({
       externallyManaged: { managedBy: "m", updateCommand: "apply", checkCommand: "check" },
     });
-    const { restore } = stubSpawn(() => (checkWorks ? { code: 0, out: "0.5.0.5" } : failure));
+    const { restore } = stubSpawn(() => (checkWorks ? { code: 0, out: "1.5.0.5" } : failure));
     try {
       const u = initAutoUpdate(deps);
       await u.check();
@@ -538,76 +466,18 @@ test("managed check(): the Check button over a ready update brings the card back
       await u.check();
       const after = states.slice(clearedAt);
       assert.deepStrictEqual(after.map((s) => s.state), ["downloaded"], `${JSON.stringify(failure)}: the ready state must come back`);
-      assert.strictEqual(after[0].version, "0.5.0.5");
+      assert.strictEqual(after[0].version, "1.5.0.5");
     } finally {
       restore();
     }
   }
 });
 
-test("managed check(): a check finishing during an install never replaces installing", async (t) => {
-  // The launch timer or the poll can be mid-check when Install is clicked.
-  let releaseStop;
-  const { deps, states } = makeDeps({
-    externallyManaged: { managedBy: "m", updateCommand: "apply", checkCommand: "check" },
-  });
-  deps.stopGateway = () => new Promise((resolve) => { releaseStop = resolve; });
-  deps.app.relaunch = () => {};
-  deps.app.exit = () => {};
-  let version = "0.5.0.5";
-  const { restore } = stubSpawn((cmd) => (cmd === "check" ? { code: 0, out: version } : { code: 0 }));
-  t.after(restore);
-  const u = initAutoUpdate(deps);
-  await u.check();
-  await u.download();
-  version = "0.5.0.6";
-  const background = u.check(); // already running when Install is clicked
-  const install = u.install();
-  await background;
-  assert.strictEqual(states[states.length - 1].state, "installing", "the check's verdict must be dropped");
-  releaseStop();
-  await install;
-  assert.ok(!states.some((s) => s.state === "found" && s.version === "0.5.0.6"));
-});
 
-test("managed check(): Check during an install is skipped and re-surfaces installing", async (t) => {
-  let releaseStop;
-  const { deps, states } = makeDeps({
-    externallyManaged: { managedBy: "m", updateCommand: "apply", checkCommand: "check" },
-  });
-  deps.stopGateway = () => new Promise((resolve) => { releaseStop = resolve; });
-  deps.app.relaunch = () => {};
-  deps.app.exit = () => {};
-  const { commands, restore } = stubSpawn((cmd) => (cmd === "check" ? { code: 0, out: "0.5.0.5" } : { code: 0 }));
-  t.after(restore);
-  const u = initAutoUpdate(deps);
-  await u.check();
-  const install = u.install();
-  await u.check();
-  assert.deepStrictEqual(commands, ["check"], "no check command runs mid-install");
-  const last = states[states.length - 1];
-  assert.strictEqual(last.state, "installing");
-  assert.strictEqual(last.version, "0.5.0.5");
-  releaseStop();
-  await install;
-});
 
-test("managed check(): a failed install hands the state back to checks", async (t) => {
-  const { deps, states } = makeDeps({
-    externallyManaged: { managedBy: "m", updateCommand: "apply", checkCommand: "check" },
-  });
-  deps.app.relaunch = () => { throw new Error("must not relaunch on failure"); };
-  const { restore } = stubSpawn((cmd) => (cmd === "check" ? { code: 0, out: "0.5.0.5" } : { code: 7 }));
-  t.after(restore);
-  const u = initAutoUpdate(deps);
-  await u.check();
-  await u.install();
-  await u.check();
-  assert.strictEqual(states[states.length - 1].state, "found", "checks resume after a failed install");
-});
 
 test("managed check(): a NEWER version after Download supersedes the ready state", async (t) => {
-  let version = "0.5.0.5";
+  let version = "1.5.0.5";
   const { deps, states } = makeDeps({
     externallyManaged: { managedBy: "m", updateCommand: "apply", checkCommand: "check" },
   });
@@ -616,11 +486,11 @@ test("managed check(): a NEWER version after Download supersedes the ready state
   const u = initAutoUpdate(deps);
   await u.check();
   await u.download();
-  version = "0.5.0.6";
+  version = "1.5.0.6";
   await u.check();
   const last = states[states.length - 1];
   assert.strictEqual(last.state, "found", "a different version is offered anew");
-  assert.strictEqual(last.version, "0.5.0.6");
+  assert.strictEqual(last.version, "1.5.0.6");
 });
 
 test("managed updater auto-checks on launch + arms a poll (no user action needed)", async (t) => {
@@ -636,7 +506,7 @@ test("managed updater auto-checks on launch + arms a poll (no user action needed
   // real timers immediately after init, before running the captured callback.
   global.setTimeout = (fn) => { launchCb = fn; return { unref() {} }; };
   global.setInterval = () => { pollArmed = true; return { unref() {} }; };
-  const { commands, restore } = stubSpawn({ code: 0, out: "0.5.0.6" });
+  const { commands, restore } = stubSpawn({ code: 0, out: "1.5.0.6" });
   t.after(() => { global.setTimeout = realST; global.setInterval = realSI; restore(); });
   initAutoUpdate(deps);
   global.setTimeout = realST;
@@ -647,7 +517,7 @@ test("managed updater auto-checks on launch + arms a poll (no user action needed
   await new Promise((r) => setImmediate(() => setImmediate(r)));
   assert.deepStrictEqual(commands, ["check"], "the scheduled launch check shells checkCommand");
   const found = states.find((s) => s.state === "found");
-  assert.ok(found && found.version === "0.5.0.6", "the background check discovers the update on its own");
+  assert.ok(found && found.version === "1.5.0.6", "the background check discovers the update on its own");
 });
 
 test("readExternallyManaged: absent marker -> null", (t) => {
@@ -1230,7 +1100,7 @@ test("managed command env is CONSTRUCTED: nothing the shell reads as code is inh
   const { deps } = makeDeps({
     externallyManaged: { managedBy: "m", updateCommand: "/usr/bin/apply", checkCommand: "/usr/bin/check" },
   });
-  const { optsList, restore } = stubSpawn({ code: 0, out: "0.5.0.5" });
+  const { optsList, restore } = stubSpawn({ code: 0, out: "1.5.0.5" });
   t.after(restore);
   const u = initAutoUpdate(deps);
   await u.check();
@@ -1270,8 +1140,8 @@ test("managed command env is CONSTRUCTED: nothing the shell reads as code is inh
   // Derived, not inherited: the launching executable's absolute path, from
   // process.execPath (kernel command line), never from process.env.
   assert.strictEqual(env.KIROCREW_MANAGED_ARGV0, process.execPath);
-  // The managed lane owns the executor: its spawn and its pinned shell live together.
-  const src = require("node:fs").readFileSync(require.resolve("../runtime/update/managed-lane"), "utf8");
+  // The managed executor owns the spawn: its spawn and its pinned shell live together.
+  const src = require("node:fs").readFileSync(require.resolve("../runtime/update/managed-exec"), "utf8");
   assert.match(src, /shell: managedShell\(\)/, "spawn must take its shell from managedShell()");
   assert.match(src, /System32\\\\cmd\.exe`/, "managedShell() must pin the system cmd.exe on win32");
   assert.strictEqual(optsList[0].cwd, "/");
@@ -1352,62 +1222,72 @@ test("readExternallyManaged: a trusted marker carries relaunchPath; a rewritable
   }).relaunchPath, "", "a marker this user could rewrite names nothing to exec");
 });
 
-test("managed install(): a relaunchPath on disk is what relaunches, with the same arguments", async (t) => {
-  const { exe } = relaunchFixture(t);
-  const relaunches = [];
-  const exits = [];
-  const { deps } = makeDeps({
-    externallyManaged: { managedBy: "m", updateCommand: "pkgtool update kirocrew", checkCommand: "check", relaunchPath: exe },
-  });
-  deps.app.relaunch = (opts) => relaunches.push(opts);
-  deps.app.exit = (c) => exits.push(c);
-  const { restore } = stubSpawn(installsOnApply("pkgtool update kirocrew"));
+// ---------------------------------------------------------------------------
+// updatePrompts: "edition". The edition's own top-bar update widget is the
+// update surface, so every push and getInfo() carry the flag the dashboard's
+// UpdateFoundModal and UpdateModal read to stay closed.
+// ---------------------------------------------------------------------------
+
+function readUpdatePrompts(t, value, { rewritable = false } = {}) {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kc-ext-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, "EXTERNALLY-MANAGED"), JSON.stringify({
+    managedBy: "m", updateCommand: "/usr/bin/u", checkCommand: "/usr/bin/c", updatePrompts: value,
+  }));
+  return readExternallyManaged({ env: {}, resourcesPath: dir, probeMarkerRewritable: () => rewritable });
+}
+
+test("readExternallyManaged: updatePrompts keeps only \"edition\", and only on a trusted marker", (t) => {
+  assert.strictEqual(readUpdatePrompts(t, "edition").updatePrompts, "edition");
+  assert.strictEqual(readUpdatePrompts(t, " edition ").updatePrompts, "edition", "trimmed like every other field");
+  for (const other of ["core", "Edition", "", 1, true]) {
+    assert.ok(!("updatePrompts" in readUpdatePrompts(t, other)), `${JSON.stringify(other)} is ignored`);
+  }
+  assert.ok(!("updatePrompts" in readUpdatePrompts(t, "edition", { rewritable: true })),
+    "a marker this user could rewrite carries no metadata at all");
+});
+
+const EDITION_PROMPTS = {
+  managedBy: "toolbox", updateCommand: "apply", checkCommand: "check", updatePrompts: "edition",
+};
+
+test("updatePrompts edition: the found push, the arm's downloaded push and getInfo all carry it", async (t) => {
+  const { deps, states } = makeDeps({ externallyManaged: EDITION_PROMPTS });
+  const { commands, restore } = stubSpawn((cmd) =>
+    cmd === "check" ? { code: 0, out: "1.5.0.5" } : { code: 0, out: "" });
   t.after(restore);
   const u = initAutoUpdate(deps);
   await u.check();
   await u.install();
-  assert.deepStrictEqual(relaunches, [{ execPath: exe, args: process.argv.slice(1) }],
-    "the marker's path, not the path this app was started as");
-  assert.deepStrictEqual(exits, [0]);
+  const found = states.find((s) => s.state === "found");
+  const armed = states.find((s) => s.state === "downloaded" && s.armed === true);
+  assert.ok(found && armed, "the check finds 1.5.0.5 and the click arms it");
+  for (const s of states) assert.strictEqual(s.updatePrompts, "edition", `the ${s.state} push carries it`);
+  assert.strictEqual(u.getInfo().updatePrompts, "edition");
+  assert.strictEqual(u.getInfo().lastState.updatePrompts, "edition", "the replay seed too");
+  assert.ok(!commands.includes("apply"), "the arm runs nothing");
 });
 
-test("managed install(): a relaunchPath that is not on disk falls back to the bare relaunch", async (t) => {
-  const { missing } = relaunchFixture(t);
-  const relaunches = [];
-  const { deps } = makeDeps({
-    externallyManaged: { managedBy: "m", updateCommand: "pkgtool update kirocrew", checkCommand: "check", relaunchPath: missing },
-  });
-  deps.app.relaunch = (...a) => relaunches.push(a);
-  deps.app.exit = () => {};
-  const { restore } = stubSpawn(installsOnApply("pkgtool update kirocrew"));
+test("updatePrompts absent: no managed-lane push and no getInfo carries the key", async (t) => {
+  const marker = { ...EDITION_PROMPTS };
+  delete marker.updatePrompts;
+  const { deps, states } = makeDeps({ externallyManaged: marker });
+  const { restore } = stubSpawn((cmd) =>
+    cmd === "check" ? { code: 0, out: "1.5.0.5" } : { code: 0, out: "" });
   t.after(restore);
   const u = initAutoUpdate(deps);
   await u.check();
   await u.install();
-  assert.deepStrictEqual(relaunches, [[]], "a missing target would bring nothing back");
+  assert.ok(states.some((s) => s.state === "downloaded" && s.armed === true), "the click arms 1.5.0.5");
+  for (const s of states) assert.ok(!("updatePrompts" in s), `the ${s.state} push keeps its shape`);
+  assert.ok(!("updatePrompts" in u.getInfo()));
 });
 
-test("managed auto-on-restart: the quit-time apply relaunches through relaunchPath too", async (t) => {
-  const { exe } = relaunchFixture(t);
-  const relaunches = [];
-  const exits = [];
-  const { deps, appOnce } = makeDeps({
-    externallyManaged: { managedBy: "m", updateCommand: "pkgtool update kirocrew", checkCommand: "check", relaunchPath: exe },
-  });
-  deps.getAutoDownloadPreference = () => true;
-  deps.app.relaunch = (opts) => relaunches.push(opts);
-  deps.app.exit = (c) => exits.push(c);
-  const { restore } = stubSpawn(installsOnApply("pkgtool update kirocrew"));
-  t.after(restore);
-  const u = initAutoUpdate(deps);
-  await u.check();
-  const quit = appOnce.find((r) => r.ev === "before-quit");
-  assert.ok(quit, "pref true + found must arm a before-quit handler");
-  quit.fn({ preventDefault: () => {} });
-  await untilExited(exits);
-  assert.deepStrictEqual(relaunches, [{ execPath: exe, args: process.argv.slice(1) }]);
-  assert.deepStrictEqual(exits, [0]);
-});
+
+
 
 // ---------------------------------------------------------------------------
 // Windows session-end notice. Windows shutdown, restart and sign-out emit
@@ -1457,6 +1337,39 @@ test("managed session-end on win32 shows one pending-update notice and runs no u
   assert.strictEqual(win.listenerCount("session-end"), 0, "the listener fires once");
 });
 
+for (const autoDownload of [true, false]) {
+  test(`managed session-end with an armed update names the next start (auto-download ${autoDownload ? "on" : "off"})`, async (t) => {
+    const { deps, win, notices, commands, restore } = sessionEndRig({ pref: () => autoDownload });
+    t.after(restore);
+    const u = initAutoUpdate(deps);
+    await u.check();
+    await u.install();
+    assert.strictEqual(win.listenerCount("session-end"), 1, "the arm keeps one session-end listener");
+    win.emit("session-end");
+    assert.deepStrictEqual(notices, [{
+      title: "Kiro Crew update ready",
+      body: "An update (version 9.9.9) was not installed, because Windows was closing. Kiro Crew tries to install it when it next starts, or quit Kiro Crew from the tray to install it now.",
+    }]);
+    assert.deepStrictEqual(commands, ["pkgtool check kirocrew"], "session-end must never run the updateCommand");
+    assert.strictEqual(win.listenerCount("session-end"), 0, "the listener fires once");
+  });
+}
+
+test("managed session-end: an armed update on a policy-governed install shows no notice", async (t) => {
+  const { deps, win, notices, commands, restore } = sessionEndRig();
+  t.after(restore);
+  let policyGoverned = false;
+  deps.isPolicyGoverned = () => policyGoverned;
+  const u = initAutoUpdate(deps);
+  await u.check();
+  await u.install();
+  assert.strictEqual(win.listenerCount("session-end"), 1, "precondition: armed while ungoverned");
+  policyGoverned = true;
+  win.emit("session-end");
+  assert.deepStrictEqual(notices, [], "a governed install must show no session-end notice");
+  assert.deepStrictEqual(commands, ["pkgtool check kirocrew"], "session-end must never run the updateCommand");
+});
+
 test("managed session-end: a later check that finds nothing removes the window listener", async (t) => {
   const { deps, win, notices, result, restore } = sessionEndRig();
   t.after(restore);
@@ -1501,14 +1414,3 @@ test("managed session-end: auto-download turned off before session end shows no 
   assert.strictEqual(notices.length, 0, "a quit would not apply it, so the notice must not say it will");
 });
 
-test("managed session-end: a manual install starting removes the window listener", async (t) => {
-  const { deps, win, notices, restore } = sessionEndRig();
-  t.after(restore);
-  const u = initAutoUpdate(deps);
-  await u.check();
-  assert.strictEqual(win.listenerCount("session-end"), 1, "precondition: armed after a found update");
-  await u.install(); // the stubbed updateCommand exits 1: the install fails
-  assert.strictEqual(win.listenerCount("session-end"), 0, "an install owns the update and drops the notice");
-  win.emit("session-end");
-  assert.strictEqual(notices.length, 0);
-});

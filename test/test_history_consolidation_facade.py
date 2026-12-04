@@ -51,6 +51,8 @@ _BASE_MODULE_NAMES = frozenset("""
     _InheritGlobal _LessonDeleteDecision _LESSON_PASSTHROUGH_FIELDS
     _MAX_CONSOLIDATION_SEMANTIC_VALUE_CHARS _MAX_EPISODIC_PER_CONSOLIDATION
     _OversizedItem _audit_oversized_semantic _refuse_oversized_semantic _v1_consolidation_confidence
+    _MAX_REFUSED_SEMANTIC_NOTES _REFUSED_SEMANTIC_NOTE_DAYS _REFUSED_SEMANTIC_NOTE_PREFIX
+    _refused_semantic_note _refused_semantic_notice _update_refused_semantic_note
     _MAX_LESSONS_PER_CONSOLIDATION _MAX_SEMANTIC_PER_CONSOLIDATION _PLACEHOLDER_BODIES
     _PersistenceDisabledMidRun _RunCommitState _SEEDED_PER_SWEEP _SEED_MAX_AGE_SECS
     _SEMANTIC_OMISSION_NOTICE _SEMANTIC_PROMPT_CAP_PER_CONSOLIDATION
@@ -127,19 +129,19 @@ _BASE_MEMBERS: dict[str, tuple[str, bool, bool, str]] = {
         "function",
         True,
         False,
-        "(self, key: 'str', include_history: 'bool' = True, *, prefs_window: 'PrefsWindow | None' = None) -> '_ConsolidationRefusedSentinel | None'",
+        "(self, key: 'str', include_history: 'bool' = True, *, prefs_window: 'PrefsWindow | None' = None, defer_unattended: 'bool' = False) -> '_ConsolidationRefusedSentinel | None'",
     ),
     "_count_off_loop": (
         "function",
         True,
         False,
-        "(self, key: 'str', claim: '_CountClaim', *, floor: 'int | None', floor_generation: 'int | None' = None) -> 'tuple[int, int] | None'",
+        "(self, key: 'str', claim: '_CountClaim', *, floor: 'int | None', floor_generation: 'int | None' = None) -> 'tuple[int, int, int] | None'",
     ),
     "_count_rows": (
         "function",
         False,
         False,
-        "(self, key: 'str', floor: 'int | None', floor_generation: 'int | None' = None) -> 'tuple[int, int] | None'",
+        "(self, key: 'str', floor: 'int | None', floor_generation: 'int | None' = None) -> 'tuple[int, int, int] | None'",
     ),
     "_dedupe_candidate": (
         "function",
@@ -231,6 +233,7 @@ _BASE_MEMBERS: dict[str, tuple[str, bool, bool, str]] = {
         "(self, key: 'str', token: 'str') -> 'None'",
     ),
     "_release_count": ("function", False, False, "(self, claim: '_CountClaim') -> 'None'"),
+    "_release_environment_backoff": ("function", False, False, "(self) -> 'None'"),
     "_renew_consolidation_lease": (
         "function",
         False,

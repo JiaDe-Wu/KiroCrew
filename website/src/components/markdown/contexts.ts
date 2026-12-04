@@ -43,10 +43,22 @@ export const CompactImagesCtx = createContext<boolean>(false)
 /**
  * When true, every fenced code block in the subtree renders copy-only (the
  * plain CodeBlock), as the `readOnlyCode` prop does for one renderer. For a
- * transcript whose code is another machine's (a crew window): Edit and Run in
- * terminal would act on THIS machine. Default false.
+ * transcript whose code is another machine's (a crew window): Run in terminal
+ * would act on THIS machine. And for a user's own message
+ * (`renderUserContent`): the message's own edit is Edit & resend.
+ * Default false.
  */
 export const ReadOnlyCodeCtx = createContext<boolean>(false)
+
+/**
+ * When true, the subtree is a copy of another row's text (the sent quote
+ * card), so nothing in it may load or mount: widget blocks render nothing and
+ * images render as their alt text. The original row's per-row checks
+ * (`meta.link_blocks`) do not travel with the copy. The renderer's own block
+ * parser still decides what a widget is, so a tag inside code stays text.
+ * Default false.
+ */
+export const QuotedContentCtx = createContext<boolean>(false)
 
 /**
  * A per-message token appended to local image URLs.
@@ -143,13 +155,19 @@ export type InsideLink = false | 'external' | 'local'
 export const InsideLinkCtx = createContext<InsideLink>(false)
 
 /**
- * Whether inline-code chips may issue stat probes.
+ * Whether inline-code chips and path links may issue stat probes on render.
  *
- * False while a message streams. Mid-stream a path arrives one chunk at a time,
- * and the prefixes are themselves valid candidates — `/Users` is a real
- * directory on the way to `/Users/me/project/file.ts` — so probing every chunk
- * would burn requests and briefly render the wrong affordance before settling.
- * Chips stay inert until the text stops moving.
+ * Set per markdown block (`MarkdownBlock`), false only for the text a
+ * streaming message is still typing: its open markdown block, every paragraph
+ * piece of it, while that block ends the message. There a path arrives one
+ * chunk at a time, and the prefixes are themselves valid candidates (`/Users`
+ * is a real directory on the way to `/Users/me/project/file.ts`), so probing
+ * every chunk would burn requests and briefly render the wrong affordance
+ * before settling. A block the assembler has closed (a fence or widget
+ * follows it, open or not) no longer moves, so it probes while the turn still
+ * runs. Where it is false, a path-shaped inline-code span is probed on demand
+ * instead (`InlineCode`): when the pointer comes to it. It becomes the path
+ * chip if it names a file or directory, and until then its click copies.
  */
 export const PathProbeCtx = createContext<boolean>(true)
 
@@ -208,8 +226,9 @@ export const SessionActionCtx = createContext<SessionActions>({})
 export type ClosedSessionActions = {
   lookup?: (key: string) => Promise<{ key: string; title: string } | null>
   /** Resumes the session after checking again that it still exists, and says
-   *  so itself when it cannot. `gone` tells the chip to drop. */
-  open?: (session: { key: string; title: string }) => Promise<'opened' | 'gone' | 'failed'>
+   *  so itself when it cannot. `gone` tells the chip to drop; `superseded`
+   *  (a later pick owns the pane) ends the click quietly. */
+  open?: (session: { key: string; title: string }) => Promise<'opened' | 'gone' | 'failed' | 'superseded'>
 }
 export const ClosedSessionCtx = createContext<ClosedSessionActions>({})
 
@@ -249,3 +268,12 @@ export const SidebarFolderCtx = createContext<SidebarFolderActions>({})
  * session reference, and only then, so other paragraphs keep their exact DOM.
  */
 export const ParagraphNoticeSlotCtx = createContext<HTMLElement | null>(null)
+
+/**
+ * The jump a sent message's `>` quote offers back to the reply it quotes.
+ * Called with the quote's markdown source; returns the jump, or null when no
+ * reply holds those words. Provided only by a sent message (`UserMessage`)
+ * whose host offers the jump, so a quote everywhere else gets no jump control.
+ */
+export type QuoteJumpFor = (quoted: string) => (() => void) | null
+export const QuoteJumpCtx = createContext<QuoteJumpFor | null>(null)

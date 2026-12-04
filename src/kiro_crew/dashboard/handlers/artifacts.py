@@ -10,6 +10,7 @@ Endpoints
 - ``GET    /api/artifacts/{slug}/versions``    list version numbers
 - ``GET    /api/artifacts/{slug}/versions/{n}``  read a specific version
 - ``GET    /api/artifacts/{slug}/events``      lifecycle event log
+- ``GET    /api/artifacts/{slug}/docx``        markdown or text as a Word file
 
 Authorization
 ~~~~~~~~~~~~~
@@ -122,6 +123,7 @@ if TYPE_CHECKING:  # every owner-defined name this module forwards, for type che
         api_artifact_record_event,
         api_artifact_relocate,
         api_artifact_settle_blank,
+        delete_artifact,
     )
     from kiro_crew.dashboard.handlers.artifacts_parts.library_reads import (  # noqa: F401
         _CONTENT_CACHE_MAX_ITEM_BYTES,
@@ -145,8 +147,10 @@ if TYPE_CHECKING:  # every owner-defined name this module forwards, for type che
         _clean_pinned_filter,
         _content_cache,
         _content_cache_bytes,
+        _content_cache_key,
         _content_cache_lock,
         _context_snippet,
+        _docx_error,
         _load_content,
         _scan_artifacts,
         _snippet_cache,
@@ -154,6 +158,7 @@ if TYPE_CHECKING:  # every owner-defined name this module forwards, for type che
         _strip_content,
         api_artifact_asset,
         api_artifact_detail,
+        api_artifact_docx,
         api_artifact_events,
         api_artifact_version_detail,
         api_artifact_versions,
@@ -164,6 +169,7 @@ if TYPE_CHECKING:  # every owner-defined name this module forwards, for type che
         _VALID_VISIBILITY,
         _sharing_model_dict,
         _sync_error_response,
+        _validate_expiry_body,
         _validate_sharing_body,
         api_artifact_overwrite_remote,
         api_artifact_publish,
@@ -220,6 +226,7 @@ if TYPE_CHECKING:  # every owner-defined name this module forwards, for type che
         _clean_origin_session_key,
         _err,
         _event_session_id,
+        _is_agent_call,
         _json_response,
         _non_owner_refusal,
         _notify_artifact_update,
@@ -230,6 +237,7 @@ if TYPE_CHECKING:  # every owner-defined name this module forwards, for type che
         _run_off_loop,
         _session_key,
         _set_folder_and_reload,
+        creating_app,
         logger,
         sel,
     )
@@ -237,6 +245,7 @@ if TYPE_CHECKING:  # every owner-defined name this module forwards, for type che
         _collect_session_docs,
         _collision_report,
         _materialize_and_pin,
+        _PinnedSourcePaths,
         _recorded_doc_identities,
         _scan_session_docs,
         api_artifact_materialize,
@@ -252,6 +261,7 @@ if TYPE_CHECKING:  # names this module re-exported from other modules
     from kiro_crew.artifact_source import classify_source  # noqa: F401
     from kiro_crew.artifact_store.dashboard_package import DASHBOARD_KIND  # noqa: F401
     from kiro_crew.artifacts import EXPECT_ABSENT  # noqa: F401
+    from kiro_crew.artifacts import MAX_AUTO_WIDGET_ARTIFACTS  # noqa: F401
     from kiro_crew.artifacts import MAX_CONTENT_BYTES  # noqa: F401
     from kiro_crew.artifacts import USER_SELECTABLE_KINDS  # noqa: F401
     from kiro_crew.artifacts import ArtifactAlreadyExistsError  # noqa: F401
@@ -280,6 +290,7 @@ if TYPE_CHECKING:  # names this module re-exported from other modules
     from kiro_crew.dashboard.handlers._shared import bounded_json_error_code  # noqa: F401
     from kiro_crew.dashboard.handlers._shared import read_bounded_json  # noqa: F401
     from kiro_crew.dashboard.handlers._shared import require_owner_dashboard_request  # noqa: F401
+    from kiro_crew.dashboard.handlers._shared import string_field_error  # noqa: F401
     from kiro_crew.dashboard.state import _normalize_slot_key  # noqa: F401
     from kiro_crew.executors import discovery_executor  # noqa: F401
     from kiro_crew.executors import subprocess_executor  # noqa: F401
@@ -291,8 +302,10 @@ if TYPE_CHECKING:  # names this module re-exported from other modules
     from kiro_crew.publish_governance import bind_egress_session  # noqa: F401
     from kiro_crew.publish_governance import publish_denied_reason  # noqa: F401
     from kiro_crew.publish_provider import DEFAULT_PROVIDER  # noqa: F401
+    from kiro_crew.publish_provider import PROVIDER_DEFAULT_EXPIRY  # noqa: F401
     from kiro_crew.publish_provider import Capability  # noqa: F401
     from kiro_crew.publish_provider import CommentAnchor  # noqa: F401
+    from kiro_crew.publish_provider import ExpiryRequest  # noqa: F401
     from kiro_crew.publish_provider import KindSupport  # noqa: F401
     from kiro_crew.publish_provider import NotPublishedError  # noqa: F401
     from kiro_crew.publish_provider import PublishConflictError  # noqa: F401

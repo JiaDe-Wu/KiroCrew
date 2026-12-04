@@ -39,6 +39,7 @@ from kiro_crew.apps.registry import (
     _git_fetch_branch,
     _git_target_is_unsupported,
     _loggable_git_transport_output,
+    _mkdtemp_settled,
     _owner_designated_repo_target,
     _repo_key_owner_count,
     _sel_credential_grant,
@@ -49,8 +50,9 @@ from kiro_crew.apps.registry import (
     minimal_env,
 )
 from kiro_crew.apps.registry_pipeline.checkout import _HOOKS_NEUTRALIZER_ARGV
+from kiro_crew.apps.registry_pipeline.git_targets import _lfs_endpoint_pin_argv
 from kiro_crew.apps.registry_pipeline.subprocess_env import (
-    _git_network_env,
+    _git_network_step_env,
     _proxy_env_has_credentials,
 )
 from kiro_crew.apps.routes_static import _CONTENT_TYPES
@@ -130,6 +132,9 @@ def _read_declared_art(name: str, file_path: str) -> tuple[bytes, str] | None:
     stat and read — because every part is a blocking syscall and the gateway runs on
     one event loop (``no-blocking-call-on-event-loop``).
     """
+    # Local import: a module-level name would be served by this module's facade.
+    from kiro_crew.bounded_read import bounded_read
+
     if file_path not in _declared_art_paths(name):
         return None
     root = apps_dir() / name
@@ -232,7 +237,7 @@ def _read_declared_art(name: str, file_path: str) -> tuple[bytes, str] | None:
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > _ART_MAX_BYTES:
             return None
         with os.fdopen(fd, "rb", closefd=False) as fh:
-            data = fh.read(_ART_MAX_BYTES + 1)
+            data = bounded_read(fh, _ART_MAX_BYTES + 1)
     except OSError:
         return None
     finally:
@@ -275,7 +280,7 @@ _SAFE_SSH_URL_RE = re.compile(
 # the `.match` calls in the blob handler a value like "main\n" passes -- and this feeds
 # git argv. Same defect class as the catalog-side coordinate patterns; this is the blob
 # handler's ref instance. (The class is wider than this file: other `$`-anchored
-# request-path patterns exist elsewhere, e.g. papyrus's GIT_URL_RE.) The `path` grammar
+# request-path patterns exist elsewhere.) The `path` grammar
 # is `_SAFE_PATH_RE`, imported from the registry facade: the owner-tier prewarm applies
 # the same object to a declared path before caching it, so the two cannot drift.
 _SAFE_REF_RE = re.compile(r"^[A-Za-z0-9._/-]+\Z")
@@ -487,11 +492,9 @@ async def _fetch_git_blob(
         )
         return False
 
-    import tempfile
-
     tmp_root: str | None = None
     try:
-        tmp_root = await asyncio.to_thread(tempfile.mkdtemp, prefix="kirocrew-blob-")
+        tmp_root = await _mkdtemp_settled("kirocrew-blob-")
         # Credential posture for the browse-time icon/blob clone.  By default
         # this is an index-originated automatic clone, so it forces the strict
         # sandbox (~/.ssh hidden) and a credential-free env: a trusted-host repo
@@ -555,6 +558,7 @@ async def _fetch_git_blob(
             clone_cmd = [
                 "git",
                 *_HOOKS_NEUTRALIZER_ARGV,
+                *_lfs_endpoint_pin_argv(git_url),
                 "clone",
                 "--depth",
                 "1",
@@ -564,10 +568,12 @@ async def _fetch_git_blob(
                 git_url,
                 tmp_root,
             ]
+            forward_applied: list[bool] = []
             sandboxed_cmd, _cleanup = await wrap_argv_async(
                 clone_cmd,
                 mode=clone_mode,
                 forward_ssh_auth_sock=owner_designated,
+                forward_ssh_auth_sock_out=forward_applied if owner_designated else None,
                 _prepare=wrap_argv,
             )
             sandboxed_cmd = cgroup_scope_argv(sandboxed_cmd)  # cgroup DoS ceiling
@@ -575,10 +581,16 @@ async def _fetch_git_blob(
                 *sandboxed_cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=_git_network_env(clone_env, git_url),
+                env=await _git_network_step_env(
+                    clone_env, git_url, forward_applied=forward_applied
+                ),
             )
             try:
                 _, stderr = await asyncio.wait_for(proc.communicate(), timeout=_BLOB_FETCH_TIMEOUT)
+            except asyncio.CancelledError:
+                # A gateway shutdown must not leave the clone running with no owner.
+                await platform_compat.kill_and_reap(proc)
+                raise
             except asyncio.TimeoutError:
                 proc.kill()
                 await proc.communicate()
@@ -656,7 +668,8 @@ async def handle_blob_proxy(request: web.Request) -> web.Response:
     # and the same-repo credential carve-out decision at fetch time.  The lookup
     # reads local sync caches only (never fetches), so it is cheap and safe here.
     entry = await asyncio.to_thread(get_registry_app_by_repo, repo) if repo else None
-    # Look up the registry entry's branch; fall back to query param or main
+    # A ``ref`` in the query wins; without one, the registry entry's branch, else main.
+    # Owner credentials still attach only to the entry's configured branch (below).
     ref = request.query.get("ref", "")
     if not ref:
         ref = entry.get("branch", "main") if entry else "main"

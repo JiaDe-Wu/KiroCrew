@@ -50,7 +50,8 @@ const {
 } = require("./bundle-location");
 const { createUpdateReporter } = require("./runtime/update/state-reporter");
 const { createManagedLane } = require("./runtime/update/managed-lane");
-const { createFeedLane } = require("./runtime/update/feed-lane");
+const { runStartupApply: applyArmedUpdateAtStart } = require("./runtime/update/startup-apply");
+const { createFeedLane, gatewayStillRunningNotificationBody } = require("./runtime/update/feed-lane");
 
 // The Linux package formats this app ships. A format is BOTH the feed
 // sub-directory a package install reads its channel file from AND the download
@@ -65,8 +66,8 @@ const LINUX_PACKAGE_EXTENSIONS = new Set(["deb", "rpm"]);
 // The two single-arch macOS builds, spelled the way electron-builder spells
 // the arch (its ${arch} artifact macro) and the way sign-and-notarize.yml names
 // the per-arch feed directory and DMG suffix. The universal build is the
-// absence of a stamp, never a third value, so the default path stays the
-// universal one.
+// absence of a stamp, never a third value; an unstamped build follows its host
+// (resolveMacFeedArch).
 const MAC_DIST_ARCHES = new Set(["arm64", "x64"]);
 
 /**
@@ -76,15 +77,14 @@ const MAC_DIST_ARCHES = new Set(["arm64", "x64"]);
  * extraMetadata on the single-arch legs and nothing on the universal one.
  *
  * WHY a build-time stamp and not process.arch: a universal app and an
- * arm64-only app both answer "arm64" on Apple Silicon, yet they must follow
- * different feeds -- a universal client fed the arm64-only zip would lose its
- * x86_64 slice on the next update, silently, and the reverse would double the
- * download the single-arch install was chosen to avoid. Only the build knows
- * which one it produced.
+ * arm64-only app both answer "arm64" on Apple Silicon, and an x64-only app must
+ * stay on x64 there. Only the build knows which one it produced. A stamped
+ * build keeps its own feed; an unstamped one follows its host (see
+ * resolveMacFeedArch).
  *
  * Fail-safe direction: an unreadable package.json or an unknown value resolves
- * to "" -- the universal feed, which every mac install could run -- rather than
- * throwing on the one path that exists to keep the app updatable.
+ * to "" (no stamp, so resolveMacFeedArch falls back to the host arch) rather
+ * than throwing on the one path that exists to keep the app updatable.
  *
  * @param {object} [o]
  * @param {() => any} [o.readPackageJson] injected for tests; defaults to the
@@ -100,6 +100,26 @@ function resolveMacDistArch({ readPackageJson = () => require("./package.json") 
     return "";
   }
   return MAC_DIST_ARCHES.has(value) ? value : "";
+}
+
+/**
+ * Which mac lane this install follows: the build's stamp when it has one, else
+ * the machine's own arch, so a universal install updates onto the single-arch
+ * build for its machine. A universal app running as its x86_64 slice under
+ * Rosetta still answers arm64. An arch it cannot name answers "", the
+ * universal feed.
+ *
+ * @param {object} o
+ * @param {string} o.osArch process.arch
+ * @param {boolean} o.translated app.runningUnderARM64Translation === true
+ * @param {() => any} [o.readPackageJson] injected for tests (see resolveMacDistArch)
+ * @returns {string}
+ */
+function resolveMacFeedArch({ osArch, translated, readPackageJson } = {}) {
+  const stamp = resolveMacDistArch(readPackageJson ? { readPackageJson } : undefined);
+  if (stamp) return stamp;
+  if (osArch === "arm64" || translated) return "arm64";
+  return osArch === "x64" ? "x64" : "";
 }
 
 /**
@@ -149,6 +169,10 @@ const CHECK_COMMAND_MAX_CHARS = 512;
 // A path, so an over-cap value is refused rather than cut: a truncated path
 // names a different file.
 const RELAUNCH_PATH_MAX_CHARS = 1024;
+// The one `updatePrompts` value the reader honours: the edition's own update
+// widget is the prompt for this install, so the dashboard opens neither of the
+// core's update dialogs. Any other value is ignored and the core's dialogs stay.
+const UPDATE_PROMPTS_EDITION = "edition";
 
 /**
  * Is this install's update lifecycle owned by an external package manager?
@@ -188,6 +212,11 @@ const RELAUNCH_PATH_MAX_CHARS = 1024;
  * app opened from the Dock runs its version's own payload path, so a bare
  * `app.relaunch()` brings back the version that was just replaced (#22774). A
  * packager that keeps a stable launch link names the binary behind it here.
+ * The optional `updatePrompts: "edition"` says the edition's own top-bar update
+ * widget is the update surface: every lifecycle push and getInfo() then carry
+ * `updatePrompts: "edition"` (state-reporter.js), and the dashboard opens
+ * neither its "update available" popup nor its "update ready" dialog. The key
+ * is returned only when set, so every other marker keeps the four-field shape.
  * Every degenerate marker — empty, unparsable,
  * over-cap, a directory, a symlink, a dangling symlink — still means MANAGED:
  * an operator who dropped SOMETHING at that name gets the safe behavior
@@ -212,7 +241,7 @@ const RELAUNCH_PATH_MAX_CHARS = 1024;
  * @param {string} [o.bakedMarkerPath]  where the in-code marker lives; defaults
  *   to `EXTERNALLY-MANAGED` beside this module (inside app.asar when packaged)
  * @param {() => string} [o.homeDir]  the account's home, for a `~/` relaunchPath
- * @returns {{managedBy:string, updateCommand:string, checkCommand:string, relaunchPath:string}|null} null when not managed
+ * @returns {{managedBy:string, updateCommand:string, checkCommand:string, relaunchPath:string, updatePrompts?:"edition"}|null} null when not managed
  */
 function readExternallyManaged({
   env = process.env,
@@ -307,6 +336,7 @@ function readExternallyManaged({
   let updateCommand = "";
   let checkCommand = "";
   let relaunchPath = "";
+  let updatePrompts = "";
   try {
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === "object") {
@@ -322,11 +352,20 @@ function readExternallyManaged({
       if (typeof parsed.relaunchPath === "string") {
         relaunchPath = resolveRelaunchPath(parsed.relaunchPath, { homeDir });
       }
+      if (typeof parsed.updatePrompts === "string" && parsed.updatePrompts.trim() === UPDATE_PROMPTS_EDITION) {
+        updatePrompts = UPDATE_PROMPTS_EDITION;
+      }
     }
   } catch {
     // Presence alone is the signal; a bare marker means managed, no metadata.
   }
-  return { managedBy, updateCommand, checkCommand, relaunchPath };
+  return {
+    managedBy,
+    updateCommand,
+    checkCommand,
+    relaunchPath,
+    ...(updatePrompts ? { updatePrompts } : {}),
+  };
 }
 
 /**
@@ -499,12 +538,15 @@ const SUPPORTED_PLATFORMS = new Set(["darwin", "linux", "win32"]);
 // Byte host for human (manual) downloads -- deliberately the same CDN the
 // updater pulls from, so a manual reinstall lands on identical artifacts.
 const DOWNLOAD_BASE = "https://download.crew.kiro.dev";
-// Channels with a desktop publish lane. "dev" has none.
-const KNOWN_CHANNELS = new Set(["nightly", "insider", "stable"]);
+// Channels with a desktop publish lane. "dev" has none. "lts" is the LTS
+// edition's own channel (policy-channel.js), published by release-lts.yml
+// (test_windows_signing_contract.py keeps the two sets equal).
+const KNOWN_CHANNELS = new Set(["nightly", "insider", "stable", "lts"]);
 // Channels with a WINDOWS publish lane. publish-windows.yml is wired into
 // nightly.yml and both of release.yml's channels: insider publishes a fresh
 // signed build, and stable rebuilds by default (or, in promote mode set by
-// vars.STABLE_PROMOTE_BYTES, republishes the promotion bundle's installer). That is
+// vars.STABLE_PROMOTE_BYTES, republishes the promotion bundle's installer), and
+// release-lts.yml publishes a fresh signed build on lts. That is
 // every channel in KNOWN_CHANNELS, so Windows carries no channel restriction of
 // its own and channelHasLane needs no win32 arm -- a separate set here would be a
 // comment claiming a restriction that does not exist.
@@ -544,6 +586,11 @@ function channelForFlavor(flavor) {
   return flavor === "beta" ? "insider" : "stable";
 }
 
+// An edition's build of a stable release as the shell carries it: the bare
+// numeric base, one "-", one numeric build. Mirrored for display by
+// website/src/utils/displayVersion.ts editionBuildVersion.
+const EDITION_BUILD_STAMP = /^[0-9]+(?:\.[0-9]+)*-[0-9]+$/;
+
 /**
  * Derive the update channel from the running version. CI stamps the app
  * version per channel (nightly.yml: <base>-nightly.<stamp>; release.yml:
@@ -553,12 +600,21 @@ function channelForFlavor(flavor) {
  * insider, bare semver is stable. Without this, a nightly/insider build
  * would check the stable feed, see a differing version, and silently
  * migrate the user onto stable.
+ *
+ * One shape is not a prerelease: a single numeric "-N" over a bare numeric
+ * base (EDITION_BUILD_STAMP). That is how packaging/build-desktop.sh carries
+ * an edition's four-part build of a stable release into the shell
+ * (0.13.0.11 as "0.13.0-11", since electron-builder takes only semver), and
+ * the backend reads the same build's BUILD_VERSION stamp as stable, so the
+ * shell does too. The release lanes tag a prerelease with a label
+ * (-insider.N, -rc.N), never a bare number.
  * @param {string} version
  * @returns {"nightly"|"insider"|"stable"|null} null when unstamped (dev)
  */
 function channelForVersion(version) {
   if (!version || typeof version !== "string") return null;
   if (version.includes("-nightly.")) return "nightly";
+  if (EDITION_BUILD_STAMP.test(version)) return "stable";
   if (version.includes("-")) return "insider";
   return "stable";
 }
@@ -599,14 +655,20 @@ function channelForVersion(version) {
  *
  * @param {"nightly"|"insider"|"stable"|null} stamped - channelForVersion(version)
  * @param {"insider"|"stable"|""|null|undefined} preference - user opt-in, falsy = default
- * @param {"nightly"|"insider"|"stable"|""} [required] - policy channel, "" = none
- * @returns {"nightly"|"insider"|"stable"|null}
+ * An LTS build requires `lts` (RFC crew-lts-edition D11). Its bytes
+ * carry a bare version, so it is a production stamp that follows `lts`. Whether
+ * `lts` has a publish lane is channelHasLane's question, not this one.
+ *
+ * @param {"nightly"|"insider"|"stable"|null} stamped - channelForVersion(version)
+ * @param {"insider"|"stable"|""|null|undefined} preference - user opt-in, falsy = default
+ * @param {"nightly"|"insider"|"stable"|"lts"|""} [required] - policy channel, "" = none
+ * @returns {"nightly"|"insider"|"stable"|"lts"|null}
  */
 function resolveChannel(stamped, preference, required = "") {
   if (stamped === null) return null;
   if (required) {
     if (stamped === "nightly") return required === "nightly" ? "nightly" : null;
-    return required === "insider" || required === "stable" ? required : null;
+    return required === "insider" || required === "stable" || required === "lts" ? required : null;
   }
   if (stamped === "nightly") return "nightly";
   if (preference === "insider" || preference === "stable") return preference;
@@ -627,7 +689,8 @@ function resolveChannel(stamped, preference, required = "") {
  * A packager can number its builds with a fourth part (`0.12.0.3`, then
  * `0.12.0.4`). semver has no fourth part and coerces both to `0.12.0`, so when
  * the first three parts tie the fourth decides; a version without one counts
- * as `.0`.
+ * as `.0`. An edition shell's stamp of that build (`0.12.0-4`, see
+ * channelForVersion) is the same build, not a prerelease of `0.12.0`.
  *
  * @param {string} candidate
  * @param {string} current
@@ -635,6 +698,8 @@ function resolveChannel(stamped, preference, required = "") {
  */
 function isNewerVersion(candidate, current) {
   if (!candidate || !current) return null;
+  candidate = editionBuildAsFourPart(candidate);
+  current = editionBuildAsFourPart(current);
   let semver;
   try {
     semver = require("semver");
@@ -650,6 +715,13 @@ function isNewerVersion(candidate, current) {
   } catch {
     return null;
   }
+}
+
+// `0.12.0-4` (an edition build as the shell carries it, with or without a
+// leading `v`) -> `0.12.0.4`.
+function editionBuildAsFourPart(version) {
+  const v = String(version).trim().replace(/^v(?=\d)/, "");
+  return EDITION_BUILD_STAMP.test(v) ? v.replace("-", ".") : v;
 }
 
 // The fourth part of a four-part build number (`0.12.0.4` -> 4), else 0.
@@ -739,8 +811,8 @@ function shouldAutoOffer({ candidate, current, followedChannel, defaultChannel }
  * `-arm64` suffix — completely untouched. The single-arch macOS builds ride
  * the same seam: electron-updater appends NO arch suffix on darwin, so
  * feed/<channel>/arm64/ and feed/<channel>/x64/ (written by
- * sign-and-notarize.yml's mac_variant legs) are the only way an arm64-only
- * app and the universal app can each read their own latest-mac.yml.
+ * sign-and-notarize.yml's mac_variant legs) are the only way a mac install can
+ * read a per-arch latest-mac.yml.
  *
  * @param {{base:string, channel:string, variant?:string}} o
  * @returns {string}
@@ -779,18 +851,16 @@ function buildFeedBase({ base, channel, variant = "" }) {
  * @param {string} [osArch]   process.arch value; defaults to the running arch
  * @param {string} [linuxFormat] resolved package format ("deb"/"rpm"), or "" for
  *        an AppImage / unknown shape
- * @param {string} [macDistArch] which macOS build this is: "" (universal) or
- *        "arm64" / "x64" (see resolveMacDistArch)
+ * @param {string} [macDistArch] which mac lane this install follows: "" (the
+ *        universal DMG) or "arm64" / "x64" (see resolveMacFeedArch)
  * @returns {string|null}
  */
 function manualDownloadUrl(channel, osPlatform, osArch = process.arch, linuxFormat = "", macDistArch = "") {
   if (!channelHasLane(channel)) return null;
-  // On darwin the arch comes from the BUILD, not the host: the universal DMG
-  // runs anywhere, so a universal install is offered KiroCrew.dmg whatever
-  // process.arch says, and a single-arch install is offered its own DMG
-  // (KiroCrew-arm64.dmg / KiroCrew-x64.dmg, the latest aliases
-  // sign-and-notarize.yml's mac_variant legs write) so a reinstall keeps the
-  // install the user chose. Linux has no universal
+  // On darwin the arch comes from macDistArch, not osArch: "" is offered
+  // KiroCrew.dmg, and arm64 / x64 is offered its own DMG (KiroCrew-arm64.dmg /
+  // KiroCrew-x64.dmg, the latest aliases sign-and-notarize.yml's mac_variant
+  // legs write). Linux has no universal
   // binary: publish-linux.yml publishes one artifact per arch per format under
   // the basenames below, so handing a user the wrong one is an immediate
   // "cannot execute binary file" — or, for a package, one dpkg/rpm refuses.
@@ -804,13 +874,16 @@ function manualDownloadUrl(channel, osPlatform, osArch = process.arch, linuxForm
   // A published artifact FILENAME, not prose: the joined form is what
   // publish-linux.yml writes to the CDN, and the arch and extension are
   // interpolated because there are now six (arch, format) pairs to name.
-  const linuxFile = linuxArch ? `KiroCrew-${linuxArch}.${linuxExt}` : null; // brand-ok
+  // The lts channel publishes the LTS edition under its own file stem
+  // (release-lts.yml, `KiroCrew-LTS`), so a download never reads as the oss app. // brand-ok
+  const stem = channel === "lts" ? "KiroCrew-LTS" : "KiroCrew"; // brand-ok
+  const linuxFile = linuxArch ? `${stem}-${linuxArch}.${linuxExt}` : null;
   // Windows ships x64 only. build-windows.yml has no arm64 leg, and Windows has
   // exactly one channel file whatever the arch (electron-updater appends an arch
   // suffix for linux alone), so a second arch means another entry in the same
   // latest.yml rather than another feed.
-  const windowsFile = { x64: "KiroCrew-Setup.exe" }[osArch];
-  const macFile = MAC_DIST_ARCHES.has(macDistArch) ? `KiroCrew-${macDistArch}.dmg` : "KiroCrew.dmg"; // brand-ok
+  const windowsFile = { x64: `${stem}-Setup.exe` }[osArch];
+  const macFile = MAC_DIST_ARCHES.has(macDistArch) ? `${stem}-${macDistArch}.dmg` : `${stem}.dmg`;
   const file = osPlatform === "darwin"
     ? macFile
     : osPlatform === "linux"
@@ -936,7 +1009,7 @@ function classifyError(err) {
   if (code === "ERR_UPDATER_CHANNEL_FILE_NOT_FOUND" || /Cannot find channel/i.test(raw)) {
     return { code: "no-release", detail };
   }
-  if (code === "ERR_UPDATER_NO_CHECKSUM" || /sha512|checksum/i.test(raw)) {
+  if (code === "ERR_UPDATER_NO_CHECKSUM" || code === "ERR_KIROCREW_UPDATE_UNVERIFIED" || /sha512|checksum/i.test(raw)) {
     return { code: "integrity", detail };
   }
   if (/ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|socket hang up|timed? ?out/i.test(`${code} ${raw}`)) {
@@ -963,13 +1036,12 @@ function classifyError(err) {
  * @param {() => Promise<void>} deps.stopGateway - graceful, awaitable gateway stop
  * @param {string} [deps.osPlatform]           - process.platform override (tests)
  * @param {string} [deps.osArch]               - process.arch override (tests). Picks the
- *   per-arch Linux AppImage for the manual-reinstall link; darwin ignores it
- *   (which mac DMG to offer is a property of the BUILD, see macDistArch).
- * @param {string} [deps.macDistArch]          - which macOS build this is: "" for the
- *   universal DMG, "arm64" / "x64" for a single-arch one. Selects the feed
- *   directory and the manual-reinstall DMG. Defaults to the stamp in the app's
- *   own package.json (resolveMacDistArch); injected so tests can assert the
- *   per-arch routing without a packaged build.
+ *   per-arch Linux AppImage for the manual-reinstall link and, on darwin, the
+ *   host arch an unstamped build follows (see macDistArch).
+ * @param {string} [deps.macDistArch]          - which mac lane this install follows: ""
+ *   (the universal feed), "arm64" or "x64". Selects the feed directory and the
+ *   manual-reinstall DMG. Defaults to the build stamp, else the host arch
+ *   (resolveMacFeedArch); injected so tests can assert the routing.
  * @param {string} [deps.platform]             - display platform override (tests);
  *   defaults to `${osPlatform}-${osArch}`
  * @param {string} [deps.resourcesPath]        - process.resourcesPath override
@@ -1037,10 +1109,12 @@ function initAutoUpdate(deps) {
     // test without a real AppImage mount or a real /opt install.
     linuxInstall = null,
     probeAppImageWritable = isAppImageContainerWritable,
-    // Which macOS build this is (see resolveMacDistArch). Resolved once: it
-    // is a build-time constant, and it must exist before getInfo() is defined
-    // for the same temporal-dead-zone reason as `linux` below.
-    macDistArch = osPlatform === "darwin" ? resolveMacDistArch() : "",
+    // Which mac lane this install follows (see resolveMacFeedArch). Resolved
+    // once, and it must exist before getInfo() is defined for the same
+    // temporal-dead-zone reason as `linux` below.
+    macDistArch = osPlatform === "darwin"
+      ? resolveMacFeedArch({ osArch, translated: app.runningUnderARM64Translation === true })
+      : "",
     // Externally-managed verdict, injected for the same reason as linuxInstall:
     // assertable in tests without a real marker file. undefined = read the
     // marker from disk; null = not managed; object = managed.
@@ -1073,6 +1147,16 @@ function initAutoUpdate(deps) {
     // caller (ipc-registrar.js) to a variable the renderer updates via
     // update:notify-policy-governed once the gateway status is known.
     isPolicyGoverned = () => false,
+    // The managed lane's armed-update record (runtime/update/update-arm.js), the
+    // client for the gateway's own record (gateway-arm.js) and a start-time
+    // apply failure to show once. All optional: absent, the lane arms in memory
+    // and tells no gateway.
+    updateArm = undefined,
+    gatewayArm = null,
+    startupApplyError = null,
+    isOwnGateway = null,
+    // Linux signed-manifest check (runtime/update/linux-manifest.js); tests stub it.
+    verifyLinuxUpdate = undefined,
   } = deps;
 
   // Linux install shape. Resolved once, and BEFORE getInfo() is defined: the
@@ -1156,6 +1240,11 @@ function initAutoUpdate(deps) {
       Notification,
       osPlatform,
       log,
+      ...(updateArm ? { updateArm } : {}),
+      gatewayArm,
+      startupApplyError,
+      isNewerVersion,
+      ...(isOwnGateway ? { isOwnGateway } : {}),
     });
   }
   // Updating requires an installed, signed bundle (macOS code signature
@@ -1254,13 +1343,16 @@ function initAutoUpdate(deps) {
     dialog,
     Notification,
     getAutoDownloadPreference,
+    getRequiredChannel,
     notifyUpdateFound,
     stopGateway,
     onInstallDispatched,
     onInstallFailed,
     osPlatform,
+    osArch,
     linux,
     macDistArch,
+    verifyLinuxUpdate,
     nativeAutoUpdater,
     getAllWindows,
     getMainWindow,
@@ -1279,6 +1371,29 @@ function initAutoUpdate(deps) {
   });
 }
 
+/**
+ * Finish an armed update at app start, in Electron main, before the gateway
+ * spawns and before the main window opens (D-c). Only an install whose
+ * EXTERNALLY-MANAGED marker names an updateCommand can have one.
+ */
+function runStartupApply({ app, store, resourcesPath = process.resourcesPath, log, managed = undefined, probeGateway = null, Notification = null, showApplying = null }) {
+  return applyArmedUpdateAtStart({
+    app,
+    store,
+    managed: managed !== undefined ? managed : readExternallyManaged({ resourcesPath }),
+    managedPath,
+    log,
+    probeGateway,
+    showApplying,
+    notifyGatewayRunning: Notification
+      ? (stopCommand) => new Notification({
+        title: "Update not installed",
+        body: gatewayStillRunningNotificationBody(stopCommand),
+      }).show()
+      : null,
+  });
+}
+
 module.exports = {
   initAutoUpdate,
   channelForFlavor,
@@ -1292,7 +1407,9 @@ module.exports = {
   manualDownloadUrl,
   resolveLinuxInstall,
   resolveMacDistArch,
+  resolveMacFeedArch,
   readExternallyManaged,
+  runStartupApply,
   canRewriteMarker,
   DEFAULT_FEED_BASE,
   DOWNLOAD_BASE,

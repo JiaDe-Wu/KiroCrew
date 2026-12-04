@@ -23,6 +23,7 @@ from typing import Any
 from kiro_crew import change_card_catalog as catalog
 from kiro_crew.config.schema import requires_restart
 from kiro_crew.dashboard.change_cards_records import _MESSAGE_MAX, _jsonable
+from kiro_crew.update_deferral import with_skip_list
 
 logger = logging.getLogger("kiro_crew.dashboard.change_cards")
 
@@ -118,7 +119,24 @@ def _dashboard_list_target(key: str, label: str) -> dict[str, Any]:
     return {"store": catalog.STORE_DASHBOARD, "key": key, "label": label, "list": True}
 
 
+def _refuse_locked(path: str) -> None:
+    """Refuse a config path this build ignores; the settings route refuses it too (RFC D12)."""
+    from kiro_crew.edition_locks import LOCKED_REASON, config_path_locked
+
+    if config_path_locked(path):
+        # A card for it would offer a switch that does nothing.
+        raise catalog.CardCatalogError("setting_not_editable", f"'{path}' is {LOCKED_REASON}")
+
+
 def _kirocrew_target(path: str, label: str, spec: dict[str, Any]) -> dict[str, Any]:
+    _refuse_locked(path)
+    if spec.get("type") == "str_list":
+        # A card carries no config-list value (see ``_CANNOT_WIDEN_SETTINGS``).
+        raise catalog.CardCatalogError(
+            "no_write_path",
+            f"'{label}' is a list a card cannot change; offer the guide's settings.show "
+            "action so the user changes it on the Settings page",
+        )
     target: dict[str, Any] = {"store": catalog.STORE_KIROCREW, "key": path, "label": label}
     allowed = spec_allowed_values(spec)
     if allowed is not None:
@@ -133,8 +151,9 @@ def resolve_setting(params: dict[str, Any]) -> dict[str, Any]:
     A registry id resolves from data: a dashboard-config control the Settings page
     writes through ``PUT /api/dashboard/config``
     (``change_card_catalog.DASHBOARD_SETTINGS``), else its ``configKey`` when the
-    config route accepts that key. Anything else has no write path a card may
-    use. Raises :class:`kiro_crew.change_card_catalog.CardCatalogError`.
+    config route accepts that key, except a ``str_list`` key, which a card cannot
+    carry. Anything else has no write path a card may use. Raises
+    :class:`kiro_crew.change_card_catalog.CardCatalogError`.
     """
     editable = _editable_config()
     err = catalog.CardCatalogError
@@ -174,7 +193,14 @@ def read_setting_value(target: dict[str, Any]) -> Any:
     """The current value from the same store the card writes."""
     if target["store"] == catalog.STORE_DASHBOARD:
         return _config_value(f"dashboard.{target['key']}")
-    return _config_value(target["key"])
+    value = _config_value(target["key"])
+    if target["key"] == "dashboard.update_nudge":
+        # The PATCH route's own clock stamp: a card neither writes nor restores it.
+        value.pop("stored_at", None)
+        # A card reads and restores the whole record, skip list included, so its
+        # Undo replaces the list instead of merging into it.
+        value = with_skip_list(value)
+    return value
 
 
 def check_target_params(target: dict[str, Any], params: dict[str, Any]) -> None:
@@ -638,6 +664,7 @@ def setting_spec(path: str) -> dict[str, Any]:
         raise catalog.CardCatalogError(
             "setting_not_editable", f"'{path}' is not a dashboard setting"
         )
+    _refuse_locked(path)
     return spec
 
 
@@ -652,6 +679,8 @@ def check_setting_value(spec: dict[str, Any], value: Any) -> None:
     elif kind == "bool":
         if not isinstance(value, bool):
             raise err("invalid_value", "value must be true or false")
+    elif kind == "int" and spec.get("allow_auto") and value == "auto":
+        pass  # as the settings route: an ``int | str`` field's one word
     elif kind in ("int", "float"):
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise err("invalid_value", "value must be a number")
@@ -667,15 +696,15 @@ def check_setting_value(spec: dict[str, Any], value: Any) -> None:
         if pattern and not re.fullmatch(pattern, value):
             raise err("invalid_value", "value has an invalid format")
     elif kind == "str_list":
-        if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
-            raise err("invalid_value", "value must be a list of strings")
-        if len(value) > spec["max_items"]:
-            raise err("invalid_value", f"value must be at most {spec['max_items']} items")
-        if any(len(item) > spec["max_item_len"] for item in value):
-            raise err(
-                "invalid_value", f"each item must be at most {spec['max_item_len']} characters"
-            )
+        from kiro_crew.dashboard.handlers.core import _str_list_problem
+
+        problem = _str_list_problem(value, spec)
+        if problem:
+            raise err("invalid_value", f"value: {problem}")
     elif kind == "dict":
+        # Every key, optional ones too: a card writes and restores a WHOLE
+        # record, which the route stores as sent (the update popup's skip list
+        # is merged only for a verdict that omits it).
         if not isinstance(value, dict) or set(value) != set(spec.get("keys", {})):
             raise err("invalid_value", "value must be a record with every declared key")
     elif kind == "normalized":

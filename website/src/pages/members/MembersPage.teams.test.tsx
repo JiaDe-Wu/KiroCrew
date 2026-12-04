@@ -26,6 +26,8 @@ import {
 vi.mock('../../api/client', () => ({
   api: {
     members: vi.fn(),
+    // The owner check behind Import from file (`useViewerIsNotOwner`): the owner.
+    viewerOwnerOk: vi.fn(() => Promise.resolve(true)),
     // The roster's team grouping reads the team list; "no teams" keeps the
     // list flat, which is the shape every case here was written against.
     teams: { list: vi.fn(() => Promise.resolve({ teams: [] })), create: vi.fn(), update: vi.fn(), remove: vi.fn() },
@@ -209,8 +211,10 @@ vi.mock('../../components/WebPreviewPanel', () => ({
   ),
 }))
 vi.mock('../../components/McpAppFrame', () => ({ default: () => null }))
-vi.mock('../../components/CliPanel', () => ({
+vi.mock('../../components/LazyCliPanel', () => ({
   default: () => null,
+}))
+vi.mock('../../components/terminalSessions', () => ({
   disposeTerminalSession: vi.fn(),
   useDeleteTerminalSession: () => ({ mutate: vi.fn() }),
 }))
@@ -429,7 +433,7 @@ describe('MembersPage side panel (Dashboard / Work log / Notes / Schedules) and 
     expect(within(card).getByTestId('team-inbox-option')).toHaveTextContent('Merge as is')
     expect(within(card).getByTestId('team-inbox-option-more')).toBeInTheDocument()
     // The chip's effect is written where the reader looks, not only in a tooltip.
-    expect(within(card).getByTestId('team-inbox-option-lead')).toHaveTextContent(/drafts a reply in oncall's chat; nothing is sent until you do/i)
+    expect(within(card).getByTestId('team-inbox-option-lead')).toHaveTextContent(/^drafts a reply in oncall's chat\.$/i)
     writePaneDraft('member-oncall', { text: 'Find the race', files: ['/workspace/note.txt'], pastes: [] })
     fireEvent.click(within(card).getByTestId('team-inbox-option'))
     expect(readPaneDraft('member-oncall')).toEqual({
@@ -632,11 +636,23 @@ describe('MembersPage side panel (Dashboard / Work log / Notes / Schedules) and 
     // Edit team, so it stays -- at "0 crewmates" -- above the No-team group.
     expect(headers.map((h) => h.dataset.team)).toEqual(['abc123abc123', 'no-team'])
     expect(headers[0]).toHaveTextContent('Release')
-    expect(headers[0]).toHaveTextContent('0 Bots')
+    expect(headers[0]).toHaveTextContent('0 bots')
     fireEvent.click(headers[0])
     const view = await screen.findByTestId('team-view')
     expect(within(view).getByTestId('team-empty')).toBeInTheDocument()
     expect(within(view).getByTestId('team-edit')).toBeInTheDocument()
+  })
+
+  it('a team with no mates, read from a roster that loaded, still says nothing is waiting and no runs this week', async () => {
+    vi.mocked(api.teams.list).mockResolvedValue({ teams: [{ id: 'abc123abc123', name: 'Release', members: [] }] })
+    await renderPage([row({ name: 'oncall', slug: 'oncall' })])
+    await rosterRow('oncall')
+    fireEvent.click((await screen.findAllByTestId('team-group-header'))[0])
+    const view = await screen.findByTestId('team-view')
+    expect(within(view).getByTestId('team-empty')).toBeInTheDocument()
+    expect(within(view).getByTestId('team-subtitle')).toHaveTextContent('0 bots')
+    expect(await within(view).findByTestId('team-inbox-empty')).toHaveTextContent('Nothing waiting on you.')
+    expect(await within(view).findByTestId('team-week-empty')).toHaveTextContent('No runs this week.')
   })
 
   it('a mate waiting on the user with no question in its tail gets a plain waiting card', async () => {
@@ -763,9 +779,11 @@ describe('MembersPage side panel (Dashboard / Work log / Notes / Schedules) and 
   it('an initial roster failure is said in an open team pane instead of calling the team empty', async () => {
     vi.mocked(api.members).mockRejectedValue(new Error('boom'))
     vi.mocked(api.teams.list).mockResolvedValue({ teams: [{ id: 'abc123abc123', name: 'Triage', members: ['oncall'] }] })
+    // The roster read retries on its own (`retryThroughRestart`); no backoff,
+    // so the failure shows at once.
     renderWithProviders(
       <NavigationLeaveGuardProvider><MembersPage /></NavigationLeaveGuardProvider>,
-      { route: '/members?team=abc123abc123' },
+      { route: '/members?team=abc123abc123', queryDefaults: { retryDelay: 0 } },
     )
     const notice = await screen.findByTestId('team-view-roster-error')
     expect(notice).toHaveTextContent(/Could not load your Bots/i)
@@ -774,6 +792,9 @@ describe('MembersPage side panel (Dashboard / Work log / Notes / Schedules) and 
     expect(notice.closest('.md\\:hidden')).not.toBeNull()
     expect(screen.getByTestId('member-roster').className.split(/\s+/)).toContain('md:flex')
     expect(screen.queryByTestId('team-empty')).toBeNull()
+    expect(screen.queryByTestId('team-inbox-empty')).toBeNull()
+    expect(screen.queryByTestId('team-week-empty')).toBeNull()
+    expect(screen.queryByTestId('team-subtitle')).toBeNull()
   })
 
   it('a failed team read is said in the open team pane too, where the roster that carries the notice is hidden below md', async () => {
@@ -936,10 +957,10 @@ describe('MembersPage side panel (Dashboard / Work log / Notes / Schedules) and 
     expect(JSON.parse(localStorage.getItem('mc-members-teams-collapsed') ?? '[]')).toEqual(['abc123abc123'])
   })
 
-  it('the empty-state hero\'s "New Bot" opens the card folded; its Advanced link opens it with Advanced settings unfolded', async () => {
+  it('the empty-state hero\'s "New bot" opens the card folded; its Advanced link opens it with Advanced settings unfolded', async () => {
     await renderPage([])
     const [cta] = await screen.findAllByTestId('crewmate-empty-cta')
-    expect(cta).toHaveTextContent('New Bot')
+    expect(cta).toHaveTextContent('New bot')
     fireEvent.click(cta)
     expect(await screen.findByTestId('crewmate-create-look')).toBeInTheDocument()
     expect(screen.getByTestId('crewmate-create-advanced-toggle')).toHaveAttribute('aria-expanded', 'false')

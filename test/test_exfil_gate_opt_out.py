@@ -218,3 +218,21 @@ class TestTheGateActuallyThreadsTheEnabledSet:
 
     def test_disabling_the_imds_rule_reaches_the_gate(self) -> None:
         assert self._deny_reason("nc 2852039166 80", ["credential-exfil-imds-any"]) is None
+
+
+def test_prepare_pr_rest_fallback_uses_stdin() -> None:
+    """The REST body fallback streams its JSON on stdin, leaving no shared temp file."""
+    from pathlib import Path
+
+    skill = (
+        Path(__file__).resolve().parents[1]
+        / "src/kiro_crew/builtin_skills/kirocrew-dev/kirocrew-prepare-pr/references/ci.md"
+    ).read_text(encoding="utf-8")
+    assert "-X PATCH --input -\n" in skill
+    assert "--input /tmp/" not in skill
+
+
+def test_a_review_payload_streamed_on_stdin_passes_the_gate() -> None:
+    """A ``gh api`` write that reads its payload on stdin is not refused as an upload."""
+    command = "jq .payload r.json | gh api --method POST repos/o/r/pulls/1/reviews --input -"
+    assert audit_bash_exfiltration(command) is None

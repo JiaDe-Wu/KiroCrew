@@ -79,6 +79,7 @@ from kiro_crew.crew_log.store_paths import (  # noqa: F401
     _SEGMENT_STEM,
     _SEGMENT_SUFFIX,
     LOG_FILE,
+    _canonical_home,
     _checked_crew_log_root,
     _is_segment_name,
     _lock_path,
@@ -95,6 +96,7 @@ from kiro_crew.crew_log.store_paths import (  # noqa: F401
     newest_segment,
     now_ms,
     oldest_segment,
+    resolved_home_for_pass,
     segment_first_seqs,
     segment_paths,
 )
@@ -152,20 +154,24 @@ from kiro_crew.crew_log.store_retention import (  # noqa: F401
     _scan_whole_for_types,
     _spawned_child_slot,
     _still_expired,
+    _type_needle,
     find_last_tree_edge,
     find_spawned_entries,
     read_last_tree_edge,
     sweep_expired,
-    tree_edge_scan_identity,
 )
 from kiro_crew.crew_log.store_segment_reads import (  # noqa: F401
+    _SEEK_SPAN,
     _TAIL_WINDOW,
+    ConsumedSpan,
     _anchor_exists,
     _Bounded,
+    _frame_digest_update,
     _full_scan_last_seq,
     _has_content,
     _iter_entries,
     _iter_entries_located,
+    _offset_below,
     _parses_to_object,
     _read_first_entry_seq,
     _read_header_line,
@@ -176,6 +182,7 @@ from kiro_crew.crew_log.store_segment_reads import (  # noqa: F401
 )
 from kiro_crew.crew_log.store_segment_writes import (  # noqa: F401
     _RESIDUE,
+    _RESIDUE_LOCK,
     _RESIDUE_MAX,
     _append_line,
     _append_lines,
@@ -203,8 +210,10 @@ from kiro_crew.crew_log.store_tail_repair import (  # noqa: F401
 from kiro_crew.crew_log.store_units import (  # noqa: F401
     _PROVED_ROWS,
     _RACY_WINDOW_NS,
+    _SLOT_INDEX_BUILD,
     _SLOT_INDEX_TRUST,
     _any_now_provable,
+    _list_slot_index,
     _monotonic_ns,
     _next_trust,
     _proved_header,
@@ -334,9 +343,18 @@ if TYPE_CHECKING:  # names it serves from outside the store family, from their h
         file_lock,
         restrict_dir_to_owner,
     )
+    from kiro_crew.resolved_pass import (  # noqa: F401
+        held,
+        hold,
+        once_per_pass,
+        resolved_pass,
+    )
     from kiro_crew.session_ledger import (  # noqa: F401
         _store_name,
         is_link,
         resolved_within,
         unlink_lock_in_hold,
+    )
+    from kiro_crew.session_ledger_layout import (  # noqa: F401
+        resolved_within_once,
     )

@@ -1,29 +1,34 @@
-import { useEffect, useState, useCallback, useRef } from 'react'
+import { useEffect, useLayoutEffect, useState, useCallback, useRef } from 'react'
 import { isLookPreviewFrame } from '../utils/lookPreview'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useAppSelector, useAppDispatch, useAppStore } from '../store'
 import { fetchSlots, sseStatus, setEnabledAppIds } from '../store/dashboardSlice'
-import { setActiveId } from '../store/instancesSlice'
+import { isRelayCrewPane, isRelayCrewPaneHeader, isRelayCrewWindow, offlineCover, offlineReason } from '../utils/offlineReason'
+import { useHostOfflineCover } from './useHostOfflineCover'
 import { selectAllSurfacesAttention, surfaceLabel, surfaceMachineValue } from '../surfaces/registry'
 import { switchSlot, selectActiveSlotProject, stageToMainComposer, setPendingInput } from '../store/chatSlice'
 import { setNavIntentHandler as setArtifactNavIntentHandler } from '../utils/artifactPopout'
 import { setNavIntentHandler as setAppNavIntentHandler } from '../utils/appPopout'
+import { setNavIntentHandler as setFileNavIntentHandler } from '../utils/filePopout'
 import { appPopoutRouteOf } from '../utils/appPopoutRoute'
 import type { NavIntent } from '../utils/popoutController'
 import {
   applyNavIntentInMain,
-  chatDeepLinkSlot,
   takeDeferredPendingInput,
   type DeferredPendingInput,
 } from '../utils/navIntent'
-import { installSoftNavigate } from '../utils/errorReport'
+import { hardNavigate, installSoftNavigate } from '../utils/errorReport'
 import { fetchNotifications, armBootNotificationsFallback } from '../store/notificationsSlice'
 import { useWebSocket } from '../hooks/useWebSocket'
 import { useDashboardHealthProbe } from '../hooks/useDashboardHealthProbe'
+import { useGatewayConnecting } from '../hooks/useConnected'
 import { useConfigAutolinkRules } from '../hooks/useConfigAutolinkRules'
 import { usePreviewFlagServerSync } from '../hooks/usePreviewFlagServerSync'
+import { useInternalNavHandler } from '../hooks/useInternalNavHandler'
+import { useOpenInAppPath } from './nav/openInAppPath'
 import { useTheme } from '../hooks/useTheme'
+import { useViewerIsNotOwner } from '../hooks/sharedCrew/useSharedCrew'
 import { useShellBranding } from './branding'
 import { useRumPageView } from '../hooks/useRumPageView'
 import { useFocusRouteRelay } from '../hooks/useFocusRouteRelay'
@@ -34,12 +39,14 @@ import { useAppRailOrder } from './nav/appRail'
 import { setRailWidth, railWidthFor } from '../hooks/useRailWidth'
 import { useFocusChrome } from './focus/focusChrome'
 import { useNativeNotification } from '../hooks/useNativeNotification'
+import { useAgentInstallLatch } from '../hooks/useAgentInstallLatch'
 import { useNotificationSound } from '../hooks/useNotificationSound'
 import { recordSessionStart } from '../rum'
 import { api, isAuthBannerShown } from '../api/client'
+import { noteSignInCommand } from '../api/signInCommand'
 import { isPermissionRefusal } from '../api/apiError'
 import { useKiroUsageReadout } from './topbar/kiroUsageReadout'
-import { safeSetItem } from '../utils/safeStorage'
+import { safeGetItem, safeSetItem } from '../utils/safeStorage'
 import { gcOrphanedStorage } from '../utils/storageGc'
 import { useMetricsReadout } from './topbar/metricsReadout'
 import { Package } from 'lucide-react'
@@ -48,11 +55,19 @@ import { PREVIEW_EXPAND_EVENT } from '../components/WebPreviewPanel'
 import { useMobileConnect } from '../components/mobileConnect'
 import { useMayLeaveForNavigation } from '../components/NavigationLeaveGuard'
 import { useMotionValue, useTransform } from 'framer-motion'
+import { ESCAPE_PRIORITY, useEscapeLayer } from '../hooks/useEscapeLayer'
+import { escapeFromAnotherDialog } from '../components/chat-input/escapeOwners'
+import { isEditableElement } from '../utils/editableTarget'
 import { useDrawerSwipe, animateDrawer, registerDrawerTargets, takeOverDrawer, safeAreaLeft } from '../hooks/useDrawerSwipe'
 import { useTopbarCollapse } from '../lib/useTopbarCollapse'
+import { usePersistedBool } from '../hooks/usePersistedBool'
+import { usePaletteShortcutsEnabled } from '../hooks/useCommandPalette'
 import { showNativeDevTools, subscribeNativeNavigate, useMacFullscreen } from './platform/electronBridge'
 import { useNativeHistoryStep } from './platform/nativeHistoryStep'
+import { useFullScreenExitHint } from './platform/fullScreenExitHint'
+import { useCrewAddressLink, usePaneOpenSlot } from '../lib/crewDeepLink'
 import { labelCurrentRouteEntry } from '../lib/routeHistoryLabels'
+import { isUntitledSession } from '../utils/sessionDisplayTitle'
 import AppIcon from '../components/AppIcon'
 import AppNavStateIcon from './nav/AppNavStateIcon'
 import { useUpdateFlow } from './updates/updateFlow'
@@ -65,16 +80,20 @@ import { useRequestFeature } from './topbar/requestFeature'
 import { useShellKeyboard } from './shortcuts/shellKeyboard'
 import { formatShortcut, shortcutDefFromChord, useShortcutBindings } from '../hooks/useKeyboardShortcuts'
 import { shortcutEntry } from '../lib/shortcutRegistry'
-import { ariaKeyshortcutsFor, useShortcutsEnabled } from '../hooks/useNavShortcutHint'
+import { ariaKeyshortcutsFor, useKeyboardLayout, useShortcutsEnabled } from '../hooks/useNavShortcutHint'
 import type { MobileRosterBarState } from '../components/MobileNavRailContext'
 import { i18nT } from '../i18n/t'
 import { useGuideRevealScope } from '../guide/GuideRevealScope'
 import { useGuideGate, useGuidePredicate } from '../guide/guidePredicates'
 import { appNavTarget } from '../appNav'
 import { useGlobalApprovalCount, useRailBadges } from './nav/railBadges'
+import { settingsNavDotLabel } from './nav/settingsNavDot'
+import { useConfigPendingCount } from '../pages/settings/configPendingQuery'
 import { resolveSlotOverlays, type SlotOwners } from '../apps/overlaySlots'
 import { isChatRoute, useRouteActiveModel } from './nav/routeActive'
 import { appPathname } from '../lib/basePath'
+import { useAppNavHidden } from '../lib/appNavHidden'
+import { BUILTIN_SURFACE_NAV } from '../surfaces/surfaceData'
 import { slotRowByKey } from '../store/slotIndex'
 
 /** Mobile nav drawer travel: its 220px width + the 8px mx-2 inset + border. */
@@ -123,6 +142,53 @@ const APP_NAV_RETRY_BASE_MS = 500
 const APP_LIST_RETURN_FLOOR_MS = 2000
 
 /**
+ * Browser tab title, detail first like the popout windows
+ * (`{{label}} — {{productName}}`): `[(N) ]<session> — Chat — <bot>` on chat,
+ * `[(N) ]<panel> — <bot>` on any other rail destination, bare `<bot>` when the
+ * route matches no row, and `[(N) ]<crew> — <bot>` while a remote crew's pane
+ * hides the local route (`instanceName`, from the switcher's registry cache).
+ * A set `dashboard.instance_label` names this gateway between the detail and
+ * the product (`<detail> — <label> — <bot>`, or `<label> — <bot>`). The count
+ * stays in front so it survives tab truncation. Labels are resolved at render,
+ * so a language switch re-titles the tab.
+ *
+ * Its own component because it reads the active session's title: a session
+ * switch then re-renders this one leaf instead of the whole shell.
+ */
+function ShellTabTitle({ isChat, isPopout, panelLabel, instanceName, tabProduct, totalAttention, locationKey }: {
+  isChat: boolean; isPopout: boolean; panelLabel: string; instanceName: string; tabProduct: string; totalAttention: number; locationKey: string
+}) {
+  // A slot whose title is its key or the backend placeholder has no real title
+  // yet (same rule as the chat popout).
+  const activeSessionTitle = useAppSelector(s => {
+    const key = s.chat.activeSlot
+    const title = key ? slotRowByKey(s.dashboard.slots, key)?.title : undefined
+    return key && title && !isUntitledSession({ key, title }) ? title : ''
+  })
+  const chatPanelLabel = i18nT('app.tab_title_chat')
+  const titleLabel = isChat
+    ? (activeSessionTitle ? i18nT('app.tab_title_session', { session: activeSessionTitle, panel: chatPanelLabel }) : chatPanelLabel)
+    : panelLabel
+  const tabLabel = instanceName || titleLabel
+  // A pop-out window titles itself (its frame under `pages/*PopoutFrame`), so
+  // the shell leaves its title alone there.
+  useEffect(() => {
+    if (isPopout) return
+    const base = tabLabel ? i18nT('app.tab_title', { label: tabLabel, productName: tabProduct }) : tabProduct
+    document.title = totalAttention > 0 ? `(${totalAttention}) ${base}` : base
+  }, [isPopout, totalAttention, tabProduct, tabLabel])
+  // Name the history entry on screen for the Back/Forward arrows' history
+  // menu (#17453): the session on chat, the page anywhere else, and nothing on
+  // a route with no rail row, so that entry is left out of the list. Re-run on
+  // every entry, because the name belongs to the entry, not to the route.
+  const historyLabel = isChat ? (activeSessionTitle || chatPanelLabel) : titleLabel
+  useEffect(() => {
+    labelCurrentRouteEntry(historyLabel)
+  }, [historyLabel, locationKey])
+  return null
+}
+
+/**
  * The dashboard shell's state and effects: the routing context, the boot reads,
  * the listener registrations, the nav drawer, the Apps rail, the top-bar readouts
  * and the calls into the owners under `shell/`. React runs a component's effects in
@@ -158,6 +224,8 @@ export function useAppShell() {
   // The slice also carries the slot list and the subagent maps, so selecting all of
   // it would re-render the root on dashboard traffic neither of these fields reads.
   const connected = useAppSelector(s => s.dashboard.connected)
+  const offlineCause = useAppSelector(s => s.dashboard.offlineCause)
+  const gatewayConnecting = useGatewayConnecting()
   // Gateway (web) update flag OR desktop updater availability (mirrored from
   // Electron update-state by useUpdateSubscription) -- both light the same
   // Settings nav dot in the rails.
@@ -169,6 +237,11 @@ export function useAppShell() {
   const updateAvailable = useAppSelector(
     s => s.dashboard.status?.update_available === true || s.dashboard.desktopUpdateAvailable
   )
+  // The same Settings nav dot while a settings file edited outside the dashboard
+  // waits for the owner's review (Settings > Security); `settingsNavDotLabel`
+  // names whichever cause lit it.
+  const configPending = useConfigPendingCount() > 0
+  const settingsDotLabel = settingsNavDotLabel(updateAvailable, configPending)
   // Track whether the session-expired auth banner is currently injected by
   // api/client.ts. When auth is the real reason the gateway is unreachable,
   // the red top-banner tells the user what to do (paste a fresh
@@ -190,12 +263,54 @@ export function useAppShell() {
   // Auth takes precedence over transport: `authRequired` (a 403 auth flag) and
   // `connected` (Redux transport state) are independently sourced, so the
   // session can expire while the socket is still up, and "Gateway connected"
-  // would then be a reassuring lie nothing else corrects.
+  // would then be a reassuring lie nothing else corrects. Before the first
+  // socket has opened or closed nothing has failed, so it says connecting.
   const gatewayStatusMsg = authRequired
     ? i18nT('app.gateway_offline_session_expired_see_banner_above')
     : connected
       ? i18nT('app.gateway_connected')
-      : i18nT('app.gateway_offline_reconnecting')
+      : gatewayConnecting
+        ? i18nT('app.gateway_connecting')
+        : offlineReason(offlineCause)
+  // A relay Crew window still retrying a dropped connection shows the calm
+  // reconnecting view (RelayReconnectingView) instead of the outage styling;
+  // a refusal, an ended session and an expired sign-in keep theirs. That view
+  // is then the one live region speaking the state, so the capsule's region
+  // and the focus-mode stand-in say nothing until the state changes again.
+  const relayCrewWindow = useRef(isRelayCrewWindow()).current
+  // A relay Crew shown inside the desktop app's main window: that window's own
+  // top bar is the only one, so App leaves this page's header out.
+  const relayCrewPane = useRef(isRelayCrewPane()).current
+  // ...unless that window asked for it: then the page draws its header in the
+  // pane form, and the window keeps only its tab strip above it.
+  const relayPaneHeader = useRef(isRelayCrewPaneHeader()).current
+  // The calm view over the content area while the connection is down (the
+  // relay window's reconnecting view, or the host's "not running" view): the
+  // one gate that hides every panel's own fetch error behind a single state.
+  const offlineCoverKind = useHostOfflineCover(offlineCover({
+    connected, connecting: gatewayConnecting, authRequired, cause: offlineCause,
+    relayCrewWindow, relayCrewPane, hostname: window.location.hostname,
+  }), connected)
+  const relayRetrying = offlineCoverKind === 'relay'
+  const contentCovered = offlineCoverKind !== null
+  const gatewayStatusAnnounce = relayRetrying ? '' : gatewayStatusMsg
+  // The retry makes <main> and the docked terminal inert, which drops their
+  // focused element (usually the composer) to <body>. Remember it as the retry
+  // starts and give it focus back when the connection returns, unless the user
+  // has focused something else meanwhile. A layout effect, like focus mode's
+  // hand-off, so the read lands before the browser's focus fixup for inert.
+  const relayFocusReturn = useRef<HTMLElement | null>(null)
+  useLayoutEffect(() => {
+    if (contentCovered) {
+      const active = document.activeElement
+      relayFocusReturn.current = active instanceof HTMLElement && active !== document.body ? active : null
+      return
+    }
+    const el = relayFocusReturn.current
+    relayFocusReturn.current = null
+    const focusLost = !document.activeElement || document.activeElement === document.body
+    if (el && el.isConnected && focusLost) el.focus({ preventScroll: true })
+  }, [contentCovered])
   // The chord that turns focus mode off, as the user has it bound RIGHT NOW. In
   // focus mode the top bar (and its toggle) is inert, so this chord is the only
   // keyboard route back; it is spoken when focus mode turns on and declared on
@@ -217,6 +332,8 @@ export function useAppShell() {
   // must not be advertised.
   const shortcutBindings = useShortcutBindings()
   const shortcutsEnabled = useShortcutsEnabled()
+  // Re-render once the keyboard layout loads: both focus-mode sentences name the chord's key.
+  useKeyboardLayout()
   const focusModeChordDef = (() => {
     if (!shortcutsEnabled) return null
     const entry = shortcutEntry('toggle-focus-mode')
@@ -264,13 +381,16 @@ export function useAppShell() {
   const bottomTerminalOpen = useBottomTerminalOpen()
   const mobileConnect = useMobileConnect(location.key)
   const { mobileConnectOpen, setMobileConnectOpen, hasRenderableMobileConnect } = mobileConnect
-  // Selected session's project directory: a terminal opened from the nav row
-  // starts there (server default when no session is selected or it has none).
-  const activeSlotProject = useAppSelector(selectActiveSlotProject)
   const terminalPosition = useTerminalPosition()
   const navigate = useNavigate()
   const mayLeaveForNavigation = useMayLeaveForNavigation()
   const appStore = useAppStore()
+  // Selected session's project directory: a terminal opened from the nav row
+  // starts there (server default when no session is selected or it has none).
+  // Read when a terminal opens, not subscribed: every reader acts on a click,
+  // a chord or a run request, and a subscription here would re-render the whole
+  // shell on each switch to a session in another project.
+  const getActiveSlotProject = useCallback(() => selectActiveSlotProject(appStore.getState()), [appStore])
   const pathnameRef = useRef(location.pathname)
   pathnameRef.current = location.pathname
   const locationKeyRef = useRef(location.key)
@@ -313,16 +433,16 @@ export function useAppShell() {
   // pane for that slot) merge it into the live draft. Read through the store at
   // call time so the handler is not re-registered on every slot switch.
   //
-  // One applier, two channels: artifact pop-outs and app pop-outs coordinate on
-  // separate BroadcastChannels (so neither feature's liveness map sees the
-  // other's windows), but a forwarded navigation means the same thing from
-  // either, so both register the same handler here.
+  // One applier, three channels: artifact, app and file pop-outs coordinate on
+  // separate BroadcastChannels (so no feature's liveness map sees another's
+  // windows), but a forwarded navigation means the same thing from any of
+  // them, so all three register the same handler here.
   useEffect(() => {
     if (isPopout || isEmbed) return
     const perform = (intent: NavIntent) =>
       applyNavIntentInMain(intent, {
         navigate,
-        switchSlot: (slotKey) => { dispatch(switchSlot({ key: slotKey, announceOnMissing: true })) },
+        switchSlot: (slotKey) => { dispatch(switchSlot({ key: slotKey, announceOnMissing: true, pick: true })) },
         mayLeave: mayLeaveForNavigation,
         appendToOpenComposer: (slotKey, text) => {
           const path = pathnameRef.current
@@ -344,7 +464,8 @@ export function useAppShell() {
       })
     const unsetArtifact = setArtifactNavIntentHandler(perform)
     const unsetApp = setAppNavIntentHandler(perform)
-    return () => { unsetArtifact(); unsetApp() }
+    const unsetFile = setFileNavIntentHandler(perform)
+    return () => { unsetArtifact(); unsetApp(); unsetFile() }
   }, [isPopout, isEmbed, navigate, dispatch, mayLeaveForNavigation, appStore])
 
   // Publish the router navigator and the current page's leave answer for the
@@ -356,12 +477,15 @@ export function useAppShell() {
   //
   // Embed windows never register. Chat and artifact pop-outs do not either:
   // routing those windows to /chat would replace the surface the user chose to
-  // keep open. An app pop-out does register because its frame forwards a /chat
-  // navigation to the main window and steps back, so the soft path preserves
-  // the popped-out app while carrying the staged prompt across windows.
+  // keep open. An app pop-out registers `hardNavigate` rather than the router:
+  // the frame's hard-exit sink hands /chat and the staged prompt to the main
+  // window, so nothing commits in the pop-out and the app on screen keeps its
+  // state. It asks no leave guard, because this window's page is not left;
+  // the main window asks its own before it navigates.
   useEffect(() => {
     if ((isPopout && !appPopoutRoute) || isEmbed) return
-    installSoftNavigate(navigate, mayLeaveForNavigation)
+    if (appPopoutRoute) installSoftNavigate(hardNavigate)
+    else installSoftNavigate(navigate, mayLeaveForNavigation)
     return () => installSoftNavigate(null)
   }, [isPopout, appPopoutRoute, isEmbed, navigate, mayLeaveForNavigation])
 
@@ -371,24 +495,46 @@ export function useAppShell() {
     brandName,
     brandLogo,
     brandFavicon,
+    themeVersion,
     onboarded,
     importOnboarded,
-    privacyAcked,
     themeBootReady,
+    themeBootRead,
     markOnboarded,
     markImportOnboarded,
-    markPrivacyAcked,
   } = useTheme()
-  const firstRun = useFirstRunChapters({ onboarded, importOnboarded, privacyAcked, themeBootReady, markOnboarded })
+  // First run's chapters write the host's flags, so they wait for the host's own
+  // answer. A failed boot read leaves only this browser's flags, which a new
+  // browser does not have; it may go on only where they already say first run
+  // is done.
+  // Those flags are also owner-only to write (the theme and config routes refuse
+  // anyone else), so the chapters open only once `/api/auth/me` said this tab is
+  // the owner. A relay teammate, an unanswered check and a failed one all keep
+  // them shut: the host's first run is not theirs to answer. Unconfirmed also
+  // counts as unread, so the tour this browser's flags would seed waits too.
+  // A failed check is said, with a retry, wherever first run is still owed.
+  const ownerCheck = useViewerIsNotOwner()
+  const hostFlagsReady = themeBootReady && (themeBootRead || onboarded)
+  const firstRun = useFirstRunChapters({
+    onboarded, importOnboarded,
+    themeBootReady: hostFlagsReady && ownerCheck.owner,
+    hostStateUnread: (themeBootReady && !themeBootRead && !onboarded) || !ownerCheck.owner,
+    ownerCheckFailed: ownerCheck.failed && hostFlagsReady && (!importOnboarded || !onboarded),
+    retryOwnerCheck: ownerCheck.retry,
+    markOnboarded,
+  })
   // Decided once per document: the URL does not change under a mounted App.
   const lookPreviewFrame = isLookPreviewFrame()
   // Capture Electron update lifecycle events app-wide so UpdateModal fires on
   // any page, not just after the user has opened Settings > About.
   useUpdateSubscription()
+  // Finish an agent update request's approved install wherever the user is
+  // when its download lands, not only on Settings > About.
+  useAgentInstallLatch()
   // Notify the main process whenever the gateway status reports a security
   // policy provider governs this install's updates, so the feed lane stands down.
   usePolicyGovernedNotification()
-  const { branding, botName, avatar } = useShellBranding({ colorTheme, brandName, brandLogo, brandFavicon })
+  const { branding, botName, avatar, instanceLabel } = useShellBranding({ colorTheme, themeVersion, brandName, brandLogo, brandFavicon })
   useRumPageView()
   useFocusRouteRelay()
   // iPad/iPhone Safari: put the page back at scroll 0 after the on-screen
@@ -397,7 +543,7 @@ export function useAppShell() {
   useNotificationSound()
   // The rail starts collapsed until the user expands it: only a stored '0'
   // (the user's own expand) opens it on load.
-  const [navCollapsed, setNavCollapsed] = useState(() => localStorage.getItem('mc-nav') !== '0')
+  const [navCollapsed, setNavCollapsed] = useState(() => safeGetItem('mc-nav') !== '0')
   const navCollapsedRef = useRef(navCollapsed)
   navCollapsedRef.current = navCollapsed
   // Preview expand mode from the Web Preview tab collapses the left nav
@@ -440,7 +586,7 @@ export function useAppShell() {
   const activeInstanceId = useAppSelector(s => s.instances.activeId)
   const { macFullscreen, macInset, topReservePx } = useMacFullscreen()
   const {
-    focusMode, toggleFocusMode, focusActive, topPeek, railPeek, topPeekTrigger, topPeekSurface,
+    focusMode, toggleFocusMode, focusModeOffered, focusActive, topPeek, railPeek, topPeekTrigger, topPeekSurface,
     railPeekTrigger, railPeekSurface, topChromeShown, localHeaderDragGaps,
   } = useFocusChrome({ isMobile, navCollapsed, activeInstanceId, topReservePx })
   // Whether the shell's one-shot entrance animation has already played.
@@ -579,15 +725,17 @@ export function useAppShell() {
 
   // Dynamic app nav items — all apps (builtin + installed) with UI pages
   const [appNavItems, setAppNavItems] = useState<Array<{ path: string; id: string; label: string; group: string; icon: React.ReactElement }>>([])
+  // A rail surface's `configSwitch` (Task Runner's on/off) is server state.
+  const { data: railConfig } = useQuery({ queryKey: ['kirocrewConfig'], queryFn: () => api.kirocrewConfig() })
   const {
     advertisedNavItems, sortedAppGroup, activeAppDragId, appDndSensors,
     handleAppDragStart, handleAppDragEnd, handleAppDragCancel,
-  } = useAppRailOrder(appNavItems)
+  } = useAppRailOrder(appNavItems, railConfig)
   // Collapse a long Apps list behind a "N more" toggle so the nav can't grow
   // unbounded. Above APPS_NAV_LIMIT visible entries the overflow is hidden until
   // the user expands (persisted).
   const APPS_NAV_LIMIT = 6
-  const [appsExpanded, setAppsExpanded] = useState(() => localStorage.getItem('mc-apps-expanded') === '1')
+  const [appsExpanded, setAppsExpanded] = useState(() => safeGetItem('mc-apps-expanded') === '1')
   const toggleAppsExpanded = useCallback(() => setAppsExpanded(v => { const next = !v; safeSetItem('mc-apps-expanded', next ? '1' : '0'); return next }), [])
   const appNavRetryRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   // Monotonic stamp for app-nav fetches. Cancelling a pending RETRY is not enough:
@@ -596,6 +744,19 @@ export function useAppShell() {
   // quick-search gesture to the wrong surface. Only the newest generation may write.
   const appNavGenRef = useRef(0)
   const [slotOwners, setSlotOwners] = useState<SlotOwners>({})
+  // The quick-search launcher switch (`dashboard.command_bar_enabled`, Settings ->
+  // Display -> View), on unless the stored value is a literal `false`. Until the
+  // config has loaded, or when it cannot be read, the gesture opens the palette.
+  // `select` keeps the shell from re-rendering on every other config change.
+  const { data: commandBarSetting } = useQuery({
+    queryKey: ['kirocrewConfig'],
+    queryFn: () => api.kirocrewConfig(),
+    select: (cfg: { dashboard?: { command_bar_enabled?: boolean } }) => cfg.dashboard?.command_bar_enabled !== false,
+  })
+  const commandBarOn = commandBarSetting === true
+  // Whether the gesture opens a launcher rather than a search, for the labels on
+  // the controls that open it.
+  const quickSearchLauncher = commandBarOn || Boolean(slotOwners['quick-search'])
   const queryClient = useQueryClient()
   const refreshAppNav = useCallback((attempt = 0, joinPending = false) => {
     // Cancel any pending retry up-front so external triggers (the reconnect
@@ -734,6 +895,10 @@ export function useAppShell() {
       // otherwise a just-installed registry app keeps rendering a "Get"
       // button until the cache expires.
       queryClient.invalidateQueries({ queryKey: ['registry'] })
+      // Kiro Space rows carry the same server-computed `installed` and
+      // `nameTaken` flags, so an install or uninstall anywhere re-reads them.
+      queryClient.invalidateQueries({ queryKey: ['market-listings'] })
+      queryClient.invalidateQueries({ queryKey: ['market-listing'] })
     }
     window.addEventListener('mc:apps-changed', handler)
     return () => window.removeEventListener('mc:apps-changed', handler)
@@ -788,13 +953,17 @@ export function useAppShell() {
     }
   }, [connected, refreshAppNav])
 
-  const { appBadges, discoverBadges, railAppBadges, railAppRunStates } = useRailBadges(approvalCount)
+  const { appBadges, discoverBadges, railAppBadges, railAppRunStates, railAppPermissionsWaiting } = useRailBadges(approvalCount)
+  // Settings > Display > View > "Show Discover in the sidebar": off puts
+  // Discover's nav id in this browser's sidebar hidden set. While it is off the
+  // rails draw no Discover row and its updates badge rides the Library row.
+  const discoverInRail = !useAppNavHidden().has(BUILTIN_SURFACE_NAV.apps.navId)
 
   const { shortcutsOpen, setShortcutsOpen, toggleShortcutsModal, commandPalette, agentSwitchNotice } = useShellKeyboard({
-    toggleFocusMode, toggleNav: () => toggleNav(), terminalEnabled, isPopout, isEmbed, terminalPoppedOut, activeSlotProject,
+    toggleFocusMode, toggleNav: () => toggleNav(), terminalEnabled, isPopout, isEmbed, terminalPoppedOut,
   })
 
-  const { kiroUsageOpen, setKiroUsageOpen, kiroUsageState, usageSegmentHidden, kiroAccountEntry } = useKiroUsageReadout()
+  const { kiroUsageOpen, setKiroUsageOpen, kiroUsageState, usageSegmentHidden, kiroSignInPrompt, openKiroSignIn } = useKiroUsageReadout()
   // Feature previews live on the gateway; this keeps the browser cache of them in
   // step. Called beside the credit readout, which already reads ['kirocrewConfig'].
   usePreviewFlagServerSync()
@@ -803,6 +972,18 @@ export function useAppShell() {
   // rungs still leave a group's contents overflowing; its level classes can
   // hide metric numbers without resizing the box the metrics probe observes.
   const topbarLevels = useTopbarCollapse(topPeekSurface, !isMobile)
+  // "Show search in the top bar" (Settings -> Display -> View). Off, the desktop
+  // header drops the search trigger, leaving the focus-mode toggle alone in the
+  // centre cell, and weights the side tracks 1:2 toward the right group; both
+  // groups' boxes change size, so the collapse hook's observers re-settle both
+  // ladders. With keyboard shortcuts switched off (Settings -> Shortcuts, in
+  // this tab or another) nothing else opens search on desktop, so the box stays
+  // shown whatever the setting holds; usePaletteShortcutsEnabled follows the
+  // flag exactly as the palette's keydown handler reads it. The guide gate
+  // follows what is drawn. The Settings switch (DisplayPanel) writes the same key.
+  const [topbarSearchSetting] = usePersistedBool('mc-topbar-search', true)
+  const paletteChordLive = usePaletteShortcutsEnabled()
+  const topbarSearch = topbarSearchSetting || !paletteChordLive
   const metrics = useMetricsReadout(isMobile, updateAvailable, topbarLevels.right)
   const { capsuleCollapsed, setCapsuleCollapsed, capsuleLayoutPulse, pulseCapsuleLayout, sysMetrics, metricsProbeRef, metricsGroupRef } = metrics
 
@@ -811,6 +992,7 @@ export function useAppShell() {
   // own drawer replaces the menu button there).
   useGuideGate('terminal_enabled', terminalEnabled)
   useEffect(() => { showNativeDevTools() }, [])
+  useGuideGate('topbar_search_shown', topbarSearch)
   useGuidePredicate('not_on_sessions_page', location.pathname !== '/sessions')
   // Whether the rail draws Connect your phone at all: the pairing guide's blocker otherwise.
   useGuidePredicate('phone_connect_available', hasRenderableMobileConnect)
@@ -818,42 +1000,20 @@ export function useAppShell() {
   // Native app-menu navigation (Settings…, About) and the Crew Companion's "Open
   // session" CTA: the Electron main process sends an in-app path; route to it.
   // The bridge hands over plain absolute app paths only (see
-  // `subscribeNativeNavigate`).
-  //
-  // A session deep link takes the same route a popout's nav intent does — select
-  // the session, then navigate — rather than a bare navigate. `?sid=` is read by
-  // ChatPage only while it MOUNTS, so from an already-open /chat a bare navigate
-  // would surface the dashboard with the previous session still on screen: the
-  // window comes forward and the notification appears to have opened nothing.
-  useEffect(() => {
-    return subscribeNativeNavigate(path => {
-      const slotKey = chatDeepLinkSlot(path)
-      if (slotKey) {
-        // The session lives in the local Crew. Over a Remote Crew pane, bring
-        // the local Crew forward first (as the notification banner does), so
-        // the leave prompt and the switched session are both on screen.
-        if (appStore.getState().instances?.activeId != null) dispatch(setActiveId(null))
-        applyNavIntentInMain(
-          // `path` is deliberately dropped in favour of the bare route: a
-          // NavIntent carries no query string, and ChatPage writes `?sid=` back
-          // into the URL itself once the session is active.
-          { path: '/chat', slotKey },
-          {
-            navigate,
-            switchSlot: (key) => { dispatch(switchSlot({ key, announceOnMissing: true })) },
-            mayLeave: mayLeaveForNavigation,
-          },
-        )
-        return
-      }
-      // Same leave check as every other in-app exit: a native menu entry
-      // replaces the page on screen just like a sidebar click does.
-      if (!mayLeaveForNavigation()) return
-      navigate(path)
-    })
-  }, [navigate, dispatch, mayLeaveForNavigation, appStore])
+  // `subscribeNativeNavigate`). An in-app link (`utils/internalNav`) opens
+  // through the same function (`useOpenInAppPath`).
+  // A crew link (`kirocrew://chat?crew=`) switches panes and connects only from
+  // `openInAppPath`; the same route on the dashboard's own address only opens the crew window.
+  useCrewAddressLink()
+  usePaneOpenSlot({ navigate, mayLeave: mayLeaveForNavigation })
+  const openInAppPath = useOpenInAppPath()
+  useEffect(() => subscribeNativeNavigate(openInAppPath), [openInAppPath])
+  // Popout and embed windows install no in-app link navigator: a dashboard path
+  // there keeps its previous behavior.
+  useInternalNavHandler(!isPopout && !isEmbed, openInAppPath)
   // A mouse's Back/Forward buttons on macOS: raw presses and the shell's relayed swipe.
   useNativeHistoryStep(isMobile)
+  useFullScreenExitHint()
 
   useEffect(() => {
     dispatch(fetchSlots()).then(action => {
@@ -871,7 +1031,7 @@ export function useAppShell() {
     // behind this one via markBootNotificationsFetched() (see notificationsSlice).
     const disarmNotificationsFallback = armBootNotificationsFallback(() => dispatch(fetchNotifications()))
     // Fetch status immediately to sync YOLO state (WS status push is periodic)
-    api.status().then(s => { dispatch(sseStatus(s)); recordSessionStart(s) }).catch(() => {})
+    api.status().then(s => { dispatch(sseStatus(s)); noteSignInCommand(s.sign_in_command); recordSessionStart(s) }).catch(() => {})
     return disarmNotificationsFallback
   }, [dispatch])
   const { subscribeLogs, subscribeSubagents, forceReconnect } = useWebSocket()
@@ -885,13 +1045,6 @@ export function useAppShell() {
   // `mc:app:badge`-driven dynamic app counts. Secretary's badge flows through
   // the surface registry.
   const totalAttention = builtinAttention + Object.values(appBadges).reduce((a, b) => a + b, 0)
-  // The active session's title, for the tab title below. A slot whose title
-  // is still its key has no real title yet (same rule as the chat popout).
-  const activeSessionTitle = useAppSelector(s => {
-    const key = s.chat.activeSlot
-    const title = key ? slotRowByKey(s.dashboard.slots, key)?.title : undefined
-    return title && title !== key ? title : ''
-  })
 
   // Browser push notification on new notification — see src/hooks/useNativeNotification.ts
   useNativeNotification(botName, avatar)
@@ -915,13 +1068,21 @@ export function useAppShell() {
   useEffect(() => { if (isMobile) closeMobileNavDrawer() }, [location.pathname]) // eslint-disable-line react-hooks/exhaustive-deps
   // Escape closes the open drawer — the keyboard's dismissal path. The scrim's
   // click-to-dismiss is pointer-only (it is aria-hidden and unfocusable, so a
-  // full-screen tab stop never appears in the tab order).
-  useEffect(() => {
-    if (!isMobile || mobileNavPhase !== 'open') return
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') closeMobileNavDrawer() }
-    document.addEventListener('keydown', onKey)
-    return () => document.removeEventListener('keydown', onKey)
-  }, [isMobile, mobileNavPhase, closeMobileNavDrawer])
+  // full-screen tab stop never appears in the tab order). It answers through the
+  // Escape stack (#25202), ranked with the flyouts, so a menu opened inside the
+  // drawer closes first, and a layer under the drawer (an optimize in flight)
+  // never also hears the press. A text field inside the drawer (a folder
+  // rename) keeps its own Escape, and so do a dialog, IME composition and a
+  // Radix menu (a row's right-click menu), which answers Escape from its own
+  // document listener that a take here would not stop.
+  useEscapeLayer(isMobile && mobileNavPhase === 'open', e => {
+    if (e.isComposing || escapeFromAnotherDialog(e, null)) return 'yield'
+    const t = e.target
+    if (t instanceof Element && t.closest('[data-escape-owner], [role="menu"]')) return 'yield'
+    if (isEditableElement(t) && t instanceof Node && mobileNavPanelRef.current?.contains(t)) return 'yield'
+    closeMobileNavDrawer()
+    return 'take'
+  }, ESCAPE_PRIORITY.flyout)
   // Reset mobile nav state when leaving mobile viewport
   // Leaving mobile: drop the panel with no slide (no drawer exists on desktop).
   useEffect(() => { if (!isMobile) { setMobileNavPhase('closed'); takeOverDrawer(mobileNavX) } }, [isMobile, mobileNavX])
@@ -931,10 +1092,11 @@ export function useAppShell() {
   // Publish the rail track so consumers outside the shell can size against the
   // space actually left for content — ChatPage's activity panel decides
   // beside-vs-fill from it. Kept in sync with the gridTemplateColumns value
-  // in App's shell grid; railWidthFor is the single source for both.
+  // in App's shell grid; railWidthFor is the single source for both. An embed
+  // document and every pop-out window draw no rail, so they publish none.
   useEffect(() => {
-    setRailWidth(focusActive ? 0 : railWidthFor({ isMobile, collapsed: effectiveCollapsed }))
-  }, [isMobile, effectiveCollapsed, focusActive])
+    setRailWidth(focusActive || isEmbed || isPopout ? 0 : railWidthFor({ isMobile, collapsed: effectiveCollapsed }))
+  }, [isMobile, effectiveCollapsed, focusActive, isEmbed, isPopout])
   // The header's three grid tracks (see `.topbar` in index.css) size themselves:
   // the search width is a function of the window and the two side groups split
   // the remainder. Each group re-lays-out its own contents with container
@@ -946,36 +1108,22 @@ export function useAppShell() {
   const closeMobileNav = isMobile ? closeMobileNavDrawer : undefined
   const { activePath, libraryNavActive, discoverNavActive, isChat, needsFixedHeight, navRowActive } =
     useRouteActiveModel(location.pathname, location.search, advertisedNavItems)
-  // Browser tab title, detail first like the popout windows
-  // (`{{label}} — {{productName}}`): `[(N) ]<session> — Chat — <bot>` on chat,
-  // `[(N) ]<panel> — <bot>` on any other rail destination, bare `<bot>` when
-  // the route matches no row, and `[(N) ]<crew> — <bot>` while a remote crew's
-  // pane hides the local route (its name from the switcher's registry cache).
-  // The count stays in front so it survives tab truncation. Labels are
-  // resolved here, at render, so a language switch re-titles the tab.
-  const chatPanelLabel = i18nT('app.tab_title_chat')
+  // Browser tab title and history label: see `ShellTabTitle`. The active
+  // session's title is read there, not here: this hook renders the whole
+  // shell, and a session switch would re-render all of it only to retitle the tab.
   const titlePanelRow = isChat ? null : [...advertisedNavItems, ...sortedAppGroup].find(n => navRowActive(n.path))
-  const titleLabel = isChat
-    ? (activeSessionTitle ? i18nT('app.tab_title_session', { session: activeSessionTitle, panel: chatPanelLabel }) : chatPanelLabel)
-    : (titlePanelRow ? surfaceLabel(titlePanelRow) : '')
+  const panelLabel = titlePanelRow ? surfaceLabel(titlePanelRow) : ''
   const { data: instancesData } = useQuery({
     queryKey: ['instances'],
     queryFn: () => api.listInstances(),
     enabled: activeInstanceId !== null,
   })
-  const tabLabel = instancesData?.instances.find(i => i.id === activeInstanceId)?.name || titleLabel
-  useEffect(() => {
-    const base = tabLabel ? i18nT('app.tab_title', { label: tabLabel, productName: botName }) : botName
-    document.title = totalAttention > 0 ? `(${totalAttention}) ${base}` : base
-  }, [totalAttention, botName, tabLabel])
-  // Name the history entry on screen for the Back/Forward arrows' history
-  // menu (#17453): the session on chat, the page anywhere else, and nothing on
-  // a route with no rail row, so that entry is left out of the list. Re-run on
-  // every entry, because the name belongs to the entry, not to the route.
-  const historyLabel = isChat ? (activeSessionTitle || chatPanelLabel) : titleLabel
-  useEffect(() => {
-    labelCurrentRouteEntry(historyLabel)
-  }, [historyLabel, location.key])
+  const instanceName = instancesData?.instances.find(i => i.id === activeInstanceId)?.name || ''
+  const tabProduct = instanceLabel ? i18nT('app.tab_title', { label: instanceLabel, productName: botName }) : botName
+  const tabTitle = (
+    <ShellTabTitle isChat={isChat} isPopout={isPopout} panelLabel={panelLabel} instanceName={instanceName}
+      tabProduct={tabProduct} totalAttention={totalAttention} locationKey={location.key} />
+  )
   // Phone chat page: the header is ONE bar for both the shell and the
   // conversation. The chat page fills `#mobile-topbar-slot` (sessions toggle,
   // session title + menu) and `#mobile-topbar-trail-slot` (its overflow menu)
@@ -998,26 +1146,28 @@ export function useAppShell() {
   const mobileNavOpen = mobileNavPhase === 'open'
 
   return {
-    isEmbed, isPopout, initialPopoutPath, appPopoutRoute, dispatch, connected, updateAvailable, authRequired, terminalEnabled,
-    gatewayStatusMsg, focusModeChord, focusModeExitMsg, focusModeExitMsgVisible, focusChromeInert,
+    tabTitle,
+    isEmbed, isPopout, initialPopoutPath, appPopoutRoute, dispatch, connected, gatewayConnecting, updateAvailable, settingsDotLabel, authRequired, terminalEnabled,
+    gatewayStatusMsg, gatewayStatusAnnounce, relayCrewWindow, relayCrewPane, relayPaneHeader, relayRetrying, offlineCoverKind,
+    focusModeChord, focusModeExitMsg, focusModeExitMsgVisible, focusChromeInert,
     terminalPoppedOut, bottomTerminalOpen, mobileConnect, mobileConnectOpen, setMobileConnectOpen,
-    hasRenderableMobileConnect, activeSlotProject, terminalPosition, navigate, mayLeaveForNavigation,
-    colorTheme, resolvedMode, onboarded, privacyAcked, markOnboarded, markImportOnboarded, markPrivacyAcked,
+    hasRenderableMobileConnect, getActiveSlotProject, terminalPosition, navigate, mayLeaveForNavigation,
+    colorTheme, resolvedMode, onboarded, markOnboarded, markImportOnboarded,
     firstRun, lookPreviewFrame, branding, botName, avatar, isMobile, bottomDock, activeInstanceId,
-    macFullscreen, macInset, topReservePx, focusMode, toggleFocusMode, focusActive, topPeek, railPeek,
+    macFullscreen, macInset, topReservePx, focusMode, toggleFocusMode, focusModeOffered, focusActive, topPeek, railPeek,
     topPeekTrigger, topPeekSurface, railPeekTrigger, railPeekSurface, topChromeShown, localHeaderDragGaps,
     shellEntered, setShellEntered, mobileNavMounted, mobileNavX, mobileNavPanelRef, mobileNavScrimRef, shellRef,
     mobileNavScrim, closeMobileNavDrawer, setMembersBar, advertisedNavItems, sortedAppGroup, activeAppDragId,
     appDndSensors, handleAppDragStart, handleAppDragEnd, handleAppDragCancel, APPS_NAV_LIMIT, appsExpanded,
-    toggleAppsExpanded, slotOwners, appBadges, discoverBadges, railAppBadges, railAppRunStates, shortcutsOpen,
+    toggleAppsExpanded, slotOwners, commandBarOn, quickSearchLauncher, appBadges, discoverBadges, discoverInRail, railAppBadges, railAppRunStates, railAppPermissionsWaiting, shortcutsOpen,
     setShortcutsOpen, toggleShortcutsModal, commandPalette, agentSwitchNotice, kiroUsageOpen, setKiroUsageOpen,
-    kiroUsageState, usageSegmentHidden, kiroAccountEntry, metrics, capsuleCollapsed, setCapsuleCollapsed,
+    kiroUsageState, usageSegmentHidden, kiroSignInPrompt, openKiroSignIn, metrics, capsuleCollapsed, setCapsuleCollapsed,
     capsuleLayoutPulse, pulseCapsuleLayout, sysMetrics, metricsProbeRef, metricsGroupRef,
     subscribeLogs, subscribeSubagents, forceReconnect, updateFlow, updating, setUpdating, showUpdateModal,
     setShowUpdateModal, showChangelog, updateError, setUpdateError, reportProblemOpen,
     setReportProblemOpen, requestFeature, toggleNav, effectiveCollapsed, closeMobileNav, activePath,
     libraryNavActive, discoverNavActive, isChat, needsFixedHeight, navRowActive, membersRoute, mobileSingle,
-    membersBarPending, mobileNavOpen,
+    membersBarPending, mobileNavOpen, topbarSearch,
   }
 }
 

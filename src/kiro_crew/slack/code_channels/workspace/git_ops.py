@@ -39,6 +39,8 @@ logger = logging.getLogger(__name__)
 
 #: Raised by both runners when the host cannot isolate a git spawn.
 SandboxUnavailable = _wt.SandboxUnavailable
+#: The per-repository lock the follow-up card's route serializes creates under.
+repo_lock = _wt._repo_lock
 
 #: Ceiling for one capped git read (a diff of a large tree is not instant).
 _CAPPED_TIMEOUT = 60.0
@@ -54,11 +56,15 @@ BRANCH_PREFIX = "slack/"
 _MAX_TITLE_SLUG = 40
 
 _SLUG_STRIP_RE = re.compile(r"[^a-z0-9]+")
+#: A full object id (SHA-1 or SHA-256), the only thing a range diff accepts.
+_SHA_RE = re.compile(r"\A(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 
 
-def run_git(args: list[str], cwd: str) -> subprocess.CompletedProcess[str]:
+def run_git(
+    args: list[str], cwd: str, *, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     """One small sandboxed git call (see the module docstring)."""
-    return _wt._run_git(args, cwd)
+    return _wt._run_git(args, cwd, env=env)
 
 
 def run_git_capped(
@@ -161,6 +167,16 @@ def toplevel(path: str) -> str | None:
     return _wt._git_toplevel(path)
 
 
+def toplevel_or_refusal(path: str) -> tuple[str | None, str, str]:
+    """``(root, "", "")`` for ``path``, else ``(None, code, git's line)`` saying why
+    git would not open it, read the way the follow-up card's worktree create reads it."""
+    root, stderr = _wt._toplevel_probe(path)
+    if root:
+        return root, "", ""
+    code, _message, line = _wt._not_a_repo_refusal(stderr)
+    return None, code, line
+
+
 def checkout_filter(root: str) -> str:
     """A repo-declared checkout filter git would run (refusal reason), or ``""``."""
     return _wt._checkout_filter(root)
@@ -173,8 +189,8 @@ class CreatedWorktree:
     path: str
     branch: str
     base_sha: str
-    #: ``origin/HEAD`` when the repo declares a default branch, else ``""``: the
-    #: diff base is then the recorded ``base_sha`` alone.
+    #: ``refs/remotes/origin/HEAD`` when the repo declares a default branch, else
+    #: ``""``: the diff base is then the recorded ``base_sha`` alone.
     base_ref: str
     adopted: bool
 
@@ -315,13 +331,21 @@ def _checkout_kept_branch(root: str, branch: str) -> str | None:
         os.mkdir(dest)
     except OSError:
         return None
+    # The path was free, so any receipt for it names a directory that is gone.
+    _wt.leftovers.drop_receipt(root, dest)
     try:
-        proc = run_git(["worktree", "add", dest, branch], root)
+        made = _wt.leftovers.dir_identity(dest)
+    except OSError:
+        made = None
+    try:
+        # Under the C locale, as the route's own add: the lock a killed add leaves
+        # must read `initializing` for `_deregister_missing` to lift it.
+        proc = run_git(["worktree", "add", dest, branch], root, env=_wt._c_locale_env())
     except subprocess.TimeoutExpired:
-        _wt._cleanup_partial(root, dest, branch, claimed=False, created=True)
+        _wt._cleanup_partial(root, dest, branch, claimed=False, created=True, made=made)
         raise
     if proc.returncode != 0 or not os.path.isdir(dest):
-        _wt._cleanup_partial(root, dest, branch, claimed=False, created=True)
+        _wt._cleanup_partial(root, dest, branch, claimed=False, created=True, made=made)
         logger.info("channel branch %s could not be checked out again", branch)
         return None
     return dest
@@ -336,7 +360,8 @@ class WorktreeRefused(str):
 #: Statuses of ``_create_worktree_sync`` that describe the repository or the
 #: destination, not a passing failure (403 refused path, 409 filter or occupied
 #: destination or branch). A 400 is one only when there is no commit to branch
-#: from; a failed ``git worktree add`` (a lock, say) and any 5xx are retried.
+#: from; a failed ``git worktree add`` (a lock, say), a 409 ``worktree_leftover``
+#: (a failed create's tree still held open) and any 5xx are retried.
 _REFUSED_STATUSES = frozenset({403, 409})
 
 
@@ -351,12 +376,23 @@ def create_or_adopt_worktree(root: str, branch: str) -> CreatedWorktree | str:
     earlier bind (a restart, a lost record) and is adopted rather than refused.
     """
     base_ref = _wt._resolve_base_ref(root)
-    recorded_ref = "origin/HEAD" if base_ref == "origin/HEAD" else ""
+    recorded_ref = base_ref if base_ref == "refs/remotes/origin/HEAD" else ""
     payload, status = _wt._create_worktree_sync(root, branch)
     if status == 200:
         path = str(payload.get("path") or "")
         sha = resolve_commit(root, f"refs/heads/{branch}")
         return CreatedWorktree(path, branch, sha, recorded_ref, bool(payload.get("reused")))
+    reason = str(payload.get("error") or "worktree could not be created")[:300]
+    if payload.get("code") == "worktree_leftover":
+        # A tree an earlier failed create left behind, still held by some process
+        # (a scanner's open file): the next bind can pass once it lets go. Judged
+        # BEFORE the adoption below, since a registration that survived the
+        # failed create would otherwise hand the channel that half-built tree.
+        return reason
+    if payload.get("code") == "worktree_leftover_touched":
+        # The same tree, written into since: no retry clears that, and it is still
+        # not a worktree to adopt.
+        return WorktreeRefused(reason)
     existing = _registered_path_for(root, branch) or _checkout_kept_branch(root, branch)
     if existing:
         # Resolve the base in the MAIN checkout: inside the worktree "HEAD" is
@@ -364,7 +400,6 @@ def create_or_adopt_worktree(root: str, branch: str) -> CreatedWorktree | str:
         base_sha = resolve_commit(root, base_ref)
         sha = (merge_base(existing, "HEAD", base_sha) if base_sha else "") or base_sha
         return CreatedWorktree(existing, branch, sha, recorded_ref, True)
-    reason = str(payload.get("error") or "worktree could not be created")[:300]
     if resolve_commit(root, f"refs/heads/{branch}") or reason.startswith("Branch already exists"):
         # The channel's branch is kept and checking it out again failed: that
         # fallback also fails on a passing lock or an unreadable worktree list,
@@ -386,7 +421,7 @@ def adopt_confirmed_worktree(root: str, tree: str, branch: str) -> CreatedWorktr
     base resolved in the checkout as an adoption does.
     """
     base_ref = _wt._resolve_base_ref(root)
-    recorded_ref = "origin/HEAD" if base_ref == "origin/HEAD" else ""
+    recorded_ref = base_ref if base_ref == "refs/remotes/origin/HEAD" else ""
     base_sha = resolve_commit(root, base_ref)
     sha = (merge_base(tree, "HEAD", base_sha) if base_sha else "") or base_sha
     return CreatedWorktree(tree, branch, sha, recorded_ref, True)
@@ -396,6 +431,30 @@ def merge_base(cwd: str, left: str, right: str) -> str:
     """``git merge-base left right`` or ``""``."""
     proc = run_git(["merge-base", "--end-of-options", left, right], cwd)
     return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def worktree_heads(root: str) -> dict[str, str]:
+    """``canonical tree path -> HEAD sha`` of every tree registered in *root*'s repository.
+
+    Read by ``worktree list --porcelain`` in *root* (the common git directory's
+    own records), so no file in another tree is opened. ``{}`` when git fails or
+    an old git's line listing cannot be read safely (``_wt._worktree_records``).
+    """
+    records = _wt._worktree_records(root)
+    heads: dict[str, str] = {}
+    for record in records if not isinstance(records, str) else ():
+        current = _canonical(record[0][len("worktree ") :])
+        for field in record[1:]:
+            if field.startswith("HEAD "):
+                heads[current] = field[len("HEAD ") :]
+    return heads
+
+
+def tree_head(heads: dict[str, str], project: str) -> str:
+    """The HEAD of the registered tree holding *project* (the deepest such tree), else ``""``."""
+    path = _canonical(project) if project else ""
+    trees = [t for t in heads if path == t or path.startswith(t.rstrip(os.sep) + os.sep)]
+    return heads[max(trees, key=len)] if path and trees else ""
 
 
 def current_branch(cwd: str) -> str:
@@ -410,11 +469,27 @@ def short_head(cwd: str) -> str:
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
+def has_commits_since(cwd: str, base: str) -> bool:
+    """Whether HEAD has a commit *base* does not (``git rev-list base..HEAD``).
+
+    False when *base* is empty or unreadable: a PR is offered only for commits
+    that are known to be there.
+    """
+    if not base:
+        return False
+    proc = run_git(["rev-list", "--max-count=1", "--end-of-options", f"{base}..HEAD"], cwd)
+    return proc.returncode == 0 and bool(proc.stdout.strip())
+
+
 def default_branch_name(cwd: str) -> str:
-    """The remote's default branch name (``main``) from ``origin/HEAD``, or ``""``."""
-    proc = run_git(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], cwd)
+    """The remote's default branch name (``main``) from ``origin/HEAD``, or ``""``.
+
+    Read in full: beside a local branch named ``origin/main``, ``--short`` prints
+    ``remotes/origin/main``.
+    """
+    proc = run_git(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], cwd)
     name = proc.stdout.strip() if proc.returncode == 0 else ""
-    return name.removeprefix("origin/")
+    return name.removeprefix("refs/remotes/origin/")
 
 
 def remote_url(cwd: str, remote: str = "origin") -> str:
@@ -483,6 +558,65 @@ def tracked_diff(cwd: str, base: str, *, cap: int) -> tuple[bytes, bool] | None:
             "--ignore-submodules=all",
             "--end-of-options",
             base,
+            "--",
+        ],
+        cwd,
+        cap=cap,
+    )
+    if rc != 0 and not truncated:
+        return None
+    return out, truncated
+
+
+def branch_commit(cwd: str, branch: str) -> str:
+    """The commit a branch name points at, local first, then ``origin``'s; ``""`` else.
+
+    Only a name :func:`is_valid_followup_branch` accepts is looked up, and only
+    under ``refs/heads/`` or ``refs/remotes/origin/``: a worker-reported branch
+    can never name an option, a sha, ``HEAD`` or another ref namespace.
+    """
+    if not branch or not is_valid_followup_branch(branch):
+        return ""
+    return resolve_commit(cwd, f"refs/heads/{branch}") or resolve_commit(
+        cwd, f"refs/remotes/origin/{branch}"
+    )
+
+
+def commit_range_diff(cwd: str, base: str, head: str, *, cap: int) -> tuple[bytes, bool] | None:
+    """Unified diff between two COMMITS (``git diff base head``), capped.
+
+    Reads git's object database only -- no working tree, so nothing outside the
+    channel's own checkout is opened, whichever worktree made the commits. Both
+    arguments must be full shas the caller resolved. The read has the same shape
+    as :func:`tracked_diff` (pinned config, whole-file context, renames off), so
+    :func:`.diff.screen_tracked` can check it the same way.
+    """
+    if not (_SHA_RE.match(base) and _SHA_RE.match(head)):
+        return None
+    rc, out, truncated = run_git_capped(
+        [
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "-c",
+            "diff.suppressBlankEmpty=false",
+            "-c",
+            "diff.interHunkContext=0",
+            "diff",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            f"--unified={_WHOLE_FILE_CONTEXT}",
+            "--ignore-submodules=all",
+            "--end-of-options",
+            base,
+            head,
             "--",
         ],
         cwd,

@@ -348,6 +348,8 @@ class TestResponseShape:
             "webapp_metadata",
             "image",
             "content_token",
+            "created_by_grant",
+            "created_by_app",
         ]
         assert names(ArtifactPublication) == [
             "artifact_id",
@@ -367,6 +369,7 @@ class TestResponseShape:
             "notice",
             "notice_code",
             "last_synced_remote_hash",
+            "expires_at",
         ]
         assert names(ForkMetadata) == [
             "upstream_artifact_id",
@@ -463,6 +466,8 @@ class TestErrorMessages:
             ({"tags": ["t"] * 17}, "too many tags (17 > 16)"),
             ({"tags": ["-bad"]}, "invalid tag '-bad': a tag must start with a letter or digit"),
             ({"kind": "movie"}, "invalid kind 'movie': must be one of"),
+            ({"kind": ["markdown"]}, "kind must be str, got list"),
+            ({"kind": {"a": 1}}, "kind must be str, got dict"),
             ({"source": "fax"}, "invalid source 'fax': must be one of"),
             ({"source": ["dashboard"]}, "source must be str, got list"),
             ({"source": {"a": 1}}, "source must be str, got dict"),
@@ -845,6 +850,13 @@ SEAM_CASES = [
         id="rules-MAX_DESCRIPTION_LEN",
     ),
     pytest.param(
+        "kiro_crew.artifact_store.rules",
+        "_SLUG_RE",
+        lambda _original: re.compile(r"^fine-[a-z]\Z"),
+        _reads_slug_grammar,
+        id="rules-_SLUG_RE",
+    ),
+    pytest.param(
         "kiro_crew.artifact_store.records",
         "ALLOWED_EVENT_TYPES",
         lambda original: frozenset(original | {"probe"}),
@@ -865,13 +877,6 @@ SEAM_CASES = [
         lambda _original: 5,
         _reads_name_limit,
         id="facade-MAX_NAME_LEN",
-    ),
-    pytest.param(
-        "kiro_crew.artifacts",
-        "_SLUG_RE",
-        lambda _original: re.compile(r"^fine-[a-z]\Z"),
-        _reads_slug_grammar,
-        id="facade-_SLUG_RE",
     ),
     pytest.param(
         "kiro_crew.artifacts",

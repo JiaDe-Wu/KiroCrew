@@ -29,6 +29,29 @@ receives that same context before provider allocation. Explicit member selection
 uses the existing member's store; a missing member never falls back to Global.
 Ordinary tasks without a member retain their existing V1 memory behavior.
 
+A run that names no `agent` runs its steps, review and decompose as the agent of
+the chat that started it: `workflow_memory.inherited_step_agent` reads the
+captured carrier, and a `template` record not bound to a member gives its
+`template_id`. So a `task_run` or `/task run` from a custom agent's chat keeps
+that agent's MCP servers, tools, hooks and prompt, and a resume, retry or restart
+keeps it too, because the carrier is persisted. The `kirocrew` floor (a default
+chat, or a dashboard start with no origin), a carrier bound to a member, an app's
+own agent (`apps.manager_lookup.owning_app_for_agent`: its chat runs the app's
+registered spec through a launch copy no step session carries), a template with
+no user-level spec (neither `agent.session_agent_spec_path` nor the linked reader
+`member_essential_context.linked_global_template_spec` finds one, as a session's own
+spec read looks, or two specs claim it with no pin: a name only a checkout's `.kiro/agents` declares may resolve to
+nothing in the run's own working directory) and no carrier give `""`, the
+configured default agent. An explicit `agent` still wins.
+
+The inherited agent is resolved per run, each time one of those sessions opens:
+a step or review reads `run.execution_context`, and decompose (a replan too)
+reads the carrier bound to the run's runtime key, because `plan` decomposes
+before it registers the run. It is never written to `Project.agent`, which
+holds only the run's explicit agent, so `status()` and `runs.json` report the
+explicit pick and runs going at once from different chats each keep their own
+chat's agent. Lesson extraction runs the explicit agent or the default one.
+
 Persistent tasks store one complete task record. Incognito and temporary tasks
 keep their bodies, steps, outputs and execution state in memory only: checkpoints,
 progress files, task history and failure-lesson extraction do not retain them.
@@ -87,7 +110,7 @@ member inventory, the binding and the reach.
 
 | TaskRunner owner | Owns |
 |---|---|
-| `taskrunner_parts/run_inputs.py` | what a run is started from: the `workspace_dir` gate, the spec read gate (`_read_spec_text`, `_read_spec_prefix`), audited YAML decomposition and the unattended sources that may not fall back from it, and the live `taskrunner.*` config each run entry adopts (`_refresh_from_config`, `_clamp_parallel_steps`) |
+| `taskrunner_parts/run_inputs.py` | what a run is started from: the `workspace_dir` gate, the spec read gate (`_read_spec_text`, `_read_spec_prefix`), audited YAML decomposition and the unattended sources that may not fall back from it, and the live `taskrunner.*` config each run entry adopts (`_refresh_from_config`, `_clamp_parallel_steps`, `_live_config_with_cap`) |
 | `taskrunner_parts/run_scope.py` | what belongs to one run: its session namespace, execution identity and history key, the per-run auto-approve grant, and teardown of its sessions and runtime |
 | `taskrunner_parts/workflow_port.py` | the shared workflow-history port: `WorkflowRunPublisher`, `WorkflowInitializing`, the attach/defer gate, and begin, plan, rebind, finalize and delete publication |
 | `taskrunner_parts/taskq_bridge.py` | the durable task queue: attaching admission, adopting orphaned rows, the run's container row and each step's admission |
@@ -302,7 +325,7 @@ class TaskRunner:
     def attach_workflow_service(self, service: WorkflowRunPublisher | None) -> None
     async def plan(self, input_text: str = "", source: str = "text", spec_path: str = "", agent: str = "", workspace_dir: str = "", workflow_name: str = "", workflow_id: str = "", workflow_slug: str = "", workflow_revision: int = 0, workflow_source: str = "", session_key: str = "", execution_context: ExecutionContext | None = None, start_priority: StartPriority = BACKGROUND) -> Project
     async def run(self, spec_path: str | Path, task_id: str = "", name: str = "", source: str = "", workspace_dir: str = "", auto_approve: bool = False, input_content: str | None = None) -> Project
-    async def start_background(self, spec_path: str | Path, agent: str = "", name: str = "", source: str = "", workspace_dir: str = "", auto_approve: bool = False, *, session_key: str = "", execution_context: ExecutionContext | None = None, input_content: str | None = None) -> str
+    async def start_background(self, spec_path: str | Path, agent: str = "", name: str = "", source: str = "", workspace_dir: str = "", auto_approve: bool = False, *, session_key: str = "", execution_context: ExecutionContext | None = None, input_content: str | None = None, task_id: str = "") -> str
     def cancel(self, task_id: str | None = None, *, exact: bool = False) -> None  # None = cancel all
     def pause(self, task_id: str) -> None
     def status(self) -> dict
@@ -315,7 +338,7 @@ class TaskRunner:
     # Mutation APIs await fsync-backed persistence off the event loop.
     async def update_plan(task_id: str, tasks: list[dict]) -> TaskRun
     async def update_task(task_id: str, index: int, updates: dict) -> dict
-    async def execute_plan(task_id: str, agent: str = "", fresh: bool = False, workspace_dir: str = "", auto_approve: bool = False) -> str
+    async def execute_plan(task_id: str, agent: str = "", fresh: bool = False, workspace_dir: str = "", auto_approve: bool = False, adopting: bool = False) -> str
     async def retry_from_task(task_id: str, from_task: int, agent: str = "") -> str
     async def delete_run(task_id: str) -> bool
 
@@ -376,6 +399,25 @@ Every `decompose_yaml` audit event carries the run's provenance — `source` and
 `spec_name` in its metadata, and the source as its caller identity (`dashboard` for
 unsourced runs), so a denial is attributed to the surface that started the run.
 
+An LLM decomposition that fails returns an empty plan (`run()`: `Failed to decompose spec
+into tasks`; `plan()`: `Could not generate a plan. Try rephrasing.`; a replan: `Re-plan
+failed after task N`). A sandbox refusal (`SandboxUnavailableError` or
+`SandboxCeilingUnsealable` from a run's decompose) gives the same failure, through
+`run_reporting.decompose_recording_refusal`, so `run.error`, its notices, `runs.json`,
+`TASK_PROGRESS.md`, the workflow run record and the task-queue record carry exactly that
+text, and the stack trace is logged at DEBUG only. The refusal's own text names the host's
+remedy and is stored nowhere. It reaches two live readers alone: `kirocrew run`'s stderr
+line, through `run_reporting.live_error` (a `ContextVar` of the task that awaited the run,
+read only while `run.error` is still the failure it stands behind), and `POST
+/api/taskrunner/plan`'s answer to the machine owner (`plan()` raises
+`PlanSandboxRefused`, a `ValueError` whose text is the ordinary one and whose `refusal`
+is the host text). The run list and the task review sent to chat show `run.error` to every
+reader.
+
+A YAML plan with no workflow name, no `# ` line and no path is named after its first
+step's title (`auto_name`'s `first_step`), not after its first line, a YAML key such as
+`agents:`.
+
 ### Data Types
 
 Named `TaskStatus`/`Task`/`Project` live in `task_models.py`; `StepStatus`/`Step`/`TaskRun`
@@ -401,6 +443,7 @@ class Task:
     superseded: bool = False  # a revised plan replaced it; execute_plan never resets it
     requires_approval: bool = False
     force_approval: bool = False  # blocks even in YOLO mode
+    status_file: str = ""  # where the step reports its own outcome (see Declared step status)
     depends_on: list[int] = field(default_factory=list)
 
 @dataclass
@@ -417,6 +460,7 @@ class Project:
     replan_count: int
     memory: WorkingMemory
     task_id: str
+    agent: str             # the agent every session of the run opens with ("" = default); persisted
     work_dir: str
     last_task_time: float  # tracks activity for watchdog
     branch_name: str       # git branch for task (e.g. kirocrew/task/{task_id})
@@ -434,16 +478,27 @@ class Project:
     derived_from_revision: int = 0
 ```
 
+When a step's stream runs to its end, `Task.result` holds its answer without kiro-cli's
+complete `[STEERING steer-…]` acks (`messaging.driver.strip_steering_markers`): the line
+acknowledges a steer the host sent, such as a deny's reason, and is protocol, not the
+answer. Each line that only quotes a directive tool's marker is dropped the same way
+(`session_directive.strip_quoted_markers`). The snapshot taken while the turn runs stays raw, so a step whose stream
+raises (a dead process, a context overflow) keeps that snapshot as it is. Neither
+carries the alternation placeholder the model repeats at the start of a turn after
+one that ended on a tool result: each prompt of the step streams through
+`alternation_echo.drop_echo` ([messaging](messaging.md)).
+
 ## Concurrent Tasks
 
 - `_runs: dict[str, TaskRun]` — keyed by task_id
 - `_tasks: dict[str, asyncio.Task]` — background asyncio tasks
 - `start_background()` accepts optional `agent` param, returns a collision-resistant task ID (`{spec_stem}_{time_ns}`)
+- The agent belongs to the run, not to the runner: `plan()` and `start_background()` store it on `Project.agent`, `runs.json` persists it, and every step, review, decompose (including a replan) and lesson session of the run reads `run.agent` when it opens. Starting another run, resuming, retrying or a gateway restart therefore never changes the agent of a run already planned or in flight. `status()` reports each run's `agent`; its top-level `agent` is the latest run's. `retry_from_task(..., agent=...)` re-targets the retried steps only when an agent is given; `POST /api/taskrunner/{task_id}/retry` passes none, so a retry keeps the run's agent
 - `_start_lock` serializes concurrency admission, completed-run pruning, ID allocation, durable planning-placeholder persistence, and `_tasks` registration
-- Step, review and decompose sessions are opened through `sessions.open_task_session(..., agent=...)` so the task runs with the specified agent; `get_or_create()` is only the lesson-extraction fallback when there is no runtime key
+- Step, review and decompose sessions are opened through `sessions.open_task_session(..., agent=...)` so the task runs with the run's explicit `run.agent`, or, when there is none, the template its own captured carrier names, resolved per run as each session opens (`inherited_step_agent`, § Module Architecture); `get_or_create()` is only the lesson-extraction fallback when there is no runtime key
 - Each step gets its own session: `taskrunner:{task_id}:task{N}` (fresh per step, reset after)
 - Each task gets its own work dir: `{work_dir}/{spec_stem}/`
-- `cancel(task_id)` cancels specific task; `cancel()` cancels all
+- `cancel(task_id)` cancels specific task; `cancel()` cancels all. A cancel sent while a pause is still in progress (`pausing`) wins: the run ends `cancelled` with its unfinished steps cancelled, as a cancel on a running run does. A stop-frozen run whose pause `_settle_stopped_run` is already writing keeps that pause
 - Completed cron runs are pruned on new start; other completed runs retain bounded history.
 - `_tasks` cleaned in `finally` block (no leaks)
 - `start_background()` and `execute_plan()` enforce `_MAX_CONCURRENT_TASKS` before changing run state, so rejected admission cannot leave a partially started run. With a task admission attached (below) the guard is skipped: the lane meters the steps, so an over-limit run queues instead of being refused.
@@ -466,8 +521,8 @@ For persistent executions with an admission attached:
 
 | Unit | Row | Lifecycle |
 |---|---|---|
-| a run | `taskrunner:<task_id>` (`kind=taskrunner_step`, `params={task_id, name, spec_path, steps, safe_retry}`) | `_taskq_begin_run` (an `async def`: `accept_async` + `claim_only_async` + `running_async`, every store touch on the writer thread) accepts + claims it with no lane slot -- the run executes nothing itself -- right before `_execute_tasks`, so `safe_retry = bool(run.branch_name)` is known. A refused `starting → running` mark on this row is answered by the row's STATE, not by the refusal (below); `_taskq_end_run` (also `async def`) settles it from the final status: `completed → done`, `failed → failed`, `paused` / `cancelled → cancelled` (an operator decision ends this execution; a resume is a NEW row, so the adopter never restarts what the operator stopped) |
-| a step | `taskrunner:<task_id>:task<N>` (child of the run row, `params={task_id, index, title, safe_retry}`, `scope_ref={auto_approve, agent}`) | `_taskq_admit_step` accepts it through `accept_async` (write-before-ack; a refused write fails the step closed, it never runs off the record) and `await admission.admit(...)` -- memory-pressure DEFER, a lane slot by effective cap, `claim` under a lease -- BEFORE the step opens a session; `_execute_single_task` marks it `running` and settles it `done` / `failed` / `cancelled` — once the step is RUNNING. That mark is a FENCE, not a notification: `admit` committed `starting` one statement earlier, so a refusal is a newer owner or a store outage, and the step body does not run under it (the row is failed and the step returns False) because a row left `starting` reaches no WAITING state and could not persist the first dependency or input wait the turn needed. A cancel that lands earlier, while `admit` is still waiting for a lane slot (a run cancel, a pause, the global timeout), is settled `cancelled` by the ADMISSION instead: `_execute_single_task` catches only `RunnerTaskCancelled` there, and a `queued` row left behind would never be claimed again because `taskrunner_step` has no dispatcher (`taskq.md` § Runner adapters). The normal arms await (`done_async` / `fail_async` / `cancel_async`); the `except CancelledError` / `except BaseException` arms use the SYNCHRONOUS write, because an `await` there can be interrupted before the write is submitted and a dropped terminal write leaves the row active for the next boot's reconciler |
+| a run | `taskrunner:<task_id>` (`kind=taskrunner_step`, `params={task_id, name, spec_path, steps, safe_retry}`) | `_taskq_begin_run` (an `async def`: `accept_async` + `claim_only_async` + `running_async`, every store touch on the writer thread) accepts + claims it with no lane slot -- the run executes nothing itself -- right before `_execute_tasks`, so `safe_retry = bool(run.branch_name)` is known. A refused `starting → running` mark on this row is answered by the row's STATE, not by the refusal (below), and a cancel landing during the mark cancels the row synchronously, since the handle is not in `_run_handles` yet for `_taskq_end_run` to settle; `_taskq_end_run` (also `async def`) settles it from the final status: `completed → done`, `failed → failed`, `paused` / `cancelled → cancelled` (an operator decision ends this execution; a resume is a NEW row, so the adopter never restarts what the operator stopped) |
+| a step | `taskrunner:<task_id>:task<N>` (child of the run row, `params={task_id, index, title, safe_retry}`, `scope_ref={auto_approve, agent}`) | `_taskq_admit_step` accepts it through `accept_async` (write-before-ack; a refused write fails the step closed, it never runs off the record) and `await admission.admit(...)` -- memory-pressure DEFER, a lane slot by effective cap, `claim` under a lease -- BEFORE the step opens a session; `_execute_single_task` marks it `running` and settles it `done` / `failed` / `cancelled` — once the step is RUNNING. That mark is a FENCE, not a notification: `admit` committed `starting` one statement earlier, so a refusal is a newer owner or a store outage, and the step body does not run under it (the row is failed and the step returns False) because a row left `starting` reaches no WAITING state and could not persist the first dependency or input wait the turn needed. A cancel that lands earlier, while `admit` is still waiting for a lane slot (a run cancel, a pause, the global timeout), is settled `cancelled` by the ADMISSION instead: `_execute_single_task` catches only `RunnerTaskCancelled` there, and a `queued` row left behind would never be claimed again because `taskrunner_step` has no dispatcher (`taskq.md` § Runner adapters). A cancel that lands after `admit` returned and before the body runs (while the `running` mark is written, or while the workflow view is told the step started) is `_execute_single_task`'s to settle: the mark has its own synchronous `cancel` arm and the start publication sits inside the body's `try`, because the handle already holds the lane slot and the lease. The normal arms await (`done_async` / `fail_async` / `cancel_async`); the `except CancelledError` / `except BaseException` arms use the SYNCHRONOUS write, because an `await` there can be interrupted before the write is submitted and a dropped terminal write leaves the row active for the next boot's reconciler |
 
 A step re-run after a failure (retry, replan, resume) gets `~N` suffixed ids so the
 earlier outcome stays on the record. The lane is `system` for a run whose
@@ -515,7 +570,12 @@ Inside a step (`task_executor.execute_task(..., taskq=handle)`):
   releases the lane slot, waits `_recovery_delay(delay)` (a module seam), then
   `reclaim`s the row under a NEW generation -- the interrupted turn's late
   writes are fenced as `stale_result` -- and re-runs the turn with a prompt that
-  names the stall. `execute_task` is a coroutine on the gateway loop, so every
+  names the stall. A turn that ends because a call's own silence timer ran
+  out never reaches this arm while its continuation budget lasts: the step's
+  stream runs through `continue_timed_out_calls`, which tells the same session
+  the call timed out and goes on with the model's answer inside the same turn,
+  at most `STOP_RECOVERY_MAX_RETRIES` times, the completion's usage summed over
+  both prompts. `execute_task` is a coroutine on the gateway loop, so every
   handle write it makes goes through an `*_async` seam (`recovering_async`,
   `running_async`) and every answer read through `recorded_answer_async` /
   `consume_answer_async`: the DB half runs on the store's writer thread, the
@@ -593,7 +653,11 @@ The boot reconciler has no adapter for `taskrunner_step`, so it only drops the
 dead lease and stamps `awaiting_adapter`; `legacy import` rows arrive
 `recovering`. `attach_task_admission` schedules one `adopt_task_rows()` sweep
 (a concurrent explicit call joins it rather than adopting twice), which runs
-`taskq.adapters.runner.adopt_orphaned_rows`. The sweep is armed only when the
+`taskq.adapters.runner.adopt_orphaned_rows`. The sweep resumes each run through
+`execute_plan(..., adopting=True)`, which re-checks under the start reservation that
+the run is still `paused` or `planned`: a run cancelled while the sweep set up an
+earlier run stays cancelled, and the sweep ends that run's adopted queue row
+(`cancelled`) instead of leaving it `recovering`. The sweep is armed only when the
 admission ALREADY has a store: the gateway attaches once while the manager's
 store may still be opening off the loop (so both consumers can refuse typed
 from the moment they serve) and again at the store-ready boundary, and the
@@ -604,7 +668,7 @@ already handed back to its run:
 
 | Row | Verdict |
 |---|---|
-| run row, `is_safe_retry` (`params.safe_retry`, i.e. the run had a git worktree, or class `none` / `idempotent_key`) | `recovering`, then `execute_plan(task_id)` -- only steps that did not PASS re-run (`runs.json` / `progress.md` is the checkpoint) |
+| run row, `is_safe_retry` (`params.safe_retry`, i.e. the run had a git worktree, or class `none` / `idempotent_key`) | `recovering`, then `execute_plan(task_id)` -- only steps that did not PASS re-run (`runs.json` / `progress.md` is the checkpoint); a "Resumed after a gateway restart" notice follows a resume that started |
 | run row, not safe (legacy import, no worktree) | `unknown_side_effect`; the run stays `paused`, a "Run not auto-resumed" notice tells the operator to review and resume by hand |
 | run row, safe, that `model.RECOVERY_MAX_ATTEMPTS` (3) earlier gateway lives already resumed | `failed` (`adopted: lost_owner_limit`, listed in `AdoptReport.lost_owner_limit`); the run stays `paused`, a "Run not auto-resumed" notice says the limit counts every gateway stop, a routine restart as much as a crash, and the operator resumes by hand (which opens a new `~N` row) |
 | step row, safe | `failed` ("interrupted by a gateway restart; re-run on resume") -- the resume creates a fresh `~N` row for it |
@@ -620,6 +684,7 @@ Tasks can be paused and resumed without losing progress:
 
 - `pause(task_id)` — sets `run.status = "pausing"` and cancels the asyncio task gracefully; the `_execute()` `finally` block promotes `"pausing"` → `"paused"` after session cleanup
 - Resume is not a dedicated method — call `execute_plan(task_id, agent="", fresh=False)` to restart a run whose status is `"planned"`, `"paused"`, `"cancelled"`, or `"failed"`. It resets incomplete (non-passed/non-skipped) tasks to `PENDING` and re-runs from there (with `fresh=True`, resets all tasks)
+- `execute_plan`'s `agent` applies only to a run that has not begun (`"planned"`), the same rule as its `workspace_dir`; an empty one keeps the planned agent. A paused, cancelled or failed run resumes on the agent it ran with, whatever the caller sends (the Projects page sends its agent selector with Resume as well as Execute)
 - Paused status visible in dashboard UI as distinct color/icon
 - API: `POST /api/taskrunner/{task_id}/pause`, `POST /api/taskrunner/{task_id}/execute` (resume/restart) — there is no `/resume` route
 
@@ -634,9 +699,9 @@ On gateway restart (`_load_runs`), a run left in an active state is settled so n
 | `planning` | `failed` (re-plan to continue) |
 | `cancelling` | `cancelled`; open tasks (`IN_PROGRESS`, `PENDING`, `REVIEWING`) become `CANCELLED` |
 
-A run recovered from `running`, `pausing` or `cancelling` also has `auto_approve` cleared and its auto-approve scope deactivated, so the user re-affirms trust on resume.
+A run recovered from `running`, `pausing` or `cancelling` also has `auto_approve` cleared and its auto-approve scope deactivated, so the user re-affirms trust on resume. Its `agent` is restored from `runs.json`, so the adoption sweep's `execute_plan(task_id)` resumes it on the agent it ran with; an entry written before the field existed loads with `""`, the default agent.
 
-A graceful gateway stop or restart ends active runs the same way a crash does. `_shutdown` calls `TaskRunner.begin_shutdown()` before it stops memory, the MCP broker or any session, because those stops break the step that is running; a set `shutdown_event` (the stop signal) counts the same from the moment it is set. From then on a run that is still `running` is not re-planned, a replan already under way that the stop cuts short does not fail it, and a failure or an exception the stop causes does not mark it `failed` or `completed`. A cancellation (`CancelledError`) is always a cancel, never read as the stop, because some cancel paths (Workflow Runs) cancel the driver without setting `cancelling` first. Its driver's `finally` saves its progress with the status still `running` and skips `_taskq_end_run` and `git_coord.finalize`, so the run row stays for the adoption sweep and the worktree stays on disk; the restart settles the run by the table above and resumes it from its checkpoint. A run the operator was pausing or cancelling (`pause()` and `cancel()` set the status before they cancel) still ends as before. A run whose driver already exited at the stop is listed in `_stop_frozen`; a later `pause()` or `cancel()` schedules `_settle_stopped_run` (held in `_stop_settles`, apart from `_tasks`, so a repeated cancel cannot cancel it), which writes the `paused` or `cancelled` outcome and ends the queue row as the driver's `finally` would have. A Workflow Runs cancel of a TaskRunner-driven run reaches it too: `WorkflowService.cancel` also calls `TaskRunner.cancel(task_id, exact=True)` when the registry accepts the cancel. `_admission_closed()` refuses new runs once `begin_shutdown()` has run.
+A graceful gateway stop or restart ends active runs the same way a crash does. `_shutdown` calls `TaskRunner.begin_shutdown()` before it stops memory, the MCP broker or any session, because those stops break the step that is running; a set `shutdown_event` (the stop signal) counts the same from the moment it is set. From then on a run that is still `running` is not re-planned, a replan already under way that the stop cuts short does not fail it, and a failure or an exception the stop causes does not mark it `failed` or `completed`. A cancellation (`CancelledError`) is always a cancel, never read as the stop, because some cancel paths (Workflow Runs) cancel the driver without setting `cancelling` first. Its driver's `finally` saves its progress with the status still `running` and skips `_taskq_end_run` and `git_coord.finalize`, so the run row stays for the adoption sweep and the worktree stays on disk; the restart settles the run by the table above and resumes it from its checkpoint. A run the operator was pausing or cancelling (`pause()` and `cancel()` set the status before they cancel) still ends as before. A run whose driver already exited at the stop is listed in `_stop_frozen`; a later `pause()` or `cancel()` schedules `_settle_stopped_run` (held in `_stop_settles`, apart from `_tasks`, so a repeated cancel cannot cancel it), which writes the `paused` or `cancelled` outcome and ends the queue row as the driver's `finally` would have. A Workflow Runs cancel of a TaskRunner-driven run reaches it too: `WorkflowService.cancel` also calls `TaskRunner.cancel(task_id, exact=True)` when the registry accepts the cancel. A paused run has no driver task, so nothing would end it: `WorkflowService.cancel` calls the awaited `TaskRunner.cancel_paused(task_id)`, which returns True only once the named run is `cancelled` and persisted, and False for a run that is neither `paused` nor `planned` (a new plan waiting for approval is `planned`, with its Workflows run paused, and has no worktree yet) or that has a start or a settle already running. It takes `_start_lock`, registers its settle in `_stop_settles` before releasing it, where `_reserve_start` refuses a restart while that settle is running, so a resume cannot begin while the worktree is being finalized; it ends the unfinished steps `cancelled` and settles through `_settle_stopped_run(run, finalize_git=False)`: the pause already cleaned up the worktree and a run recovered as paused keeps it for a resume, so a cancel never removes a worktree a second time. If persisting fails, the run goes back to the status it had with its steps and the error propagates, so the cancel can be repeated. `cancel()` with or without an id still leaves paused runs resumable. `_admission_closed()` refuses new runs once `begin_shutdown()` has run.
 
 - Prevents zombie tasks that appear running but have no backing asyncio task
 - User can resume manually from dashboard
@@ -647,14 +712,20 @@ A graceful gateway stop or restart ends active runs the same way a crash does. `
 
 `task_executor.execute_single_task()` evaluates task-level approval before agent execution.
 
-- With an `on_approval` callback, either `requires_approval` or `force_approval` prompts the owning surface; a denial pauses the project for editing.
-- Without that callback, `requires_approval` logs a warning and continues, while `force_approval` fails closed and prevents replanning around the gate.
+- With an `on_approval` callback, either `requires_approval` or `force_approval` prompts the owning surface; a denial pauses the project for editing, and `_try_replan` plans nothing for a `paused` run.
+- `on_approval` is called as `on_approval(task)`. Before the call the executor sets `task.run_task_id` to its run's `task_id`, so a gate can name which run it holds: up to three runs execute at once and their task indexes overlap.
+- Without that callback, `requires_approval` logs a warning and continues, while `force_approval` fails closed and prevents replanning around the gate: it fails the run, and `_try_replan` plans nothing for a run that is already `failed`.
 - `cli_server.py` constructs the standalone `kirocrew run TASK.md` runner without an approval callback. Use `force_approval`, not `requires_approval`, for an action that must not execute unattended.
 - The dashboard supplies the callback and renders Approve/Deny controls in the project detail view.
 
 ## Parallel Execution
 
 Parallel groups are throttled to prevent resource exhaustion from simultaneous kiro-cli cold starts. Each kiro-cli cold start spawns MCP server child processes, so concurrent tasks multiply startup pressure.
+
+A parsed plan (LLM or YAML) goes through `task_planner.normalize_cross_group_deps`: a
+step that depends on any member of an earlier wave also gets that wave's other members
+whose index is below its own, and keeps every dependency it declared. A wave member at
+or after the step's own index is never added (pinned by `test/test_plan_mode.py`).
 
 Every resolved task in a parallel group is dispatched at once and an
 `asyncio.Semaphore` caps how many run simultaneously, so a slot freed by a
@@ -666,6 +737,8 @@ sem = asyncio.Semaphore(max_parallel_steps)
 
 async def _run_bounded(t: Task) -> bool:
     async with sem:
+        if run.status != "running":  # a sibling paused or failed the run
+            return False
         return await self._execute_single_task(run, t, history_key, session_key=...)
 
 results = await asyncio.gather(
@@ -681,9 +754,9 @@ re-derived at every run entry (see *Live config* below):
 - `compute_memory_sized_parallel_cap` is the **host-safe ceiling**: available
   memory and the learned/configured per-agent memory cost size the result, then
   `agent.subagent_auto_max` caps it, never below 3 (3 when memory cannot be
-  read), so the auto value is never 0. It keeps the memory arithmetic the
-  subagent cap dropped (`compute_max_subagents` is now the bare
-  `subagent_auto_max` ceiling, because memory bounds subagents per start)
+  read), so the auto value is never 0. It carries the memory arithmetic the
+  subagent cap does not use (`compute_max_subagents` is the
+  `subagent_auto_max` ceiling, because the spawn floor bounds subagents per start)
   because no per-start memory floor prices a TaskRunner step. CPU is
   deliberately not a sizing term; the adaptive controller reacts to failing
   work instead.
@@ -705,7 +778,26 @@ runs) to the workspace. So a write from any writer takes effect on the NEXT run
 without a restart. Before the watcher has primed there is no snapshot and the
 refresh is skipped -- a `load()` there would parse and validate the file on the
 event loop these entry points run on -- so the constructor's values stand until
-the first run after priming. Three rules keep this predictable:
+the first run after priming.
+
+Sizing the ceiling reads the host's available memory and the sub-agent cost log
+(`cost_samples.jsonl`), and those three entries run on the gateway's event loop,
+where a read that an on-access scanner or a saturated disk holds stalls every
+session. So an entry does not let the refresh size it: it awaits
+`_live_config_with_cap()`, which reads the snapshot and sizes the ceiling for it
+on a worker thread, and hands both to `_refresh_from_config(cfg, auto_cap)` with
+no await in between. When a reload lands during the hop the helper sizes the
+ceiling again for the new snapshot, so the pair it returns is always the live
+snapshot and that snapshot's own ceiling: the entry adopts what a refresh reading
+the snapshot itself would, and an entry whose read was slow never puts an older
+config back over the one a later entry adopted. With no config baseline or no
+snapshot the helper returns `None` without reading anything and the entry skips
+the refresh. `execute_plan()` awaits it directly after reserving the start, ahead
+of the checks it makes under that reservation, so the hop adds no yield between
+one of those checks and the refresh. The synchronous form
+(`_refresh_from_config()` with no arguments, and the constructor's clamp, which
+runs once per gateway start) still sizes the ceiling
+on the calling thread. Three rules keep this predictable:
 
 - **A running execution keeps its values.** `_execute_tasks` binds the cap into a
   local before its first group and every group of that run uses it; the work dir
@@ -732,11 +824,36 @@ semaphore and the host-safe ceiling are the only throttling mechanisms.
 
 ## Runs Persistence
 
-Persistent, non-cron runs are snapshotted throughout their lifecycle to
-`{work_dir}/runs.json` and loaded by `__init__`. Admission, plan/task edits,
-progress, terminal transitions, and deletion all await the fsync-backed snapshot
-path. See [Task snapshot persistence](#task-snapshot-persistence) for the full
-record, privacy exclusions, failure handling, and ordering contract.
+Persistent, non-cron runs are snapshotted throughout their lifecycle to the
+registry file in `{work_dir}` (`runs.json`, or the per-home name below) and loaded
+by `__init__`. Admission, plan/task edits, progress, terminal transitions, and
+deletion all await the fsync-backed snapshot path. See
+[Task snapshot persistence](#task-snapshot-persistence) for the full record,
+privacy exclusions, failure handling, and ordering contract.
+
+The default workspace root is one folder per OS user (see
+[config](config.md#workspace-root)), so every data home with no workspace of its
+own shares one work dir. There a `KIROCREW_HOME` override names its registry
+`runs-<data_home_id>.json` (the `session_work_dir.data_home_id()` a run-dir marker
+records), so a gateway lists and rewrites only its own home's runs. The name
+depends only on the data home and the folder: a configured
+`taskrunner.workspace_dir` inside that root gets the per-home name too, and the
+default home and every work dir outside that root keep `runs.json`. While the work
+dir stays the folder `_load_runs` read, every write goes to that file. Both macOS
+bases (`/Volumes/workplace` and `~/workplace`) count as that root, so a volume
+mounting later never changes a folder's name; a live `taskrunner.workspace_dir`
+change to another folder writes the name a start there reads.
+
+On the first start under a per-home name, `_adopt_home_rows` copies the shared
+`runs.json` rows whose `taskrunner:<task_id>:runtime` session record is in this
+home's own session history (binding the run's execution writes it) into the new
+per-home file; the shared file is never written, moved or deleted. Rows it
+cannot attribute stay there, and a warning names the file and counts them. If the
+copy cannot finish (a read or the write fails; a record whose first line is
+corrupt counts as unattributed, since no restart could read it), the start fences
+writes until a restart, so no new snapshot creates the per-home file and ends the retry. A later
+start reads its own file and copies nothing. Pinned by
+`test_taskrunner_atomic_persistence.py::TestRegistryPerDataHome`.
 
 A plan's default work directory is provisional until the plan is accepted. A
 failed attempt removes that taskrunner-owned directory; an explicit caller
@@ -751,6 +868,8 @@ workspace is never removed.
 | Dashboard | REST API + Tasks UI panel | See API Endpoints below |
 
 ## API Endpoints
+
+The `/api/projects` alias (list, get, rename, delete) answers only the owner and an admitted Shared Crew teammate; any other dashboard session gets 403 `owner_only`.
 
 | Method | Path | Purpose |
 |--------|------|---------|
@@ -767,7 +886,7 @@ workspace is never removed.
 | POST | `/api/taskrunner/{task_id}/retry` | Retry from step N (`{from_step}` in body) |
 | POST | `/api/taskrunner/{task_id}/pause` | Pause a running project |
 | POST | `/api/taskrunner/{task_id}/execute` | Execute or resume a planned project |
-| POST | `/api/taskrunner/{task_id}/to-chat` | Open task results in a chat slot for manual review: `task-review-<token>`, linked to the `taskrunner:<task_id>:chat:<token>` session minted for it and owned by the app the task ran for, which passes the per-slot checkpoint on it ([App Kit platform §13](app-kit-platform.md)); export and rewind still refuse an app any slot with a linked session, this one included. The first POST for a completion appends the run summary (`Plan: <task_id>` for a planned run, `# Task Review` otherwise) and starts an agent turn on it. A completion is one run attempt in one state, keyed on the task id, the run's start time, its status and the branch (plan or review). A status the run settles out of during cleanup (`cancelling`, `pausing`) counts as the one it settles on, and the finish time is left out because the runner stamps it again after announcing the completion. An in-memory map on the dashboard state records the slot each one opened. While that slot is open, a repeat POST returns it with no second summary and no new turn; a concurrent POST waits for the first one's slot. Executing, resuming or retrying a run stamps a new start time and opens a new slot, as does the run reaching its outcome after a POST while it was going, and a POST after the slot was closed or the gateway restarted |
+| POST | `/api/taskrunner/{task_id}/to-chat` | Open task results in a chat slot for manual review: `task-review-<token>`, linked to the `taskrunner:<task_id>:chat:<token>` session minted for it and owned by the app the task ran for, which passes the per-slot checkpoint on it ([App Kit platform §13](app-kit-platform.md)); export and rewind still refuse an app any slot with a linked session, this one included. Reopened from History by the dashboard user, its transcript comes back as a tab named by its transcript stem and bound to that session (`metadata_codec.slot_args`), so new turns keep landing in it; an incognito or temporary transcript's mode is admitted for that session key (`_read_memory_mode`), so the tab keeps that mode's limits. An app's resume stays unbound. The first POST for a completion appends the run summary (`Plan: <task_id>` for a planned run, `# Task Review` otherwise) and starts an agent turn on it. The chat is named `Plan: <task_id>` or `Review: <spec>` and pinned as a reload restores a saved title (`_titled`, origin `user`), so the end of that turn never hands the name to the auto-titler. A completion is one run attempt in one state, keyed on the task id, the run's start time, its status and the branch (plan or review). A status the run settles out of during cleanup (`cancelling`, `pausing`) counts as the one it settles on, and the finish time is left out because the runner stamps it again after announcing the completion. An in-memory map on the dashboard state records the slot each one opened. While that slot is open, a repeat POST returns it with no second summary and no new turn; a concurrent POST waits for the first one's slot. Executing, resuming or retrying a run stamps a new start time and opens a new slot, as does the run reaching its outcome after a POST while it was going, and a POST after the slot was closed or the gateway restarted |
 | GET | `/api/taskrunner/{task_id}/plan-context` | Return plan text for chat pre-fill |
 | GET | `/api/taskrunner/{task_id}/plan.yaml` | Export the plan as YAML |
 | POST | `/api/taskrunner/refine` | Start background user-input → task-spec refinement; progress arrives via `refine` WS events or GET polling |
@@ -776,7 +895,8 @@ workspace is never removed.
 | POST | `/api/taskrunner/refine/answer` | Legacy answer hook; current refine never enters a question wait, so ordinary calls return 409 |
 | POST | `/api/reveal` | Reveal a path in the host file manager for a direct-local caller; remote or launcher-less cases return a clipboard-copy fallback |
 
-The mutating task-runner routes pass `_require_taskrunner_owner`: a dashboard-user
+The mutating task-runner routes, and its reads (the status, `plan-context`, `plan.yaml` and the
+refine status), pass `require_owner_for_dashboard_caller`: a dashboard-user
 request (`app == ""`) must be the dashboard owner (`require_owner_dashboard_request`,
 403 `owner_only`); an internal-secret loopback caller (the `task_run` MCP tool) and an
 app token keep the controls that already govern them (the app is confined to its
@@ -785,13 +905,31 @@ screens it through `_validate_spec_path` (`hooks.validate_file_path`, off the ev
 loop): a traversal, a missing file or a UNC/laundered link answers
 `400 invalid_spec_path`, and a sensitive credential path answers `403 access_denied`.
 
-Starting is refused while the `projects` app (the Task Runner page) is
-switched off in Library: `POST /api/taskrunner` answers 409 `app_disabled`
-("Task Runner is disabled. Enable it in Library to start tasks.") before any
-inline spec is written, the `task_run` MCP tool relays the same refusal, and
-the chat command `task run <spec>` replies with that sentence. Only an
-explicit `enabled: false` install record counts as disabled
-(`apps.manager.app_disabled`); a host with no record runs tasks.
+Starting is refused while Task Runner is turned off (`taskrunner.enabled`,
+Settings > Display > View): `POST /api/taskrunner` answers 409 `app_disabled`
+("Task Runner is turned off. Turn it on in Settings > Display > View to start
+tasks.") before any inline spec is written. The code is still `app_disabled`, the
+answer these starts gave while Task Runner was the built-in app `projects`, whose
+record's off state the boot cleanup carried into the setting
+(app-kit-platform.md § Folding a built-in into core). Until that record is
+retired, and while neither `config.json` nor `config.local.json` holds
+`taskrunner.enabled` itself (a written key is the choice, as the carry treats it),
+the check reads it as well (the `builtin`-origin record only, never an app a user
+installed under the same name), so an off record (the owner's protected
+disable included) refuses the start on a gateway started without the dashboard,
+which never runs the cleanup, and after a cleanup whose write failed. `POST /api/taskrunner/plan`, `/from-chat`, `/refine`,
+`/{task_id}/execute` and `/{task_id}/retry` answer the same before a plan is
+made, a refine session started or a run admitted (`_task_runner_disabled`).
+The `task_run` MCP tool relays the start refusal, and
+the chat command `task run <spec>` replies with that sentence. A saved
+`task-plan` workflow is refused the same way before it is planned:
+`POST /api/workflows/definitions/{ref}/run` answers 409 `app_disabled`,
+`/workflow <name>` replies with that sentence and the `workflow_run` MCP tool
+relays it. Saved Python workflows do not read the switch. Only a literal
+`false` turns it off, and every start reads it through
+`taskrunner_switch.task_runner_off`, so no restart is needed. The same check keeps
+the `apps` governance allowlist deciding Task Runner under its old app name: a
+policy that leaves `projects` out refuses every start with the policy's reason.
 
 ### Status Response
 
@@ -834,7 +972,74 @@ A partial example; each run also carries `name`, `auto_approve`,
 
 `task_models.py` owns retry, recovery, replan, total-task, timeout, token-budget, progress-file, and session-prefix constants; `TaskRunner` owns the persistence filename (`_RUNS_FILE`); the concurrent-run fallback (`_MAX_CONCURRENT_TASKS`) lives in `taskrunner_parts/run_lifecycle.py` and the parallel-step fallback (`_MAX_PARALLEL_TASKS`) in `taskrunner_parts/run_inputs.py`, both still importable from `kiro_crew.taskrunner`. `task_executor.execute_task()`, `TaskRunner._try_replan()`, `TaskRunner._watchdog_loop()`, and `task_executor.run_tests()` consume those bounds. `test_scenarios_v2_logic.py` pins retry exhaustion and `test_taskrunner_planning.py::test_replan_blocked_by_step_limit` pins the total-task boundary, so documentation names the enforcement seams instead of copying tunables.
 
-The global timeout and the watchdog's stall bounds compare a run's AGE, not two wall-clock readings. `started_at` and `last_task_time` stay wall-clock for display and `runs.json`; `_MonotonicAge` keeps a monotonic reading of each. The one for `started_at` is taken where the run is stamped (a new run, a restart, a retry) and shared by `_execute_tasks` and `_watchdog_loop`, so the executor and the watchdog cannot disagree, and a wall-clock step neither times out or stall-cancels a healthy run nor spares one past its bound. The age is awake time, like the steps' own `asyncio` deadlines: `time.monotonic()` stops while the host is suspended on Linux and macOS, so a suspend there is neither timeout nor stall time, and it keeps counting on Windows. `test_taskrunner_run_steps.py::TestGlobalTimeoutClock` and `TestWatchdog::test_watchdog_measures_stalls_on_the_monotonic_clock` pin the step cases; a suspend on Linux or macOS reads as their forward step, the wall clock moving while the monotonic clock does not.
+The global timeout and the watchdog's stall bounds compare a run's AGE, not two wall-clock readings. `started_at` and `last_task_time` stay wall-clock for display and `runs.json`; `_MonotonicAge` keeps an awake-clock reading (`platform_compat.awake_now()`) of each. The one for `started_at` is taken where the run is stamped (a new run, a restart, a retry) and shared by `_execute_tasks` and `_watchdog_loop`, so the executor and the watchdog cannot disagree, and a wall-clock step neither times out or stall-cancels a healthy run nor spares one past its bound. The age is awake time: the awake clock stands still while the host is suspended, so a suspend is neither timeout nor stall time on Linux, macOS or Windows. The steps' own `asyncio` deadlines stay on the event loop's clock, `time.monotonic()`, which counts a sleep on Windows through Python 3.12. `test_taskrunner_run_steps.py::TestGlobalTimeoutClock` and `TestWatchdog::test_watchdog_measures_stalls_on_the_monotonic_clock` pin the step cases; a suspend on Linux or macOS reads as their forward step, the wall clock moving while the awake clock does not, and their `windows_sleep` rows pin a Windows sleep, where the wall clock and `time.monotonic()` both move while the awake clock does not.
+
+## Declared step status
+
+A step's turn ending normally says only that the agent stopped. A YAML workflow
+agent may therefore name `status_file`: a path, relative to the step's work
+directory, where the step reports its own outcome as a JSON object.
+`decompose_yaml` accepts it only as a non-empty relative path with no `..` part
+(`task_status_file.validate_status_file`), and it round-trips through
+`runs.json`, `plan_to_yaml` and a plan edit. The plan chat's Tasks JSON names
+`status_file` on every step (`""` for none), as it names `force_approval`, and
+`update_plan_tasks` reads it from the edited item: a value sets it (a path outside
+the work directory is refused), `null` or `""` clears it, and an item without the
+key in an edit that names it on another item has none, so a step inserted, removed
+or moved in that JSON keeps its own. Only an edit that names `status_file` on no
+item keeps the old step's value at the same index. That is the step editor
+(`ProjectDetailPage`), which edits every step in place and sends no
+`status_file`, so a step it renames, even to another step's title, keeps its
+declaration.
+
+When a step that names one lands its turn, `task_executor.execute_task` reads the
+file off the loop (`task_status_file.declared_failure`) before the test command
+and the review run. A `"status"` of `"failed"` (any case) fails the step with the
+error `The step reported failure in <file>: <reason>`, quoting a `reason`,
+`error` or `message` string from the file, redacted and bounded. A file that is
+missing, unreadable, outside the work directory once symlinks resolve, larger
+than `STATUS_FILE_MAX_BYTES`, not valid JSON or not a JSON object fails it the
+same way, because the step said it would write it. The gateway reads it, not the
+step, so the read goes through `hooks.safe_read_file_bytes_nolink` held to the work
+directory: a sensitive path (`~/.aws/credentials` in a work directory that is the
+home directory), a hardlinked inode, or a FIFO or other non-regular file is refused
+without being read or opened for blocking, and that refusal (`could not be read
+safely`) fails the step too. Any other status, or none,
+lets the step go on to verification and review unchanged, unless its reply ends with
+an `[OPTIONS:]` ask (below) or an unattended run refused one of its calls (Scope
+limitation, below). The file is read as
+found: a file an earlier run left in the same work directory counts.
+
+A failure the step declared is not retried and not re-planned around. It also
+fails the run (`run.status = "failed"`, `run.error = "Task N failed: ..."`), and
+`_try_replan` plans nothing for a run that is already `failed`, so the step's
+dependents never start and the DAG does not continue on the data the step said
+is incomplete. The usual `Error: Task N/M failed` notice and failure lesson follow. A
+resume (`execute_plan`) runs the step again. Pinned by
+`test/test_taskrunner_status_file.py`.
+
+A step whose final reply ends with a complete `[OPTIONS: ...]` trailer (the shared
+`messaging.renderer.split_options_trailer` parse) asked the user to choose, and no one
+reads a step's turn live, so it has not finished. `task_executor.execute_task` reads the
+result right after the declared status file, before verification, so a test command
+never runs for it, and this covers the review-rejected retry too: the step returns to
+`PENDING` with `task.error` = `Waiting on input: <question>` (the reply's last paragraph
+and its choices) plus "Edit this step with your answer, then Resume.", which the Task
+Runner page shows on the step; a `running` run turns `paused` with the question in
+`run.error` (`kirocrew run` prints it and exits 1); and a `Task N needs input` notice
+names the question. No failure notice or lesson follows, and the
+workflow service is told the step failed, as for a denied approval. `_try_replan` plans
+nothing for a `paused` run (a denied approval's pause included), so the steps after it
+never start, and a sibling still queued behind `taskrunner.max_parallel_steps`, or still
+waiting for its runner-lane slot, does not start once the run has left `running`
+(paused, or failed by a declared status file): the run is checked again when the slot
+is granted, the sibling's admitted row is cancelled, and it stays `PENDING`. The step's
+edits are not committed for it: they go with the worktree when the run ends, unless a
+sibling in the same wave passes and commits the worktree. A step with a `status_file`
+that asks instead of writing it fails the run through that check, which reads first.
+Resume runs the step again from its description, so the person edits it with the answer
+first. Only the trailer is read: a step that says in prose that it is blocked still
+passes. Pinned by `test/test_taskrunner_planning.py` and `test/test_taskrunner_taskq.py`.
 
 ## Test verification
 
@@ -902,38 +1107,66 @@ Notifications with a run are prefixed with `[run.name]`, falling back to the spe
 
 | Event | Title | Body |
 |-------|-------|------|
-| Task started | 🚀 Task started | Spec name |
-| Plan ready | 📋 Plan ready | Step list |
-| Task passed | ✅ Task N/M | Title + bounded result preview |
-| Task failed | ❌ Task N/M failed | Title + error |
-| Task completed | ✅ Task completed | Steps passed/failed, elapsed, tokens, work dir, full step list |
-| Task error | ❌ Task error | Exception message |
-| Stall warning | ⚠️ Task may be stalled | Minutes since last activity |
-| Session reset | 🔧 Watchdog: cancelling stalled task | Minutes + resetting |
-| Process died | 💀 Task N: process died | Recovery count |
-| Lesson learned | 📝 Lesson learned | Rule text |
-| Replan started | 🔄 Re-planning (attempt N/2) | Failed step title + error |
-| Revised plan | 📋 Revised plan | New step count + titles |
-| Possible loop | ⚠️ Possible loop | Same error repeated Nx |
-| Token budget | 💰 Token budget exceeded | Usage vs budget |
-| Branch ready | 🌿 Branch: `name` | Shown in completion summary |
+| Task started | Task started | Spec name |
+| Plan ready | Plan ready | Step list |
+| Task passed | Done: Task N/M | Title + bounded result preview |
+| Task failed | Error: Task N/M failed | Title + error |
+| Step asked the user | Task N needs input | Title + the question + "Edit this step with your answer, then Resume." |
+| Task completed | Task completed | Steps passed/failed, elapsed, tokens, work dir, full step list |
+| Task error | Error: Task error | Exception message |
+| Stall warning | Warning: Task may be stalled | Minutes since last activity |
+| Session reset | Watchdog: cancelling stalled task | Minutes + resetting |
+| Process died | Error: Task N: process died | Recovery count |
+| Resumed after a restart | Resumed after a gateway restart | The run continues from its checkpoint |
+| Lesson learned | Lesson learned | Rule text |
+| Replan started | Re-planning (attempt N/2) | Failed step title + error |
+| Revised plan | Revised plan | New step count + titles |
+| Possible loop | Warning: Possible loop | Same error repeated Nx |
+| Token budget | Error: Token budget exceeded | Usage vs budget |
+| Branch ready | Branch: `name` | Shown in completion summary |
+
+The completion summary's step list and `TASK_PROGRESS.md` mark each step from one
+map, `task_reporter.TASK_STATUS_ICONS`: Passed, Failed, Running, Reviewing,
+Pending, Skipped, Cancelled. So a step a replan skipped shows Skipped in the
+summary, not Failed. The summary uses Failed for a status the map does not
+have. `load_checkpoint` reads a passed line led by `Passed` or, in a file
+written before the words, by U+2705. Pinned by
+`test/test_taskrunner_verification.py`.
 
 ### Where a notification lands: the originating conversation
 
 `start_background(..., session_key=)` records the conversation the run was
-started FROM in `TaskRunner._run_session_keys` (task_id → key, in memory only —
-a persisted channel key would outlive the binding it names and send a restart's
-first notice into a conversation that may no longer resolve). `_notify` resolves
-it from `run.task_id` and hands it to `task_reporter.notify`, which forwards it
-to the sink. It is dropped when the run is pruned or deleted; a notification with
-no run attached carries no key.
+started FROM in `TaskRunner._run_session_keys` (task_id → key). `runs.json`
+carries it as the run's `origin_session_key`, and `_load_runs` puts it back, so a
+run a restart recovered still knows its conversation. `_notify` resolves it from
+`run.task_id` and hands it to `task_reporter.notify`, which forwards it to the
+sink. It is dropped when the run is pruned or deleted; a notification with no run
+attached carries no key. A stored key is only a hint: the sink resolves it at
+delivery time, so a conversation that no longer resolves (its tab closed, its
+channel binding gone) gets nothing and the bell keeps the notice.
 
-The sink is what decides where a notice goes, and the one notice a run cannot
-proceed without is an approval request. The gateway's `_task_notify` therefore
-tries the governed cross-surface channel ladder first (`_deliver_channel_reply`,
-see [slack-gateway](slack-gateway.md)) and keeps the owner Slack DM as the
-fallback, so a Telegram-only operator is told about an approval their task is
-waiting on.
+The sink is what decides where a notice goes. Every notice reaches the dashboard
+bell. The one notice a run cannot proceed without is an approval request, so the
+gateway's `_task_notify` tries the governed cross-surface channel ladder first
+(`_deliver_channel_reply`, see [slack-gateway](slack-gateway.md)) and keeps the
+owner Slack DM as the fallback, so a Telegram-only operator is told about an
+approval their task is waiting on.
+
+The notices that say something happened to the run that the person who started it
+from a chat would otherwise never see also reach that conversation
+(`dashboard/task_run_notices.py`, chosen in `reaches_origin` by how the title
+ends, so a run whose name holds one of these words, behind the `[label]` prefix,
+does not route its other notices there): a step's runtime died (`Error: Task N:
+process died`, and the watchdog's `Error: Watchdog: ACP process died`), and a gateway
+restart interrupted the run (`Run not auto-resumed`, `Resumed after a
+gateway restart`). The sink appends the notice,
+title then body as the bell shows them, to the open dashboard tab showing the
+conversation (`dashboard_slot_key`) as an assistant-role `taskrunner_notice`
+system notice row (`dashboard/system_notices.py` and its frontend twin
+`website/src/lib/systemNotice.ts`), so no scan reads it as a turn, and sends it to
+the channel conversation behind the key through the same governed ladder. A Slack
+conversation has no ladder and gets the bell only. The startup restore rebuilds the
+open tabs before the adoption sweep runs, so a restart's notices find the tab.
 
 `task_reporter.NotifyCallback` is `Union[SessionAwareNotify, LegacyNotify]`, not
 one widened signature:
@@ -1081,6 +1314,7 @@ Independent review using separate session (`taskrunner:{task_id}:review`):
 - The generic review prompt is used only for a non-git run, or a git run whose commit failed
 - **Fails closed.** A review that raises, or a git run whose step left no diff (unless its commit failed), sets `task.error` to start with `_REVIEW_UNVERIFIED` and FAILS the step: no revert and no re-run, because a re-run would repeat any push or CR the step made and pass without a review
 - Only a real `{"ok": false}` verdict → revert commit → re-run the step once → re-commit on success
+- A step whose declared status file fails it never reaches the review (see Declared step status)
 
 ## Tool Approval
 
@@ -1095,7 +1329,21 @@ when a mode switch changes whose spec hooks gate the turn). In order:
 
 A mid-step agent switch (`EVENT_AGENT_SWITCHED`) rebuilds the ladder for the new agent's spec hooks and calls `spec_hooks.refuse_stale_switch`: when the switched-to agent auto-approves a capability a PreToolUse hook covers, those calls would never reach the permission request, so the turn is cancelled (`StaleProjectionError`) and the next claim resets the stale session.
 
+The run's planning (`task_planner.decompose`), self-review (`task_executor.self_review`) and lesson (`run_reporting._call_llm_for_lesson`) turns have no step ladder. Each asks its session's `channel_spec_hooks.SessionSpecGate` first on every permission request, so on a backend that never receives the spec's hooks the agent's own PreToolUse hooks refuse a call before the turn's other checks and its approval, through an empty store (a Hooks-page hook does not refuse there). The planning turn writes the step's refusal row (`outcome=rejected`, `metadata.reason=spec_hook_deny`) and steers the deny notice; the review and lesson turns refuse through `stream_and_collect`'s `spec_hooks` (`outcome=denied`, the hook's reason in `error`, `mechanism=spec_hook`, or `spec_hook_refused` when a policy refused to run the hook). A lesson turn with no runtime key runs on the background session's own agent, so that agent's spec is the one asked.
+
 The SEL row is written before any wire I/O for a refusal, and a refusal row that cannot be written is raised before the wire rather than delivered unaudited, as is an exception from the interactive handler; an approval is audited after the wire answered (`approved`, or `rejected_transport_floor` when the transport floor turned it into a rejection). A HOST refusal steers the in-band deny notice before the reject; the interactive handler's no and the compaction reject stay bare. The ladder's stages, the shared adapters and this surface's SEL rows (`TaskrunnerRows`) live in `tool_permission.py`; what reads or moves the run's own state (its trust grant `_RunTrust`, its log lines, the watchdog's activity stamp) stays in `task_executor.py`.
+
+**Person-only directives are refused out loud.** A task runner turn is not a
+person's, and no session applier reads its stream, so each turn observes
+it with `person_only_directive_refuser` (`dashboard/session_directive_apply.py`,
+the observer the cron turn, workflow steps, app turns and completion turns use) on
+that turn's own key: each completed call to a directive in
+`USER_ORIGIN_DIRECTIVES` (`directive_origin.py`) is refused with
+`refuse_user_origin_directive` (its wording, and a SEL `denied` row). On the step
+turn (`execute_task`) the refusals of every attempt lead `task.result`. The
+self-review, decomposition and lesson turns are JSON turns, so their text is left
+for the parse and the refusal lives only in its SEL row, as on a workflow
+`schema=` step. Nothing is applied.
 
 ### Per-run auto-approve (trust) toggle
 
@@ -1169,7 +1417,7 @@ rule mandates, with no independent approval state living on the run:
 
 ### Scope limitation (cron / MCP unattended runs)
 
-Per-run trust is reachable only through the dashboard launch endpoints' `_gate_auto_approve()` check. `cli_server.py` does not request it when it constructs the standalone runner, so `kirocrew run TASK.md` cannot turn on run-scoped tool approval. With no `on_tool_approval` callback, the step's permission ladder rejects every tool request that lacks explicit hook approval; `test_taskrunner_autoapprove.py::test_headless_no_authorization_rejects` pins this fail-closed posture.
+Per-run trust is reachable only through the dashboard launch endpoints' `_gate_auto_approve()` check. `cli_server.py` does not request it when it constructs the standalone runner, so `kirocrew run TASK.md` cannot turn on run-scoped tool approval. With no `on_tool_approval` callback, the step's permission ladder rejects every tool request that lacks explicit hook approval; `test_taskrunner_autoapprove.py::test_headless_no_authorization_rejects` pins this fail-closed posture. A step that had any call refused on that rung, in any attempt, fails at the end of its first completed turn and fails its run, unless that turn ends with an `[OPTIONS:]` ask, which pauses the run as before (`task_unattended.fail_on_unattended_refusals`), like a declared status-file failure: it is not retried or re-planned around, because the run's authorization is fixed and another turn would be refused alike. The error names how many calls were refused and the `hooks.auto_approve_tools` remedy, so `kirocrew run` exits 1 instead of reporting the step passed. Pinned by `test_taskrunner_autoapprove.py::test_headless_refused_call_fails_the_step_and_its_run` and `::test_a_refusal_in_an_abandoned_attempt_still_fails_the_step`.
 
 This tool-authorization default does not convert `requires_approval` into an unattended task gate: `execute_single_task()` continues a `requires_approval` task when no `on_approval` callback exists. A spec that needs an attended task boundary uses `force_approval`; the standalone CLI then stops as failed rather than proceeding.
 
@@ -1217,7 +1465,12 @@ only job is to produce a better-written spec from the user's input.
 **WS events**: `refine` type with `{status, text, error}` fields. A refine whose turn the
 backend never finished (stop reason `timeout` or `stale_recover`) ends with status `error`
 and an error that names the stop reason, with the partial text still sent beside it, so it
-cannot pass for a finished spec.
+cannot pass for a finished spec. However the turn ends, the final `refine` event and the GET
+status carry the text without kiro-cli's complete `[STEERING steer-…]` acks
+(`messaging.driver.strip_steering_markers`): the line acknowledges the deny's steer and is
+not the spec. A line that only quotes a directive tool's marker is dropped the same way
+(`session_directive.strip_quoted_markers`): the refine turn runs the default spec, which
+pre-grants the directive tools, so they run without a permission request.
 
 ## Dashboard UI (Projects Page)
 
@@ -1237,11 +1490,13 @@ The page uses a left run rail plus a detail/compose area. The rail defaults to
 ### Task snapshot persistence
 
 `runs.json` is the ordinary JSON list of retained task records, including each
-run's captured `execution_context`, input, results and diagnostic state. Each
-task entry carries its `resume_hint` (see Step Prompt Context), restored on load
-so it survives a gateway restart; the `/api/taskrunner` status payload does not
-expose it. Each task entry also carries its `verification` verdict (see Test
-verification), which the status payload does return. There is
+run's captured `execution_context`, input, results and diagnostic state, and the
+conversation it was started from (`origin_session_key`, see Notifications). Each
+task entry carries its `resume_hint` (see Step Prompt Context) and its declared
+`status_file` (see Declared step status), restored on load so they survive a
+gateway restart; the `/api/taskrunner` status payload does not expose them. Each
+task entry also carries its `verification` verdict (see Test verification), which
+the status payload does return. There is
 no private sidecar, hidden directory or separate public projection. Incognito and
 Temporary runs are omitted according to their captured mode; cron runs are also
 excluded from this registry. Restored records reuse their captured identity,
@@ -1270,7 +1525,10 @@ original exception, and cancellation is not logged as failure.
 
 Restore reads this same registry. Unreadable storage leaves the file untouched
 and fences subsequent snapshot writes until restart after recovery. Invalid JSON
-is preserved as `.corrupt` when renaming succeeds. An invalid snapshot shape or
+is preserved as `.corrupt` (the rename is retried through the Windows sharing window
+off the event loop). When the rename still fails, the file stays in place and
+subsequent snapshot writes are fenced until restart, so the corrupt bytes are never
+overwritten, and the log claims a sidecar only after the rename succeeded. An invalid snapshot shape or
 malformed execution context refuses restore and fences writes; it is not hydrated
 through a hidden row or downgraded to Global memory. An obsolete
 `{"task_id": ..., "private_payload": true}` reference, which 0.7.0-insider.1 to .5

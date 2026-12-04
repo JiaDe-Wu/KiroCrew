@@ -30,10 +30,11 @@ import tempfile
 from functools import cache
 from typing import TYPE_CHECKING, Any
 
-from kiro_crew import aws_consent, speech_providers
+from kiro_crew import aws_consent, platform_compat, speech_providers, voice_reply_polly_text
 from kiro_crew.constants import md_link_destination, strip_control_comments
 from kiro_crew.deploy.engine import resolve_aws_bin
 from kiro_crew.emoji_list import STANDARD_EMOJIS
+from kiro_crew.kiro_cli_bundle import powershell_single_quoted
 from kiro_crew.platform.context import redact_log_via_context
 from kiro_crew.platform_compat import IS_MACOS, IS_WINDOWS, trusted_system_bin
 from kiro_crew.sandbox import (
@@ -50,6 +51,13 @@ from kiro_crew.security import (
     redact_credentials,
     redact_exfiltration_urls,
     redact_with_findings,
+)
+from kiro_crew.speech_providers import (  # noqa: F401
+    DEFAULT_PROVIDER,
+    PROVIDER_POLLY,
+    PROVIDER_SYSTEM,
+    REMOVED_PROVIDERS,
+    VALID_PROVIDERS,
 )
 from kiro_crew.voice_reply_registered import (  # noqa: F401 - re-exported
     _synthesize_registered,
@@ -85,22 +93,6 @@ def resolve_polly_cli() -> str | None:
     """
     aws_bin = resolve_aws_bin()
     return aws_bin if shutil.which(aws_bin) else None
-
-
-# ── Provider constants ──
-PROVIDER_POLLY = "polly"
-PROVIDER_SYSTEM = "system"
-VALID_PROVIDERS = frozenset({PROVIDER_POLLY, PROVIDER_SYSTEM})
-# Removed providers a saved config may still name. Each resolves to the
-# default with one warning per process; see docs/request-for-change/
-# rfc-remove-piper-tts.md. The ``piper_*`` keys beside it are left in
-# config.json, unread, so a downgrade still finds them.
-REMOVED_PROVIDERS = frozenset({"piper"})
-# The host's built-in speech engine is the default because it is the only
-# provider that needs nothing installed and no account: macOS and Windows both
-# ship one, so auto-speak works on a fresh machine. Polly is the paid cloud
-# option, used only when explicitly selected.
-DEFAULT_PROVIDER = PROVIDER_SYSTEM
 
 
 def valid_providers() -> frozenset[str]:
@@ -255,6 +247,15 @@ OUTPUT_FORMAT = "mp3"
 #: Polly's Ogg/Opus output format, written on request (``ogg_opus=True``).
 OGG_OPUS_FORMAT = "ogg_opus"
 MAX_CHARS = 2900  # Polly SSML limit ~3000 chars, leave margin
+
+#: A Latin mark ends a sentence only before whitespace, so "3.5" stays whole.
+_LATIN_SENTENCE_ENDS = ".!?"
+#: CJK 。！？；, the Devanagari and Bengali danda ।॥, the Arabic question mark ؟ and
+#: the Urdu full stop ۔ never occur inside a word, so they need no following space.
+_SPACELESS_SENTENCE_ENDS = "。！？；।॥؟۔"
+_SENTENCE_SPLIT_RE = re.compile(
+    rf"(?<=[{re.escape(_LATIN_SENTENCE_ENDS)}])\s+|(?<=[{_SPACELESS_SENTENCE_ENDS}])\s*|\n+"
+)
 
 VALID_ENGINES = frozenset({"neural", "generative", "long-form", "standard"})
 _RATE_RE = re.compile(r"^\d{1,3}%$")
@@ -562,8 +563,9 @@ def text_to_ssml(
         return ""
     if len(clean) > MAX_CHARS:
         # Truncate at last sentence boundary before limit
-        trunc = clean[:MAX_CHARS].rsplit(".", 1)[0]
-        clean = (trunc or clean[:MAX_CHARS]) + "."
+        head = clean[:MAX_CHARS]
+        end = max(head.rfind(mark) for mark in _LATIN_SENTENCE_ENDS + _SPACELESS_SENTENCE_ENDS)
+        clean = head[: end + 1] if end > 0 else head + "."
     # Escape XML entities
     clean = clean.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     # Natural pauses
@@ -583,31 +585,20 @@ def text_to_ssml(
     return f"<speak>{prosody}</speak>"
 
 
-async def _kill_and_reap(
-    proc: "asyncio.subprocess.Process", label: str, *, timed_out: bool
-) -> None:
+async def _kill_and_reap(proc: "asyncio.subprocess.Process", *, timed_out: bool) -> None:
     """Terminate and drain a child ``asyncio.wait_for`` already gave up on.
 
     ``wait_for`` cancels ``communicate()`` but never terminates the child, and a
-    caller cancellation (client disconnect) or an interpreter-exit signal arrives
-    the same way, so without this a zombie keeps consuming CPU after we return.
-
-    The reap goes through ``communicate()`` rather than ``wait()``: the pipe
-    readers are already cancelled, so a killed child blocked on a full PIPE would
-    never be drained and ``wait()`` would hang. On the non-timeout path a repeat
-    cancellation landing on the reap is swallowed so the ORIGINAL exception is
-    the one that propagates; on the timeout path it is a genuinely new
-    cancellation and is let out.
+    caller cancellation arrives the same way. :func:`platform_compat.kill_and_reap`
+    kills it and reaps it under a bound in a shielded task, so a repeat cancel
+    cannot abandon the reap while the child still holds its files (Windows
+    refuses to remove them) and re-delivers that cancel afterwards. On the
+    non-timeout path it is swallowed so the ORIGINAL exception propagates; on
+    the timeout path it is a genuinely new cancellation and is let out.
     """
     try:
-        proc.kill()
-    except OSError:
-        pass
-    try:
-        await proc.communicate()
-    except Exception:
-        logger.debug("%s wait after kill failed", label, exc_info=True)
-    except BaseException:
+        await platform_compat.kill_and_reap(proc)
+    except asyncio.CancelledError:
         if timed_out:
             raise
 
@@ -681,7 +672,7 @@ async def _run_tts_subprocess(
             timed_out = isinstance(exc, asyncio.TimeoutError)
             if timed_out:
                 logger.error("%s timed out after %ds; killing subprocess", label, timeout)
-            await _kill_and_reap(proc, label, timed_out=timed_out)
+            await _kill_and_reap(proc, timed_out=timed_out)
             if not timed_out:
                 raise  # cancellation/interrupt must propagate to the caller
             return False
@@ -768,10 +759,10 @@ async def _synthesize_system(
     engine, bin_path = resolved
 
     # Coerced at the one consumer rather than at each config reader: the value
-    # arrives raw from config.json, where a hand-edited `"system_voice": []` is
-    # possible, and every engine here would break on it differently — SAPI's
-    # `_ps_quote` raises AttributeError, and the two argv engines raise TypeError
-    # inside the spawn. An unusable name degrades to the engine's own default.
+    # arrives raw from config.json, where a hand-edited `"system_voice": 7` is
+    # possible, and every engine here would break on it — SAPI's `_spill_text`
+    # raises TypeError, and so do the two argv engines inside the spawn. An
+    # unusable name degrades to the engine's own default.
     voice = voice if isinstance(voice, str) else ""
 
     path = await asyncio.to_thread(_new_wav_path)
@@ -858,7 +849,7 @@ def _sapi_encoded_command(out_path: str, text_path: str, voice_path: str, rate: 
     terminate the string.
     """
     select_voice = (
-        f"$v=[IO.File]::ReadAllText({_ps_quote(voice_path)},[Text.Encoding]::UTF8);"
+        f"$v=[IO.File]::ReadAllText({powershell_single_quoted(voice_path)},[Text.Encoding]::UTF8);"
         "$s.SelectVoice($v);"
         if voice_path
         else ""
@@ -866,7 +857,7 @@ def _sapi_encoded_command(out_path: str, text_path: str, voice_path: str, rate: 
     script = (
         "$ErrorActionPreference='Stop';"
         "Add-Type -AssemblyName System.Speech;"
-        f"$t=[IO.File]::ReadAllText({_ps_quote(text_path)},[Text.Encoding]::UTF8);"
+        f"$t=[IO.File]::ReadAllText({powershell_single_quoted(text_path)},[Text.Encoding]::UTF8);"
         "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer;"
         "try{"
         f"{select_voice}"
@@ -877,16 +868,11 @@ def _sapi_encoded_command(out_path: str, text_path: str, voice_path: str, rate: 
         "22050,"
         "[System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen,"
         "[System.Speech.AudioFormat.AudioChannel]::Mono);"
-        f"$s.SetOutputToWaveFile({_ps_quote(out_path)},$f);"
+        f"$s.SetOutputToWaveFile({powershell_single_quoted(out_path)},$f);"
         "$s.Speak($t);"
         "}finally{$s.Dispose()}"
     )
     return base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-
-
-def _ps_quote(value: str) -> str:
-    """Return *value* as a PowerShell single-quoted literal."""
-    return "'" + value.replace("'", "''") + "'"
 
 
 # macOS `say -v '?'` pads the voice name with at least two spaces before the
@@ -897,7 +883,11 @@ def _ps_quote(value: str) -> str:
 # like `0_0_0_`, and the resulting backtracking is exponential in its length.
 _SAY_VOICE_RE = re.compile(r"^(?P<name>\S.*?)\s{2,}(?P<locale>[A-Za-z]{2}(?:[-_][A-Za-z0-9]+)*)\s")
 
+# Windows PowerShell 5.1 writes piped stdout in the console's OEM code page, so
+# a voice name outside ASCII would not survive the UTF-8 decode below and its
+# id would not select the voice again. Pin UTF-8 (no BOM) before any output.
 _SAPI_LIST_VOICES = (
+    "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);"
     "$ErrorActionPreference='Stop';"
     "Add-Type -AssemblyName System.Speech;"
     "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer;"
@@ -955,6 +945,10 @@ async def list_system_voices() -> list[dict[str, str]]:
             env=probe_env,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            # A console of its own: the SAPI script's encoding pin switches the
+            # code page of the console it runs in, which must not be the
+            # gateway's or the terminal it was started from. 0 on POSIX.
+            creationflags=platform_compat._SUBPROCESS_NO_WINDOW,
         )
     except Exception as exc:
         logger.exception("system voice enumeration failed to spawn")
@@ -963,7 +957,7 @@ async def list_system_voices() -> list[dict[str, str]]:
         stdout, _stderr = await asyncio.wait_for(proc.communicate(), timeout=15)
     except BaseException as exc:
         timed_out = isinstance(exc, asyncio.TimeoutError)
-        await _kill_and_reap(proc, "system voice probe", timed_out=timed_out)
+        await _kill_and_reap(proc, timed_out=timed_out)
         if not timed_out:
             raise
         logger.error("system voice enumeration timed out")
@@ -1034,15 +1028,15 @@ async def synthesize_speech(
 
     LLM output is redacted for credentials and exfiltration URLs before
     synthesis — audio files uploaded to Slack bypass the usual text-path
-    redaction, so we apply both filters here to prevent secrets or
-    suspicious URLs from being spoken and persisted in Slack.
+    redaction, so we apply both filters here to prevent secrets, in prose or
+    inside a URL, from being spoken and persisted in Slack.
     """
     # ── Redact LLM output before it crosses an external surface (audio) ──
     text, cred_warns, url_warns = redact_with_findings(text)
     if cred_warns:
         logger.warning("voice_reply: redacted %d credential pattern(s) before TTS", len(cred_warns))
     if url_warns:
-        logger.warning("voice_reply: redacted %d suspicious URL(s) before TTS", len(url_warns))
+        logger.warning("voice_reply: masked %d URL credential(s) before TTS", len(url_warns))
 
     # ``language_code`` is unused by both built-ins: Polly and the built-in engine
     # each speak the language of the voice the user picked.
@@ -1206,9 +1200,11 @@ async def _synthesize_polly(
     fd, path = tempfile.mkstemp(suffix=".ogg" if ogg_opus else ".mp3")
     os.close(fd)
     sandbox_cleanup: str | None = None
+    text_file: str | None = None  # the SSML file a .cmd launcher reads, else None
     succeeded = False
     try:
         try:
+            text_args, text_file = await voice_reply_polly_text.polly_text_args_async(aws_bin, ssml)
             cmd: list[str] = [aws_bin, "polly", "synthesize-speech"]
             if aws_profile:
                 cmd += ["--profile", aws_profile]
@@ -1223,16 +1219,13 @@ async def _synthesize_polly(
                 OGG_OPUS_FORMAT if ogg_opus else OUTPUT_FORMAT,
                 "--text-type",
                 "ssml" if ssml.startswith("<speak") else "text",
-                "--text",
-                ssml,
+                *text_args,
                 path,
             ]
-            # LLM-derived SSML is passed on the command line to the AWS CLI.
-            # Apply an OS-level sandbox (namespace on Linux / seatbelt on
-            # macOS) so a compromised CLI or model can't reach private
-            # filesystem areas. ``wrap_argv`` is a no-op on platforms without
-            # a backend and returns a cleanup path that we must unlink after
-            # the child exits.
+            # LLM-derived SSML is passed to the AWS CLI. Apply an OS-level
+            # sandbox (namespace on Linux / seatbelt on macOS) so a compromised
+            # CLI or model can't reach private filesystem areas. ``wrap_argv``
+            # returns a cleanup path that we must unlink after the child exits.
             cmd, sandbox_cleanup = await wrap_argv_async(cmd, mode="standard", _prepare=wrap_argv)
             cmd = cgroup_scope_argv(cmd)  # cgroup DoS ceiling
             proc = await create_subprocess_limited(
@@ -1297,7 +1290,7 @@ async def _synthesize_polly(
                     if classified is not None:
                         raise classified
                 return None
-            if os.path.getsize(path) < 100:
+            if await asyncio.to_thread(os.path.getsize, path) < 100:
                 logger.error("Polly output too small")
                 return None
             succeeded = True
@@ -1344,13 +1337,14 @@ async def _synthesize_polly(
                 os.unlink(path)
             except OSError:
                 pass
-        # Clean up the sandbox launcher script / seatbelt profile spawned
-        # by wrap_argv (None on platforms without a sandbox backend).
-        if sandbox_cleanup:
-            try:
-                os.unlink(sandbox_cleanup)
-            except OSError:
-                pass
+        # The sandbox launcher script / seatbelt profile from wrap_argv, and the
+        # SSML file of a .cmd launcher (each None when there is none).
+        for leftover in (sandbox_cleanup, text_file):
+            if leftover:
+                try:
+                    os.unlink(leftover)
+                except OSError:
+                    pass
 
 
 async def upload_voice_to_slack(
@@ -1371,7 +1365,7 @@ async def upload_voice_to_slack(
             thread_ts=thread_ts,
             file=audio_path,
             filename=f"voice-reply.{ext}",
-            title="\U0001f50a Voice Reply",
+            title="Voice Reply",
         )
         return True
     except Exception:
@@ -1380,11 +1374,11 @@ async def upload_voice_to_slack(
 
 
 def split_sentences(text: str) -> list[str]:
-    """Split speakable text at Latin/CJK sentence and paragraph boundaries."""
+    """Split speakable text at sentence and paragraph boundaries in any supported script."""
     clean = strip_markdown(text)
     if not clean:
         return []
-    parts = re.split(r"(?<=[.!?])\s+|(?<=[。！？；])\s*|\n+", clean)
+    parts = _SENTENCE_SPLIT_RE.split(clean)
     return [s.strip() for s in parts if s.strip()]
 
 
@@ -1396,6 +1390,45 @@ class VoiceSynthesisError(RuntimeError):
         self.code = code
 
 
+def _stitch_ffmpeg() -> str | None:
+    """The ffmpeg the stitch runs: a trusted directory first, then ``PATH``.
+
+    The stitch runs in the gateway, outside the agent sandbox, and the
+    gateway's ``PATH`` can hold a directory the sandbox can write
+    (``~/.local/bin`` in the service unit). So the fixed system and
+    package-manager directories the transcriber trusts
+    (``transcribe._find_system_ffmpeg``) win whenever one of them has an
+    ffmpeg, and a ``PATH`` entry cannot shadow them. Only when none does is the
+    ``PATH`` lookup used, so every ffmpeg the stitch found before is still
+    found; that fallback is logged with the path it chose.
+    """
+    # Read through the facade at call time, which is the patch surface every
+    # ffmpeg caller shares.
+    from kiro_crew import transcribe
+
+    trusted = transcribe._find_system_ffmpeg()
+    if trusted is not None:
+        return trusted
+    found = shutil.which("ffmpeg")
+    if found is not None:
+        logger.warning(
+            "voice_reply: no ffmpeg in a trusted system directory; " "stitching with %s from PATH",
+            found,
+        )
+    return found
+
+
+def _stitch_output_missing_or_empty(output: str) -> bool:
+    # The mkstemp allocation always exists, so "ffmpeg produced no output"
+    # manifests as an empty file, not an absent one.
+    return not os.path.exists(output) or os.path.getsize(output) == 0
+
+
+def _read_file_bytes(path: str) -> bytes:
+    with open(path, "rb") as f:
+        return f.read()
+
+
 async def stitch_mp3s(paths: list[str], output: str | None = None) -> str | None:
     """Concatenate MP3 files into a single file using ffmpeg.
 
@@ -1404,8 +1437,14 @@ async def stitch_mp3s(paths: list[str], output: str | None = None) -> str | None
     argument) is removed on any unsuccessful exit; a caller-supplied
     ``output`` path is left untouched.
 
-    Windows: ffmpeg is not guaranteed on PATH, so the dashboard-streaming stitch
-    path fails there; making it optional with a warning is a known gap. The
+    Which ffmpeg runs is decided by :func:`_stitch_ffmpeg`: the fixed system
+    and package-manager directories the transcriber trusts come first, and the
+    gateway's ``PATH`` is used only when none of them has one. The bundled and
+    stored decoders are not used: they are audio-only builds with no concat
+    demuxer and no MP3 muxer, so they cannot stitch.
+
+    A host with no ffmpeg in those directories or on ``PATH`` returns ``None``;
+    the dashboard caller then completes the request without a replay clip. The
     Slack thread-upload path is unaffected.
     """
     if not paths:
@@ -1430,14 +1469,35 @@ async def stitch_mp3s(paths: list[str], output: str | None = None) -> str | None
             except OSError:
                 pass
 
-    concat = "|".join(paths)
+    listing: str | None = None
     succeeded = False
     try:
+        # The lookup probes the filesystem, so it runs off the event loop.
+        ffmpeg_bin = await asyncio.to_thread(_stitch_ffmpeg)
+        if ffmpeg_bin is None:
+            logger.warning(
+                "voice_reply: no ffmpeg in a trusted system directory; "
+                "skipping the replay clip stitch"
+            )
+            return None
+        # The chunk paths go in a list file for ffmpeg's concat demuxer, so the
+        # command line keeps one length for any chunk count: Windows refuses
+        # one over 32,767 characters. Single quotes keep each path literal, and
+        # ``'\''`` writes a quote inside them.
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as f:
+            listing = f.name
+            for path in paths:
+                quoted = path.replace("'", "'\\''")
+                f.write(f"file '{quoted}'\n")
         proc = await asyncio.create_subprocess_exec(
-            "ffmpeg",
+            ffmpeg_bin,
             "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
             "-i",
-            f"concat:{concat}",
+            listing,
             "-c",
             "copy",
             output,
@@ -1446,28 +1506,15 @@ async def stitch_mp3s(paths: list[str], output: str | None = None) -> str | None
         )
         try:
             await asyncio.wait_for(proc.communicate(), timeout=30)
-        except (asyncio.TimeoutError, asyncio.CancelledError):
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
             # asyncio.wait_for cancels communicate() but does NOT terminate
             # the child — kill it explicitly (mirroring the polly
             # path) so it stops consuming CPU and, on Windows, releases the
             # output handle that would otherwise make the unlink in the
             # ``finally`` below fail and re-leak the file.
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-            try:
-                await proc.communicate()
-            except Exception:
-                logger.debug("ffmpeg wait after kill failed", exc_info=True)
+            await _kill_and_reap(proc, timed_out=not isinstance(exc, asyncio.CancelledError))
             raise
-        if (
-            proc.returncode != 0
-            or not os.path.exists(output)
-            # The mkstemp allocation always exists, so "ffmpeg produced no
-            # output" manifests as an empty file, not an absent one.
-            or os.path.getsize(output) == 0
-        ):
+        if proc.returncode != 0 or await asyncio.to_thread(_stitch_output_missing_or_empty, output):
             return None
         succeeded = True
         return output
@@ -1475,6 +1522,11 @@ async def stitch_mp3s(paths: list[str], output: str | None = None) -> str | None
         logger.exception("ffmpeg stitch failed")
         return None
     finally:
+        if listing is not None:
+            try:
+                os.unlink(listing)
+            except OSError:
+                pass
         # Invariant, not per-exit cleanup: EVERY unsuccessful exit — including
         # CancelledError, which ``except Exception`` does not catch — must
         # discard the owned output, or a new exit path re-opens the leak.
@@ -1508,7 +1560,7 @@ async def streaming_voice_reply(
         )
     if url_warns:
         logger.warning(
-            "stream_voice_chunks: redacted %d suspicious URL(s) before TTS", len(url_warns)
+            "stream_voice_chunks: masked %d URL credential(s) before TTS", len(url_warns)
         )
 
     sentences = split_sentences(response_text)
@@ -1533,8 +1585,7 @@ async def streaming_voice_reply(
         if not mp3_path:
             continue
         try:
-            with open(mp3_path, "rb") as f:
-                mp3_bytes = f.read()
+            mp3_bytes = await asyncio.to_thread(_read_file_bytes, mp3_path)
             yield i, sentence, mp3_bytes
         finally:
             try:
@@ -1576,7 +1627,7 @@ def _warn_removed_provider(name: str) -> None:
     )
 
 
-def resolve_configured_provider(section: dict | None) -> str:
+def resolve_configured_provider(section: dict | None, *, warn: bool = True) -> str:
     """Resolve the provider from a raw ``voice_reply`` config section.
 
     One implementation for every reader, so the rules below cannot drift between
@@ -1598,11 +1649,15 @@ def resolve_configured_provider(section: dict | None) -> str:
     ``piper_model`` from before ``system`` became the default resolves like any
     absent one, each with one warning per process so the operator can see why
     their voice changed.
+
+    ``warn=False`` resolves the same way without logging, for a periodic reader
+    (the voice-provider inventory gauge) that would otherwise repeat the invalid
+    value warning on every collection.
     """
     section = section or {}
     provider = section.get("provider")
     if not provider:
-        if validated_config_string(section.get("piper_model")):
+        if warn and validated_config_string(section.get("piper_model")):
             _warn_removed_provider("piper")
         # Only an absent, null or empty provider takes the edition default. A
         # malformed falsy value (``false``, ``0``, ``[]``) keeps the built-in one.
@@ -1610,7 +1665,8 @@ def resolve_configured_provider(section: dict | None) -> str:
             return default_provider()
         return DEFAULT_PROVIDER
     if isinstance(provider, str) and provider in REMOVED_PROVIDERS:
-        _warn_removed_provider(provider)
+        if warn:
+            _warn_removed_provider(provider)
         return DEFAULT_PROVIDER
     # ``in VALID_PROVIDERS`` raises TypeError on an unhashable JSON value
     # (config.json can hold a list or dict where a string belongs), so the type
@@ -1620,12 +1676,13 @@ def resolve_configured_provider(section: dict | None) -> str:
         # Deliberately the built-in DEFAULT_PROVIDER, not the edition default: a
         # mistyped value must not land on a provider (possibly a hosted, billed
         # one) that nobody chose.
-        logger.warning(
-            "voice_reply.provider %r not in %s, defaulting to %r",
-            provider,
-            sorted(selectable),
-            DEFAULT_PROVIDER,
-        )
+        if warn:
+            logger.warning(
+                "voice_reply.provider %r not in %s, defaulting to %r",
+                provider,
+                sorted(selectable),
+                DEFAULT_PROVIDER,
+            )
         return DEFAULT_PROVIDER
     return provider
 

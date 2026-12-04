@@ -27,7 +27,6 @@ import {
   type EditorState,
   type ElementNode,
   type LexicalEditor,
-  type LexicalNode,
   type PointType,
   INSERT_LINE_BREAK_COMMAND,
   INSERT_PARAGRAPH_COMMAND,
@@ -45,9 +44,10 @@ import {
 } from 'lexical'
 import { INPUT_TYPO } from './PasteHighlightLayer'
 import { MacLineEdgePlugin } from './composerLineEdge'
+import { useChatSetting } from '../hooks/useChatSetting'
 import { createImeLatch } from '../hooks/useImeGuard'
 import { IS_MAC } from '../hooks/useKeyboardShortcuts'
-import type { StopTurnOnEscape } from './chat-input/stopKey'
+import type { ComposerEscapeKey } from './chat-input/optimizeEscape'
 import { BACKSPACE_KEY, DELETE_KEY } from './domDeleteKeys'
 import type { ComposerControl, ComposerSelection } from './composerControl'
 import type { MentionKeyMods } from './chat-input/props'
@@ -58,15 +58,19 @@ import {
   hasPlainClipboardText,
   stripTrailingBlankLines,
 } from './composerPastePolicy'
+import { onOwnLines } from './composerCodePaste'
 import { listLineBreakEdit, listMarkerBackspaceEdit, type ListLineBreakEdit } from './composerListContinuation'
 import {
   $createPasteTokenNode,
   $isPasteTokenNode,
+  $nodeStartOffset,
   appendPlainText,
   PasteTokenNode,
 } from './PasteTokenNode'
 import {
   countLines,
+  expandAll,
+  fenceCodePasteInDraft,
   findTokenRanges,
   makePasteId,
   nextSeq,
@@ -75,6 +79,7 @@ import {
 } from '../utils/pasteTokens'
 import type { SendMode } from '../pages/chat/ChatSettings'
 import InlineMarkdownPlugin, { INLINE_MARKDOWN_THEME } from './InlineMarkdownPlugin'
+import { INPUT_DEFAULT_MAX_H } from './chat-input/sizing'
 
 const CONTROLLED_SYNC_TAG = 'kirocrew-controlled-composer-sync'
 
@@ -87,6 +92,9 @@ interface LexicalComposerInputProps {
    *  paste-token chip. Defaults false; Cmd/Ctrl+Shift+V is the per-paste
    *  equivalent when it is off. */
   showFullPastes?: boolean
+  /** Fence a code paste as a code block. Defaults to the stored Settings >
+   *  Chat > Paste Code as a Code Block choice. */
+  fencePastedCode?: boolean
   /** Fire a send. `alternate` is true for Cmd/Ctrl+Enter in the `enter` send
    *  mode, which the host reads as "perform the OTHER busy action" (steer vs
    *  queue) for this one send, exactly as the textarea's key handler does. */
@@ -107,6 +115,12 @@ interface LexicalComposerInputProps {
    *  Display only: the value stays the markdown they typed. Default false. */
   inlineMarkdown?: boolean
   className?: string
+  /** Without a pinned drag height, the editor stops at this cap and scrolls
+   *  inside itself, matching the textarea's autosize cap (#35680), and never
+   *  past 50vh on a short window. `null`:
+   *  the user pinned a height, so the wrapper sizes it under the drag's 50vh
+   *  ceiling. */
+  maxHeight?: number | null
   controlRef?: React.MutableRefObject<ComposerControl | null>
   editorRef?: React.RefCallback<LexicalEditor> | React.RefObject<LexicalEditor | null | undefined>
   onReady?: () => void
@@ -135,16 +149,20 @@ interface LexicalComposerInputProps {
    *  result of removing the touched mention(s) whole, or null when the edit
    *  touches no staged mention (then the editor's own delete runs). */
   onMentionKey?: (text: string, selStart: number, selEnd: number, key: string, mods: MentionKeyMods) => { value: string; caret: number } | null
-  /** A bare Escape: stop the running turn. The SAME precedence gate the
-   *  textarea's keydown runs (useComposerStopKey), so the binding behaves
-   *  identically in both editors; it returns true when it claimed the key and
-   *  false when a picker, dictation, an approval, a dialog, IME composition or
-   *  voice read-back owns Escape, or no turn is running (#22315). */
-  onEscapeStop?: StopTurnOnEscape
+  /** A bare Escape: the composer's Escape gate (chat-input/optimizeEscape.ts),
+   *  the SAME gate the textarea's keydown runs, so both editors behave alike.
+   *  It returns true when it claimed the key (it cancelled an in-flight
+   *  optimize). Escape never stops a running turn. */
+  onEscapeKey?: ComposerEscapeKey
 }
 
 function $replaceComposerValue(value: string, blocks: PasteBlock[]): void {
   const root = $getRoot()
+  // Clearing the root leaves a caret the editor already had on the ROOT. A
+  // caret there is not in the text: the editor keeps it on the root when focus
+  // lands on the editor element, and the next typed text then opens a second
+  // paragraph, which reads back as two more newlines in the value.
+  const hadCaret = $getSelection() !== null
   root.clear()
   const paragraph = $createParagraphNode()
   root.append(paragraph)
@@ -156,6 +174,10 @@ function $replaceComposerValue(value: string, blocks: PasteBlock[]): void {
     cursor = range.end
   }
   appendPlainText(value.slice(cursor), node => paragraph.append(node))
+  // End of the new text, where a textarea leaves the caret after its value is
+  // set. An editor with no caret (first render, never focused) keeps none, so
+  // a pushed value never moves the page's selection into it.
+  if (hadCaret) paragraph.selectEnd()
 }
 
 function sameBlocks(left: PasteBlock[], right: PasteBlock[]): boolean {
@@ -171,20 +193,6 @@ function $composerSnapshot(): { value: string; blocks: PasteBlock[] } {
     value: $getRoot().getTextContent(),
     blocks: $nodesOfType(PasteTokenNode).map(node => node.getBlock()),
   }
-}
-
-function $nodeStartOffset(node: LexicalNode): number {
-  let offset = 0
-  let current: LexicalNode | null = node
-  while (current) {
-    let sibling = current.getPreviousSibling()
-    while (sibling) {
-      offset += sibling.getTextContentSize()
-      sibling = sibling.getPreviousSibling()
-    }
-    current = current.getParent()
-  }
-  return offset
 }
 
 function $pointOffset(point: PointType): number {
@@ -262,15 +270,17 @@ function $applyListLineBreak(): boolean {
   return true
 }
 
-// The number rewrites below the edited item, last to first: each sits after
-// the edit, so writing them never moves an offset still to be used.
+// The rewrites below the edited item, last to first: each sits after the edit,
+// so writing them never moves an offset still to be used. A write with nothing
+// to insert takes indentation away.
 function $applyRenumber(edit: ListLineBreakEdit): void {
   for (const write of [...(edit.renumber ?? [])].reverse()) {
-    const digits = $createRangeSelection()
-    $setPointAtOffset(digits.anchor, write.start)
-    $setPointAtOffset(digits.focus, write.end)
-    $setSelection(digits)
-    digits.insertRawText(write.insert)
+    const span = $createRangeSelection()
+    $setPointAtOffset(span.anchor, write.start)
+    $setPointAtOffset(span.focus, write.end)
+    $setSelection(span)
+    if (write.insert) span.insertRawText(write.insert)
+    else span.removeText()
   }
 }
 
@@ -357,8 +367,8 @@ function ComposerControlPlugin({
   useEffect(() => {
     if (!controlRef && !onSelectionChange) return
     const control: ComposerControl = {
-      focus: () => {
-        editor.getRootElement()?.focus()
+      focus: (options) => {
+        editor.getRootElement()?.focus(options)
         editor.focus()
       },
       getRootElement: () => editor.getRootElement(),
@@ -456,8 +466,9 @@ function expandedSelectionText(): string | null {
   const selection = $getSelection()
   if (!selection) return null
   const nodes = $isRangeSelection(selection) ? selection.extract() : selection.getNodes()
-  if (!nodes.some($isPasteTokenNode)) return null
-  return nodes.map(node => $isPasteTokenNode(node) ? node.getBlock().content : node.getTextContent()).join('')
+  const blocks = nodes.filter($isPasteTokenNode).map(node => node.getBlock())
+  if (!blocks.length) return null
+  return expandAll(nodes.map(node => node.getTextContent()).join(''), blocks)
 }
 
 function InteractionPlugin({
@@ -474,10 +485,11 @@ function InteractionPlugin({
   readOnly,
   sendOnEnter,
   showFullPastes,
+  fencePastedCode,
   onEndUndoBurst,
   onMentionKey,
-  onEscapeStop,
-}: Pick<LexicalComposerInputProps, 'blocks' | 'onBlocksChange' | 'onChange' | 'onSend' | 'onOptimizeChord' | 'onUploadFiles' | 'sentMessages' | 'historyScope' | 'onEditLastRequest' | 'disabled' | 'readOnly' | 'sendOnEnter' | 'showFullPastes' | 'onEndUndoBurst' | 'onMentionKey' | 'onEscapeStop'>) {
+  onEscapeKey,
+}: Pick<LexicalComposerInputProps, 'blocks' | 'onBlocksChange' | 'onChange' | 'onSend' | 'onOptimizeChord' | 'onUploadFiles' | 'sentMessages' | 'historyScope' | 'onEditLastRequest' | 'disabled' | 'readOnly' | 'sendOnEnter' | 'showFullPastes' | 'onEndUndoBurst' | 'onMentionKey' | 'onEscapeKey'> & { fencePastedCode: boolean }) {
   const [editor] = useLexicalComposerContext()
   const endUndoBurstRef = useRef(onEndUndoBurst)
   endUndoBurstRef.current = onEndUndoBurst
@@ -487,8 +499,8 @@ function InteractionPlugin({
   onMentionKeyRef.current = onMentionKey
   // Same ref pattern: the stop gate's identity changes whenever the running
   // state does, which must not re-register the command block.
-  const onEscapeStopRef = useRef(onEscapeStop)
-  onEscapeStopRef.current = onEscapeStop
+  const onEscapeKeyRef = useRef(onEscapeKey)
+  onEscapeKeyRef.current = onEscapeKey
   const blocksRef = useRef(blocks)
   const rawPasteRef = useRef(false)
   const historyCursorRef = useRef<PromptHistoryCursor | null>(null)
@@ -565,18 +577,31 @@ function InteractionPlugin({
         const selection = $getSelection()
         if (!$isRangeSelection(selection)) return false
         event.preventDefault()
+        const anchorOffset = $pointOffset(selection.anchor)
+        const focusOffset = $pointOffset(selection.focus)
+        const draft = $getRoot().getTextContent()
+        const before = draft.slice(0, Math.min(anchorOffset, focusOffset))
+        const after = draft.slice(Math.max(anchorOffset, focusOffset))
+        const fenced = forceRaw ? null : fenceCodePasteInDraft(
+          cleaned,
+          before,
+          blocksRef.current,
+          data.getData('vscode-editor-data'),
+          fencePastedCode,
+        )
+        const content = fenced ?? cleaned
         if (onBlocksChange && !forceRaw && !showFullPastes && shouldCollapse(cleaned)) {
           const block: PasteBlock = {
             id: makePasteId(),
             seq: nextSeq(blocksRef.current),
             lines: countLines(cleaned),
-            content: cleaned,
+            content,
           }
           selection.insertNodes([$createPasteTokenNode(block)])
           blocksRef.current = [...blocksRef.current, block]
           return true
         }
-        selection.insertRawText(cleaned || pasted)
+        selection.insertRawText(fenced ? onOwnLines(fenced, before, after) : (cleaned || pasted))
         return true
       },
       COMMAND_PRIORITY_HIGH,
@@ -785,9 +810,6 @@ function InteractionPlugin({
       historyCursorRef.current = cursor
       const historyDirection = direction === 'up' ? 'older' : 'newer'
       if (!promptHistoryKeyEngages(historyDirection, current, selection.start, cursor !== null)) return false
-      // A held ↑ scrolling up through the user's own draft stops at its start;
-      // a fresh press recalls, and a held ↑ keeps walking recalled prompts.
-      if (direction === 'up' && event.repeat && !cursor && current !== '') return false
       const step = stepPromptHistory(sentMessages, cursor, historyDirection, current, blocksRef.current)
       if (!step) return false
       event.preventDefault()
@@ -811,18 +833,17 @@ function InteractionPlugin({
       event => navigateHistory(event, 'down'),
       COMMAND_PRIORITY_HIGH,
     )
-    // Escape stops the running turn (#22315), through the same precedence
-    // gate as the textarea. The composition verdict is THIS editor's: Lexical's
-    // own flag, the shared latch (which outlives `compositionend` on WebKit)
-    // and the native flags, so an Escape that only cancels an IME candidate
-    // window never also stops the turn. A modified Escape is not the binding.
+    // A bare Escape goes through the composer's Escape gate, the same one the
+    // textarea runs. The composition verdict is THIS editor's: Lexical's own
+    // flag, the shared latch (which outlives `compositionend` on WebKit) and
+    // the native flags. A modified Escape is not the binding.
     const unregisterEscape = editor.registerCommand(
       KEY_ESCAPE_COMMAND,
       event => {
-        const stop = onEscapeStopRef.current
-        if (!stop || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return false
+        const gate = onEscapeKeyRef.current
+        if (!gate || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return false
         const composing = editor.isComposing() || latch.isLatched() || event.isComposing || event.keyCode === 229
-        return stop(event, { native: event, composing })
+        return gate(event, { native: event, composing })
       },
       COMMAND_PRIORITY_HIGH,
     )
@@ -848,7 +869,7 @@ function InteractionPlugin({
       // timer cannot write to the latch after teardown (useImeGuard contract).
       latch.reset()
     }
-  }, [disabled, editor, onBlocksChange, onChange, onEditLastRequest, onOptimizeChord, onSend, onUploadFiles, readOnly, sendOnEnter, sentMessages, showFullPastes])
+  }, [disabled, editor, onBlocksChange, onChange, onEditLastRequest, onOptimizeChord, onSend, onUploadFiles, readOnly, sendOnEnter, sentMessages, showFullPastes, fencePastedCode])
 
   return null
 }
@@ -859,6 +880,7 @@ export default function LexicalComposerInput({
   onChange,
   onBlocksChange,
   showFullPastes = false,
+  fencePastedCode: fencePastedCodeProp,
   onSend,
   onOptimizeChord,
   ariaLabel,
@@ -869,6 +891,7 @@ export default function LexicalComposerInput({
   spellCheck = true,
   inlineMarkdown = false,
   className = '',
+  maxHeight = INPUT_DEFAULT_MAX_H,
   controlRef,
   editorRef,
   onReady,
@@ -880,8 +903,10 @@ export default function LexicalComposerInput({
   historyScope,
   onEditLastRequest,
   onMentionKey,
-  onEscapeStop,
+  onEscapeKey,
 }: LexicalComposerInputProps) {
+  const storedFencePastedCode = useChatSetting('fencePastedCode')
+  const fencePastedCode = fencePastedCodeProp ?? storedFencePastedCode
   const initialValueRef = useRef({ value, blocks })
   const lastEmittedRef = useRef({ value, blocks })
   const initialConfig = useMemo(() => ({
@@ -906,7 +931,12 @@ export default function LexicalComposerInput({
 
   return (
     <LexicalComposer initialConfig={initialConfig}>
-      <div className={`relative min-h-[44px] ${className}`}>
+      {/* The editor takes this box's height. That only resolves when the host
+          gave the box one: under a height the user dragged, the host passes
+          `flex-1 min-h-0`, and the editor then fills the box and scrolls
+          inside it. With no such height the percentage is `auto` and the
+          editor is as tall as its draft. */}
+      <div className={`relative min-h-[44px] [&>[data-lexical-composer]]:h-full ${className}`}>
         <PlainTextPlugin
           contentEditable={
             <ContentEditable
@@ -916,7 +946,9 @@ export default function LexicalComposerInput({
               data-composer-input=""
               data-lexical-composer=""
               data-composer-typo=""
+              tabIndex={readOnly && !disabled ? 0 : undefined}
               className={`relative w-full min-h-[44px] max-h-[50vh] overflow-y-auto border-none bg-transparent text-text outline-hidden whitespace-pre-wrap break-words ${INPUT_TYPO}`}
+              style={maxHeight === null ? undefined : { maxHeight: `min(${maxHeight}px, 50vh)` }}
             />
           }
           placeholder={
@@ -946,6 +978,7 @@ export default function LexicalComposerInput({
           blocks={blocks}
           onBlocksChange={onBlocksChange}
           showFullPastes={showFullPastes}
+          fencePastedCode={fencePastedCode}
           onChange={onChange}
           onSend={onSend}
           onOptimizeChord={onOptimizeChord}
@@ -958,7 +991,7 @@ export default function LexicalComposerInput({
           sendOnEnter={sendOnEnter}
           onEndUndoBurst={onEndUndoBurst}
           onMentionKey={onMentionKey}
-          onEscapeStop={onEscapeStop}
+          onEscapeKey={onEscapeKey}
         />
       </div>
     </LexicalComposer>

@@ -3,36 +3,50 @@
 const fs = require("fs");
 const path = require("path");
 
-const { createTokenRetryHandler, dashboardRetryPath, loadDashboardWithToken } = require("./token-retry");
+const {
+  createTokenRetryHandler,
+  dashboardRetryPath,
+  dashboardUrlFor,
+  loadDashboardWithToken,
+} = require("./token-retry");
 const { createRendererRecovery, withSafeReload, hasSafeReload } = require("./renderer-recovery");
 const { createRendererExhaustedNotice } = require("./renderer-exhausted-notice");
-const { createHangRecovery } = require("./hang-recovery");
+const { createHangRecovery, endHungRenderer } = require("./hang-recovery");
 const { armSplashHistoryClear, fileShellPageBasename } = require("./splash-history");
 const { armSwipeHistory, browserPanelUnderCursor } = require("./swipe-history");
-const { armScrollTouch } = require("./scroll-touch");
+const { armScrollTouch, readNaturalScrolling } = require("./scroll-touch");
 const { hideToTray, cancelPendingTrayHide, shouldKeepAppHidden } = require("./hide-to-tray");
 const {
   createCloseHandler,
   getCloseAction,
   setCloseAction,
 } = require("./close-action");
+const { createCloseHideWiring } = require("./close-hide-notice");
 const { getTrayIcon, setTrayIcon } = require("./tray-icon");
+const { createMinimizeToTray } = require("./minimize-to-tray");
 const { attachHtmlFullScreen } = require("./html-fullscreen");
 const { menuBarCanOverlap } = require("./fullscreen-top-reserve");
 const {
   watchFullScreenTransitions,
   repairStalledFullScreenExit,
 } = require("./fullscreen-transition-watch");
-const { createNavigationGuard, createRedirectGuard, createWindowOpenHandler } = require("./external-scheme");
+const {
+  classifyNavigation,
+  createNavigationGuard,
+  createRedirectGuard,
+  createWindowOpenHandler,
+} = require("./external-scheme");
 const { sanitizeWindowState, captureWindowState } = require("./window-state");
 const { stepZoomFactor } = require("./zoom");
 const { registerCaptureSurface } = require("./capture-trust");
 const { isLoopbackUrl } = require("./browser-view");
+const { shownRelayPane } = require("./relay-crew-window");
 const { runAnnotateOp } = require("./browser-annotate");
 const { attachContextMenu } = require("./context-menu");
 const {
   TUNNEL_OPTION_LABEL,
   parseRemoteCrewFields,
+  remoteCrewDraft,
   saveRemoteCrewConfig,
   tunnelOptionHint,
 } = require("./remote-crew-setup");
@@ -50,6 +64,7 @@ const { DEFAULT_REMOTE_BIN, DEFAULT_REMOTE_PATH } = require("./remote-token");
 const { identityFamily } = require("./instance-guard");
 const { decideLinuxFrame, applyWindowControl } = require("./linux-frame");
 const { buildMenuTemplate } = require("./app-menu");
+const { TEXT_SIZE_TIERS } = require("./text-size");
 const { serializeMenuItems, executeMenuItem } = require("./windows-menu-model");
 const {
   SYMBOL_DARK: WINDOWS_TITLEBAR_SYMBOL_DARK,
@@ -57,6 +72,7 @@ const {
   OVERLAY_BACKGROUND: WINDOWS_TITLEBAR_BACKGROUND,
 } = require("./windows-titlebar");
 const { attachFrameLoadLogging } = require("./frame-load-log");
+const { attachWindowFocusLog } = require("./window-focus-log");
 const { attachPaneAssetJournal } = require("./pane-asset-journal");
 const { createMemoryWatchLog } = require("./memory-watch-log");
 const { createCageTrace } = require("./cage-trace");
@@ -71,6 +87,7 @@ const { createSessionSecurity } = require("./runtime/window/session-security");
 const { injectLinuxCaptionControls } = require("./runtime/window/linux-captions");
 const { wireWillDownloadOnce } = require("./download-handler");
 const { attachBrowserPanels } = require("./runtime/window/browser-panels");
+const { createRelaunchWindows } = require("./runtime/window/relaunch-windows");
 
 const BROWSER_PARTITION = "persist:kirocrew-browser";
 const FULLSCREEN_SETTLE_MS = [250, 1500];
@@ -92,6 +109,33 @@ const WINDOWS_TITLEBAR_MENU_IDS = new Set([
   "window-menu",
   "help-menu",
 ]);
+
+/**
+ * The dashboard session's request headers with the Referer cut down.
+ *
+ * The dashboard URL can carry its sign-in token, so no request sends it. A frame
+ * the page embeds keeps the referring page's origin, never its path or query:
+ * an embed host such as YouTube refuses to play without one (its Error 153), and
+ * the dashboard CSP `frame-src` already limits frames to the origins it admits
+ * (an app's are the `ui.frameSources` the owner approved). Every other request
+ * sends no Referer. Chromium never sends one a page's policy withholds, so this
+ * only ever narrows.
+ */
+function dashboardRequestHeaders(details) {
+  const headers = { ...details.requestHeaders };
+  const referer = headers.Referer;
+  delete headers.Referer;
+  if (referer && details.resourceType === "subFrame") {
+    let origin = "null";
+    try {
+      origin = new URL(referer).origin;
+    } catch {
+      /* no usable referrer: send none */
+    }
+    if (origin !== "null") headers.Referer = `${origin}/`;
+  }
+  return headers;
+}
 
 /**
  * Own every dashboard window and the security policy of the sessions they use.
@@ -120,6 +164,7 @@ function createWindowLifecycle(options) {
     fetchRemoteToken,
     isQuitting = () => false,
     requestQuit,
+    stopsGatewayOnQuit = () => false, // a gateway this app started is running
     connectWindow,
     // Re-apply the launch port's managed-tunnel choice after a save here, so
     // ticking or un-ticking it takes effect without a relaunch.
@@ -219,6 +264,9 @@ function createWindowLifecycle(options) {
     getZoom,
     setZoom,
     stepZoom,
+    getFontSize,
+    setFontSize,
+    trackFontSizeChrome,
   } = createWindowChrome({
     BaseWindow,
     nativeTheme,
@@ -236,6 +284,7 @@ function createWindowLifecycle(options) {
     store,
     getMainWindow: () => mainWindow,
   });
+  const relaunchWindows = createRelaunchWindows({ store });
   const { configureSessionSecurity, handleMicDenied } = createSessionSecurity({
     session,
     webContents,
@@ -302,6 +351,8 @@ function createWindowLifecycle(options) {
   function setupWindowContents(win, windowBackendUrl) {
     const windowPort = defaultedPort(windowBackendUrl);
     let customName = null;
+    // isGatewayLocalForWindow reads this.
+    win._mcBackendUrl = windowBackendUrl;
 
     const view = new WebContentsView({
       webPreferences: {
@@ -311,7 +362,24 @@ function createWindowLifecycle(options) {
         // Frameless Linux is a launch-time decision, not a platform constant.
         // The preload reads this argument to reserve caption-control space.
         additionalArguments: LINUX_FRAMELESS ? ["--kc-linux-frameless"] : [],
+        // Content text size, the durable half (chrome.js holds the why). Both
+        // keys: standard alone leaves monospace at Chromium's 13px.
+        defaultFontSize: getFontSize(),
+        defaultMonospaceFontSize: getFontSize(),
       },
+    });
+    // The preload asks this on every load, so a crew configured or cleared for
+    // the port applies from the next load. The ask is synchronous: the listener
+    // is on this view's own WebContents before anything loads, and every path
+    // answers, so the renderer never waits on a reply that does not come.
+    view.webContents.ipc.on("dashboard:is-remote-gateway", (event) => {
+      let remote = true;
+      try {
+        remote = !isGatewayLocalForWindow(win);
+      } catch (err) {
+        glog(`dashboard:is-remote-gateway: ${err && err.message}`);
+      }
+      event.returnValue = remote;
     });
     view.setBackgroundColor("#00000000");
     win.contentView.addChildView(view);
@@ -331,10 +399,16 @@ function createWindowLifecycle(options) {
     });
     // The trackpad's real finger-down / finger-up, so a two-finger drag in the
     // dashboard releases on the lift-off instead of a guessed gap (macOS only).
+    // It also tells the page the Natural scrolling setting, which decides
+    // which way the fingers moved for a given wheel sign.
     armScrollTouch(view.webContents, {
       platform,
       isAlive: () => !win.isDestroyed() && !view.webContents.isDestroyed(),
+      readNatural: () => readNaturalScrolling(systemPreferences),
     });
+    // A replaced renderer reads the font size captured in webPreferences above,
+    // which predates any pick the user has made since. Re-push it per load.
+    trackFontSizeChrome(view);
 
     // Teardown order is load-bearing: no embedded view may outlive the page it
     // is composited over. Close the dashboard WebContents only after releasing
@@ -365,8 +439,11 @@ function createWindowLifecycle(options) {
     // menu bar (a notched built-in display).
     const sendFullScreen = () => {
       if (win.isDestroyed() || view.webContents.isDestroyed()) return;
+      // `pageRaised`: a video raised this fullscreen and leaves it on Esc, so
+      // the renderer's "Press F11 to exit" hint stays out of its way.
       view.webContents.send("fullscreen-changed", win.isFullScreen(), {
         menuBarOverlap: menuBarCanOverlap(win, screen),
+        pageRaised: win._mcHtmlFullScreen?.raisedWindow() === true,
       });
     };
 
@@ -389,7 +466,12 @@ function createWindowLifecycle(options) {
     });
     win.on("enter-full-screen", () => {
       updateViewBounds();
-      sendFullScreen();
+      // Windows and Linux emit this before the page's `enter-html-full-screen`
+      // (html-fullscreen.js), so a video's claim, and with it `pageRaised`, is
+      // only readable on the next turn. macOS emits it after, and its layout
+      // wants the state at once.
+      if (IS_MAC) sendFullScreen();
+      else setImmediate(sendFullScreen);
       scheduleFullscreenSettle();
     });
     win.on("leave-full-screen", () => {
@@ -398,9 +480,9 @@ function createWindowLifecycle(options) {
       scheduleFullscreenSettle();
     });
 
-    // DOM fullscreen is separate from native window fullscreen. Bridge it so a
-    // video can grow the BaseWindow, and retain provenance so persistence never
-    // mistakes a video-raised transition for the user's launch preference.
+    // Electron raises the BaseWindow when a page element goes DOM-fullscreen.
+    // Retain who raised it, so persistence never mistakes a video-raised
+    // transition for the user's launch preference.
     win._mcHtmlFullScreen = attachHtmlFullScreen({
       win,
       webContents: view.webContents,
@@ -472,7 +554,6 @@ function createWindowLifecycle(options) {
       applyTitle();
     };
     win._mcGetCustomName = () => customName;
-    win._mcBackendUrl = windowBackendUrl;
     // The dashboard SPA is a capture surface (the chat composer's snip and the
     // web-preview crop). Registered against the gateway origin THIS window was
     // opened on, so a secondary window pointed at a remote gateway is bound to
@@ -485,6 +566,7 @@ function createWindowLifecycle(options) {
       WebContentsView,
       shell,
       partition: BROWSER_PARTITION,
+      log: glog,
     });
 
     // The dashboard's own webContents, so the link block also gets the origin --
@@ -569,6 +651,8 @@ function createWindowLifecycle(options) {
     win.on("focus", () => {
       for (const entry of browserPanels.values()) entry.manager.reclaimFocus();
     });
+    // After the browser panels' hand-back above, so a focus line shows where it left focus.
+    attachWindowFocusLog(win, view, { window: win === mainWindow ? "main" : "connection", log: glog });
 
     // Same-origin windows remain in-app. Cross-origin web URLs and the audited
     // custom-scheme allowlist go to the OS; every other target fails closed.
@@ -600,24 +684,45 @@ function createWindowLifecycle(options) {
       getAppOrigin: () => windowBackendUrl,
       log: glog,
     });
+    // Only a window opened on a blob: (a widget's "Open in new tab") may load
+    // one; a window opened on a route runs the dashboard and keeps the strict guard.
+    const blobPopoutNavigationGuard = createNavigationGuard({
+      getAppOrigin: () => windowBackendUrl,
+      allowOwnBlob: true,
+      log: glog,
+    });
     const redirectGuard = createRedirectGuard({
       getAppOrigin: () => windowBackendUrl,
       log: glog,
     });
-    const armWindowOpen = (contents) => {
+    const armWindowOpen = (contents, guard) => {
       contents.setWindowOpenHandler(windowOpenHandler);
-      contents.on("will-navigate", navigationGuard);
+      contents.on("will-navigate", guard);
       contents.on("will-redirect", redirectGuard);
-      contents.on("did-create-window", (child) => armWindowOpen(child.webContents));
+      contents.on("did-create-window", (child, details) => {
+        const openedOnBlob = typeof details?.url === "string" && details.url.startsWith("blob:");
+        armWindowOpen(child.webContents, openedOnBlob ? blobPopoutNavigationGuard : navigationGuard);
+      });
     };
-    armWindowOpen(view.webContents);
+    armWindowOpen(view.webContents, navigationGuard);
+    // The token prompt hands a pasted token over by navigating to the dashboard
+    // with it in the address; sign in the way the shell's own loads do instead.
+    // Every other navigation is left to the guard, whose allow test this repeats.
+    view.webContents.on("will-navigate", (event, url) => {
+      if (fileShellPageBasename(view.webContents.getURL()) !== "token-prompt.html") return;
+      if (classifyNavigation(url, windowBackendUrl) !== "allow") return;
+      const token = new URL(url).searchParams.get("token");
+      if (!token) return;
+      event.preventDefault();
+      const target = dashboardUrlFor(windowBackendUrl, dashboardRetryPath(url, windowBackendUrl));
+      void loadDashboardWithToken(view.webContents, target, token);
+    });
 
-    // Do not leak the dashboard URL/token as a Referer to resources it embeds.
+    // Do not leak the dashboard URL/token as a Referer (dashboardRequestHeaders).
     // This listener remains attached at the same per-window setup point; moving
     // it to a one-time global policy would be a behavior change.
     view.webContents.session.webRequest.onBeforeSendHeaders((details, callback) => {
-      delete details.requestHeaders.Referer;
-      callback({ requestHeaders: details.requestHeaders });
+      callback({ requestHeaders: dashboardRequestHeaders(details) });
     });
 
     // Give renderer-triggered downloads (e.g. the Portability "Download Export
@@ -696,6 +801,8 @@ function createWindowLifecycle(options) {
       })),
       defaults: { width: 1280, height: 860 },
       minSize: { width: 550, height: 600 },
+      // Only macOS shows a way out of fullscreen (window-state.js explains).
+      restoreFullScreen: IS_MAC,
     });
 
     const opts = applyDashboardChrome({
@@ -731,7 +838,11 @@ function createWindowLifecycle(options) {
     };
     mainWindow.on("resize", persistDebounced);
     mainWindow.on("move", persistDebounced);
-    mainWindow.on("enter-full-screen", persist);
+    // Entering fullscreen is persisted after the debounce, not inside the emit:
+    // whether a page or the user raised the window is only known once both of
+    // Electron's events for the raise have landed, and their order differs by
+    // platform.
+    mainWindow.on("enter-full-screen", persistDebounced);
     mainWindow.on("leave-full-screen", persist);
 
     // Journal the terminal events so a stalled transition is legible in
@@ -914,7 +1025,10 @@ function createWindowLifecycle(options) {
       log: glog,
       forceCrash: () => {
         if (mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return;
-        mainWindow.webContents.forcefullyCrashRenderer();
+        const outcome = endHungRenderer(mainWindow.webContents, {
+          underTranslation: process.platform === "darwin" && app.runningUnderARM64Translation === true,
+        });
+        if (outcome !== "force-crashed") glog(`hung renderer under Rosetta: ${outcome} by pid`);
       },
     });
     mainWindow.webContents.on("unresponsive", () => hangRecovery.handleUnresponsive());
@@ -964,6 +1078,7 @@ function createWindowLifecycle(options) {
             fullScreenWatch ? fullScreenWatch.exitSettlingFor() : Infinity
           ),
         });
+        closeHide.noticeOnHide(); // once per install (close-hide-notice.js)
       },
       persist: () => {
         if (saveTimer) {
@@ -973,6 +1088,7 @@ function createWindowLifecycle(options) {
         persist();
       },
     }));
+    mainWindow.on("minimize", minimizeToTray.minimizeHandler(mainWindow));
 
     return mainWindow;
   }
@@ -1029,10 +1145,14 @@ function createWindowLifecycle(options) {
     return true;
   }
 
+  const showFromTray = () => { showMainWindow({ focus: true }); }; // tray Show item and icon click
+  const closeHide = createCloseHideWiring({
+    app, Menu, Notification: electron.Notification, store, platform, log: glog, stopsGatewayOnQuit,
+    getMainWindow: () => mainWindow, getTray: () => tray, showMainWindow, onShow: showFromTray, onQuit: requestQuit,
+    onNewConnection: () => openNewConnectionWindow(), onOpenConfig: () => openPathHardened(shell, store.path),
+  });
+
   function createTray() {
-    const showFromTray = () => {
-      showMainWindow({ focus: true });
-    };
     const nightly = identityFamily(app.getVersion()) === "nightly";
     const iconFile = nightly && fs.existsSync(path.join(__dirname, "icon-nightly.png"))
       ? "icon-nightly.png"
@@ -1054,15 +1174,7 @@ function createWindowLifecycle(options) {
     }
     tray = new Tray(icon);
     tray.setToolTip(app.name);
-    tray.setContextMenu(Menu.buildFromTemplate([
-      { label: `Show ${app.name}`, click: showFromTray },
-      { type: "separator" },
-      { label: "New Connection Window…", click: () => openNewConnectionWindow() },
-      { type: "separator" },
-      { label: "Open Config File", click: () => openPathHardened(shell, store.path) },
-      { type: "separator" },
-      { label: "Quit", click: requestQuit },
-    ]));
+    closeHide.refreshTrayMenu();
     tray.on("click", showFromTray);
     return tray;
   }
@@ -1094,6 +1206,9 @@ function createWindowLifecycle(options) {
     return state;
   }
 
+  // Minimize to tray needs a tray to bring the window back (minimize-to-tray.js).
+  const minimizeToTray = createMinimizeToTray({ store, platform, trayShown: () => tray !== null, log: glog });
+
   async function promptRemoteHost() {
     const focused = BaseWindow.getFocusedWindow() || mainWindow;
     if (!focused || focused.isDestroyed() || !focused._mcBackendUrl) return;
@@ -1110,12 +1225,12 @@ function createWindowLifecycle(options) {
     const currentBin = config?.binPath || DEFAULT_REMOTE_BIN;
     const currentRemotePort = config?.remotePort || "";
     const currentRemotePath = config?.remotePath || "";
-    const currentManageTunnel = config?.manageTunnel === true;
     // The app keeps a tunnel only for the port it launched on, so this form
     // offers the option there alone; for any other tab it carries the stored
     // choice over unchanged.
     const isLaunchPort = String(focusedPort) === String(port);
     const offerTunnel = isLaunchPort && !IS_WINDOWS;
+    const currentManageTunnel = remoteCrewDraft(config || {}, { tunnelByDefault: offerTunnel }).manageTunnel;
 
     const css = await getModalCSS();
     const esc = (value) => value
@@ -1163,7 +1278,8 @@ function createWindowLifecycle(options) {
           window.close();
         }
         document.addEventListener('keydown', event => {
-          if (event.key === 'Enter') save();
+          // Enter on a focused button is that button's own press: Cancel must not save.
+          if (event.key === 'Enter' && !(event.target instanceof HTMLButtonElement)) save();
           if (event.key === 'Escape') window.close();
         });
       </script>
@@ -1338,6 +1454,7 @@ function createWindowLifecycle(options) {
       connWin.setMenuBarVisibility(false);
     }
     setupWindowContents(connWin, connectionBackendUrl);
+    relaunchWindows.track(connWin, connectionPort);
 
     // initialPath can carry a one-shot intent (/chat?new=1). The retry target
     // must follow the URL that actually failed before token retry runs, or a 403
@@ -1349,8 +1466,8 @@ function createWindowLifecycle(options) {
         ({ token: tokenValue } = await fetchRemoteToken(connectionPort));
       }
       if (tokenValue && !connWin.isDestroyed()) {
-        const target = new URL(retryTarget || "", connectionBackendUrl);
-        await loadDashboardWithToken(connWin.webContents, target.toString(), tokenValue);
+        const target = dashboardUrlFor(connectionBackendUrl, retryTarget);
+        await loadDashboardWithToken(connWin.webContents, target, tokenValue);
       }
     });
     connWin.webContents.on("did-navigate", (_event, url, httpCode) => {
@@ -1390,6 +1507,19 @@ function createWindowLifecycle(options) {
       );
       await connectWindow(connWin, connectionBackendUrl);
     });
+  }
+
+  // A relaunch brings back each connection window the last run kept open, on
+  // its own gateway port, at the dashboard root: a New Session Window's
+  // one-shot /chat?new=1 is not replayed.
+  function restoreConnectionWindows() {
+    for (const connectionPort of relaunchWindows.takeRemembered()) {
+      const connectionBackendUrl = `http://localhost:${connectionPort}`;
+      const connWin = createConnectionWindow(connectionBackendUrl, connectionPort);
+      Promise.resolve(connectWindow(connWin, connectionBackendUrl)).catch((error) => {
+        glog(`relaunch: connection window on :${connectionPort} failed to connect: ${error && error.message}`);
+      });
+    }
   }
 
   function renameCurrentWindow() {
@@ -1473,17 +1603,38 @@ function createWindowLifecycle(options) {
     };
   }
 
+  function pickFontSize(px) {
+    const chosen = setFontSize(px);
+    try {
+      const tier = TEXT_SIZE_TIERS.find((candidate) => candidate.px === chosen);
+      const menu = Menu.getApplicationMenu();
+      const item = tier && menu && menu.getMenuItemById(tier.id);
+      // Only the chosen item. Writing `checked = false` over the siblings
+      // fights Electron's own radio-group handling, and the symptom was the
+      // menu showing the last tier whatever the user picked.
+      if (item) item.checked = true;
+    } catch {
+      // Menu is mid-rebuild; the next build seeds checked from the store.
+    }
+  }
+
   function buildApplicationMenu() {
     appMenu = Menu.buildFromTemplate(buildMenuTemplate({
       isMac: IS_MAC,
       appName: app.name,
       openSettings: () => openSettingsPage(),
       openAbout: () => openSettingsPage("about"),
+      // A relay Crew tab in front takes Reload, as its own window did,
+      // instead of the dashboard reloading and closing every tab.
       reload: () => {
+        const pane = shownRelayPane(BaseWindow.getFocusedWindow());
+        if (pane) { pane.menuReload({ ignoreCache: false }); return; }
         const wc = focusedDashboardWebContents();
         if (wc) wc.reload();
       },
       forceReload: () => {
+        const pane = shownRelayPane(BaseWindow.getFocusedWindow());
+        if (pane) { pane.menuReload({ ignoreCache: true }); return; }
         const wc = focusedDashboardWebContents();
         if (wc) wc.reloadIgnoringCache();
       },
@@ -1498,6 +1649,8 @@ function createWindowLifecycle(options) {
       zoomOut: zoomMenuItem((wc) => {
         wc.setZoomFactor(stepZoomFactor(wc.getZoomFactor(), -1));
       }),
+      currentFontSize: getFontSize(),
+      setFontSize: pickFontSize,
       alwaysOnTop: !!(store.get("windowState") || {}).alwaysOnTop,
       toggleAlwaysOnTop,
       toggleFocusMode: () => {
@@ -1516,28 +1669,46 @@ function createWindowLifecycle(options) {
     return appMenu;
   }
 
-  function menuItems(sender, id) {
-    if (!IS_WINDOWS || !WINDOWS_TITLEBAR_MENU_IDS.has(id)) return [];
+  // senderIsLocal is threaded down from the ipc-registrar boundary the same
+  // way it reaches `executeMenu` — computed once via `assertLocalDashboard`
+  // and cached per WebContents, then handed here. `serializeMenuItems`
+  // marks LOCAL_ONLY leaves `enabled: false` for a remote sender so a
+  // connection window paints a greyed row rather than an enabled one that
+  // silently no-ops when clicked. Strict `=== true` matches the fail-closed
+  // rule executeMenuItem uses.
+  function menuItems(sender, id, senderIsLocal) {
+    if (!(IS_WINDOWS || LINUX_FRAMELESS) || !WINDOWS_TITLEBAR_MENU_IDS.has(id)) return [];
     const menu = appMenu || Menu.getApplicationMenu();
     const item = menu && menu.getMenuItemById(id);
     const win = windowForWebContents(sender);
     if (!item || !item.submenu || !win || win.isDestroyed()) return [];
-    return serializeMenuItems(item.submenu);
+    return serializeMenuItems(item, senderIsLocal === true);
   }
 
-  function executeMenu(sender, id, index) {
+  // Returns whether the click DISPATCHED. `app-menu:execute` answers the
+  // renderer with it, and the renderer refetches its rows on a `false` — so a
+  // bare `return` here (reporting `undefined` for a guard refusal) would
+  // silently become "dispatched" at the strict check on the IPC boundary. Every
+  // exit says so explicitly.
+  function executeMenu(sender, id, index, senderIsLocal) {
     if (
-      !IS_WINDOWS
+      !(IS_WINDOWS || LINUX_FRAMELESS)
       || !WINDOWS_TITLEBAR_MENU_IDS.has(id)
       || !Number.isInteger(index)
-    ) return;
+    ) return false;
     const menu = appMenu || Menu.getApplicationMenu();
     const topLevelItem = menu && menu.getMenuItemById(id);
     const win = windowForWebContents(sender);
-    if (!win || win.isDestroyed()) return;
+    if (!win || win.isDestroyed()) return false;
     // sender is the focused dashboard WebContents: titlebar menu interaction
     // itself gives it focus, which is what Electron role items expect.
-    executeMenuItem(topLevelItem, index, win, sender);
+    //
+    // `senderIsLocal` is computed once at the IPC boundary in
+    // ipc-registrar.js via `assertLocalDashboard` (origin + local-gateway +
+    // primary-port-owner). Forwarded here with strict `=== true` so any
+    // non-boolean (undefined from a caller that forgot the arg, a truthy
+    // proxy, a stringy value) drops to the LOCAL_ONLY refusal branch.
+    return executeMenuItem(topLevelItem, index, win, sender, senderIsLocal === true);
   }
 
   function setDevMode(enabled) {
@@ -1737,6 +1908,10 @@ function createWindowLifecycle(options) {
   return {
     createMainWindow: createWindow,
     createConnectionWindow,
+    connectionWindows: {
+      rememberOnQuit: relaunchWindows.rememberOnQuit,
+      restore: restoreConnectionWindows,
+    },
     openNewSessionWindow,
     openNewConnectionWindow,
     promptRemoteHost,
@@ -1750,10 +1925,12 @@ function createWindowLifecycle(options) {
       set: setCloseActionAndLog,
     },
     syncTray,
+    refreshTrayMenu: closeHide.refreshTrayMenu, closeHideNavigation: closeHide.navigation,
     trayIcon: {
       get: () => getTrayIcon(store, { isMac: IS_MAC }),
       set: setTrayIconAndLog,
     },
+    minimizeToTray: { get: minimizeToTray.get, set: minimizeToTray.set },
     getSummonWindow,
     focusedDashboardWindow,
     focusedDashboardWebContents,
@@ -1815,4 +1992,5 @@ module.exports = {
   HEADER_CSS_PX,
   WINDOWS_TITLEBAR_MENU_IDS,
   createWindowLifecycle,
+  dashboardRequestHeaders,
 };

@@ -43,14 +43,14 @@ def test_declared_capabilities_match_the_directions_actually_implemented():
     channel-plugin RFC, eventually by the agent's own tool surface), so it is
     wrong in BOTH directions: claiming a capability the transport lacks, and
     denying one it has. Inbound landed (``weixin/media.py`` CDN download +
-    AES-128-ECB decrypt, fed through ``weixin/attachments.py``); outbound still
-    carries text only, because the ``getuploadurl`` + encrypted CDN PUT half is
-    unimplemented. Flip ``files_outbound`` in the change that lands it.
+    AES-128-ECB decrypt, fed through ``weixin/attachments.py``); outbound, the
+    renderer uploads an inline image reference as a picture
+    (``weixin/media_upload.py``).
     """
     from kiro_crew.weixin.transport import WEIXIN_CAPABILITIES
 
     assert WEIXIN_CAPABILITIES.files_inbound is True
-    assert WEIXIN_CAPABILITIES.files_outbound is False
+    assert WEIXIN_CAPABILITIES.files_outbound is True
 
 
 def test_headers_carry_required_ilink_fields():
@@ -166,6 +166,35 @@ def test_normalize_markdown_preserves_blank_lines_inside_fences():
     assert normalize_markdown(src).count("\n\n\n") == 1
 
 
+_BLANKS_IN_FENCE = {
+    "tilde": "~~~py\ndef a():\n    pass\n\n\ndef b():\n    pass\n~~~",
+    "four-backtick": "````md\n```py\nx = 1\n```\n\n\nafter the inner fence\n````",
+    "four-backtick-plain": "````\nline one\n\n\n\nline two\n````",
+}
+
+
+@pytest.mark.parametrize("text", _BLANKS_IN_FENCE.values(), ids=list(_BLANKS_IN_FENCE))
+def test_a_tilde_or_longer_fence_keeps_its_blank_lines(text):
+    assert normalize_markdown(text) == text
+    assert render_chunks(text) == [text]
+
+
+def test_a_fence_indented_under_a_list_item_still_keeps_its_blank_lines():
+    text = "1. Run it:\n\n    ```py\n    a = 1\n\n\n    b = 2\n    ```"
+    assert normalize_markdown(text) == text
+    assert render_chunks(text) == [text]
+
+
+def test_a_shorter_or_other_run_does_not_close_a_fence():
+    text = "~~~\n```\n\n\n~~\nx\n~~~\n\n\n\nafter"
+    assert normalize_markdown(text) == "~~~\n```\n\n\n~~\nx\n~~~\n\nafter"
+
+
+def test_split_markdown_blocks_keeps_a_tilde_fence_as_one_block():
+    blocks = split_markdown_blocks("intro\n\n~~~\na=1\n\n\nb=2\n~~~\n\nouttro")
+    assert blocks == ["intro", "~~~\na=1\n\n\nb=2\n~~~", "outtro"]
+
+
 def test_split_markdown_blocks_keeps_a_fence_as_one_block():
     blocks = split_markdown_blocks("intro\n\n```py\na=1\n\nb=2\n```\n\nouttro")
     assert blocks[0] == "intro"
@@ -175,7 +204,7 @@ def test_split_markdown_blocks_keeps_a_fence_as_one_block():
 
 
 def test_render_chunks_keeps_short_multiline_replies_as_one_message():
-    # Regression: multi-paragraph replies must NOT fan out into many bubbles.
+    # Multi-paragraph replies must NOT fan out into many bubbles.
     out = render_chunks("line one\n\nline two\n\nline three")
     assert len(out) == 1
 
@@ -595,6 +624,46 @@ def test_poll_loop_backs_off_on_ret_keyed_session_expiry(tmp_path, monkeypatch):
     t._running = True
     asyncio.run(t._poll_loop())
     assert sleeps == [600]  # the long session-expiry pause, not a spin
+
+
+def test_an_expired_session_flips_the_badge_off_once_and_back_on_after_login(tmp_path, monkeypatch):
+    """Inbound is dead while iLink answers -14, so the badge must not say connected.
+
+    It flips off once for the whole streak, not on every 10-minute retry, and
+    back on with the first poll that answers without an error. A client-side
+    timeout is no answer, so it leaves the badge off.
+    """
+    t, client, _ = _make(tmp_path)
+    states: list[tuple[bool, str]] = []
+    polls: list[int] = []
+    t.on_state_change = lambda connected, error: (
+        states.append((connected, error)),
+        polls.append(len(polls_done)),
+    )
+    polls_done: list[int] = []
+    replies = [{"ret": -14}, {"ret": -14}, {"ret": 0, "msgs": [], "_timed_out": True}, {"msgs": []}]
+
+    async def fake_sleep(_d):
+        return None
+
+    async def poll(_buf):
+        polls_done.append(1)
+        if not replies:
+            t._running = False
+            return {"msgs": []}
+        return replies.pop(0)
+
+    client.get_updates = poll  # type: ignore[assignment]
+    monkeypatch.setattr(
+        "kiro_crew.weixin.transport.asyncio.sleep", fake_sleep
+    )  # flake-ok: skips the 600s backoff
+    t._running = True
+    asyncio.run(t._poll_forever())
+    assert [c for c, _ in states] == [False, True]
+    assert "session expired" in states[0][1]
+    assert states[1] == (True, "")
+    # Off on the first -14; back on only with the fourth poll, not the timeout.
+    assert polls == [1, 4]
 
 
 def test_poll_loop_backs_off_on_ret_keyed_rate_limit(tmp_path, monkeypatch):

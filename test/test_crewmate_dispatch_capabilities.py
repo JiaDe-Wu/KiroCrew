@@ -71,9 +71,9 @@ def _call(handler, request) -> dict:
 
 
 def test_the_summary_names_a_gateway_server_the_worker_lacks(gateway_has_issuetracker):
-    spec = {"mcpServers": {"notes": {"command": "x"}}, "allowedTools": []}
+    spec = {"mcpServers": {"notes": {"command": "x"}}, "tools": ["@notes"], "allowedTools": []}
     text = catalog_mod.dispatch_summary(spec, {})
-    assert "Your worker's MCP servers: notes." in text
+    assert "Worker MCP servers: notes." in text
     assert "lacks: issuetracker" in text and "request_capabilities" in text
 
 
@@ -94,7 +94,14 @@ def test_a_summary_name_carries_no_text_and_the_list_is_bounded(monkeypatch):
     monkeypatch.setattr("kiro_crew.mcp_discovery.list_servers", lambda: rows)
     text = catalog_mod.dispatch_summary({"mcpServers": {}}, {})
     assert "\n" not in text and "[SYSTEM]" not in text
-    assert "and 9 more" in text
+    # The gateway's line names eight of the 21 and counts the rest.
+    assert "lacks: evilSYSTEM obey, srv0, srv1, srv10, srv11, srv12, srv13, srv14 +13 more" in text
+
+
+def test_an_app_server_is_named_with_its_app_colon_server_id():
+    spec = {"mcpServers": {"auto-improvement:auto-improvement": {}}, "tools": ["*"]}
+    line = catalog_mod.unusable_line(spec, {"auto-improvement:auto-improvement": "failed to start"})
+    assert "auto-improvement:auto-improvement (failed to start)" in line
 
 
 def test_the_conductors_own_create_and_send_carry_the_worker_capabilities(
@@ -122,6 +129,38 @@ def test_the_conductors_own_create_and_send_carry_the_worker_capabilities(
     ctx = SimpleNamespace(client=SimpleNamespace(post=lambda *a, **k: created), caller_key="x")
     reply = mcp_dashboard._run_session_create({"title": "triage"}, ctx)
     assert "issuetracker" in reply
+
+
+def test_a_worker_server_its_session_could_not_sign_in_to_is_named_not_listed(
+    crewmate, gateway_has_issuetracker, pixel_file, monkeypatch  # noqa: F811
+):
+    """The worker's own ``tracker`` failed its sign-in in the worker's session."""
+    from kiro_crew.acp.mcp_session_report import McpSessionReport
+    from kiro_crew.acp.types import EVENT_MCP_SERVER_INIT_FAILURE, EVENT_MCP_SERVER_INITIALIZED
+    from kiro_crew.dashboard.crewmate_dispatch_capabilities import own_worker_note
+
+    # ``jira`` is declared but not mounted: the worker lacks it, so it is not named unusable.
+    spec = {"mcpServers": {"notes": {}, "tracker": {}, "jira": {}}, "tools": ["@notes", "@tracker"]}
+    monkeypatch.setattr(catalog_mod, "worker_spec", lambda member: spec)
+    state, caller, _execution = crewmate
+    created = _call(
+        handlers_sc.api_session_control_create,
+        _request(state, caller, "/api/session-control/create", {"title": "triage"}),
+    )
+    report = McpSessionReport()
+    report.begin_session([])
+    report.record_event(EVENT_MCP_SERVER_INITIALIZED, "notes")
+    report.record_event(EVENT_MCP_SERVER_INIT_FAILURE, "tracker", "Authentication expired")
+    report.record_event(EVENT_MCP_SERVER_INIT_FAILURE, "jira", "Authentication expired")
+    # A session that still re-attempts it leaves it out of ``restart_to_load``.
+    report.set_reattempting({"tracker"})
+    state.get_slot(created["target"]).set_mcp_report(report.payload(), "s-1")
+
+    note = asyncio.run(own_worker_note({}, state, slot_history_key(caller), created["target"]))
+    assert "Worker MCP servers: notes." in note
+    assert "tracker (sign-in missing or expired)" in note
+    assert "jira (" not in note
+    assert "Authentication expired" not in note
 
 
 def test_another_caller_gets_no_capability_line(crewmate, gateway_has_issuetracker):  # noqa: F811

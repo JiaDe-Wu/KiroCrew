@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { screen, fireEvent, waitFor, act } from '@testing-library/react'
 import { renderWithProviders, createTestStore } from './helpers'
 import ToolCallLine from '../pages/chat/ToolCallLine'
-import { resolveByApprovalId, sseToolResult } from '../store/chatSlice'
+import { resolveApprovalRow, sseToolResult } from '../store/chatSlice'
 import type { RootState } from '../store'
 import type { ChatMessage } from '../types'
 import { __resetPathKindCache } from '../hooks/usePathKind'
@@ -354,7 +354,7 @@ describe('ToolCallLine inline expansion', () => {
     renderWithProviders(<ToolCallLine message={msg} running={false} />, { store })
     fireEvent.click(screen.getByRole('button', { name: /Show details/i }))
     expect(screen.getByText('echo hello')).toBeTruthy()
-    expect(screen.queryByText('Details unavailable for historical tool calls.')).toBeNull()
+    expect(screen.queryByText("This earlier call's details weren't saved. Ask in the chat what it did.")).toBeNull()
   })
 
   it('shows the historical-message hint when the pill already shows the only detail', () => {
@@ -366,7 +366,7 @@ describe('ToolCallLine inline expansion', () => {
     })
     renderWithProviders(<ToolCallLine message={msg} running={false} />, { store })
     fireEvent.click(screen.getByRole('button', { name: /Show details/i }))
-    expect(screen.getByText('Details unavailable for historical tool calls.')).toBeTruthy()
+    expect(screen.getByText("This earlier call's details weren't saved. Ask in the chat what it did.")).toBeTruthy()
   })
 
   it('falls back to message meta purpose for historical tool calls (raw-label mode)', () => {
@@ -460,7 +460,7 @@ describe('ToolCallLine inline expansion', () => {
     const msg = toolMsg()
     const pendingPerm: ChatMessage = {
       role: 'permission', content: 'Approve?', cls: '',
-      meta: { tool_call_id: 'tc_1', approval_id: 'app-1' },
+      meta: { tool_call_id: 'tc_1', approval_id: 'app-1', mid: 'm-app-1' },
     }
     const store = createTestStore({
       chat: {
@@ -475,7 +475,7 @@ describe('ToolCallLine inline expansion', () => {
     let btn = screen.getByRole('button', { name: /Awaiting approval/i })
     expect(btn.getAttribute('aria-expanded')).toBe('true')
     // Approval resolves through the proper redux action so the selector picks it up
-    act(() => { store.dispatch(resolveByApprovalId({ id: 'app-1', slot: 'A', decision: 'approved' })) })
+    act(() => { store.dispatch(resolveApprovalRow({ target: { origin: 'native', id: 'app-1', slot: 'A', mid: 'm-app-1' }, decision: 'approved' })) })
     rerender(<ToolCallLine message={msg} running={true} />)
     // Auto-collapse on resolve is rAF-deferred — wait for the next frame to flush.
     await waitFor(() => {

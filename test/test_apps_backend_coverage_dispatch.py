@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -26,6 +27,7 @@ from apps_backend_coverage_helpers import (
 )
 
 import kiro_crew.apps.backend as bmod
+from conftest import requires_symlinks
 from kiro_crew.testing.wait import wait_until
 
 # Node / npm binary resolution
@@ -365,7 +367,7 @@ class TestInterpreterResolution:
         with mock.patch.object(imod, "_venv_is_usable", return_value=True):
             assert imod.resolve_app_python(tmp_path) != _sys.executable
 
-    @pytest.mark.skipif(sys.platform == "win32", reason="dangling-symlink semantics are POSIX-only")
+    @requires_symlinks
     def test_a_dangling_requirements_symlink_surfaces_as_a_failure(self, spawn_root: Any) -> None:
         """is_file() answers False for a DANGLING requirements.txt link the
         same as for absence - but a present-yet-unreadable entry must NOT be
@@ -506,6 +508,29 @@ class TestNodeDispatch:
         assert seen["argv"][0] == "/usr/bin/node"
         assert seen["kwargs"]["env"]["NODE_ENV"] == "production"
         assert runs == [["/usr/bin/npm", "install", "--production", "--no-audit", "--no-fund"]]
+
+    def test_an_off_path_npm_reaches_the_backends_node(
+        self, spawn_root: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """npm starts with ``#!/usr/bin/env node``, so with no node on the
+        gateway's PATH the npm child needs the backend's node directory on its own,
+        even when npm sits elsewhere (a user-level npm prefix)."""
+        (spawn_root / "server.js").write_text("// noop\n")
+        (spawn_root / "package.json").write_text(json.dumps({"name": "x"}))
+        monkeypatch.setenv("PATH", "/usr/bin")
+        monkeypatch.setattr(bmod, "_find_node_binary", lambda: "/opt/homebrew/bin/node")
+        monkeypatch.setattr(bmod, "_find_npm_binary", lambda: "/home/u/.npm-packages/bin/npm")
+        child_paths: list[str] = []
+
+        def _run(_argv: Any, **kwargs: Any) -> Any:
+            child_paths.append(kwargs["env"]["PATH"])
+            return SimpleNamespace(returncode=0)
+
+        monkeypatch.setattr(bmod, "run_limited", _run)
+        _capture_popen(monkeypatch)
+        with pytest.raises(_StopSpawn):
+            bmod._start_app_backend_body("nodeapp4", _manifest("server.js"))
+        assert child_paths == [os.pathsep.join(["/usr/bin", "/opt/homebrew/bin"])]
 
     def test_npm_install_is_skipped_when_node_modules_is_present(
         self, spawn_root: Any, monkeypatch: pytest.MonkeyPatch
@@ -751,7 +776,10 @@ class TestSpawnEnvironment:
         """minimal_env() strips these, so the explicit forwards are the contract."""
 
         (spawn_root / "server.py").write_text("x = 1\n")
-        (spawn_root / ".app_secret").write_text("  s3cr3t  \n")
+        monkeypatch.setattr(
+            "kiro_crew.dashboard.token_auth.replace_legacy_app_secret",
+            lambda name: "s3cr3t" if name == "envapp" else "",
+        )
         monkeypatch.setenv("KIROCREW_PROJECT_DIR", "/checkout")
         monkeypatch.setenv("KIROCREW_EDITION_DIR", "/edition")
         monkeypatch.setenv("KIROCREW_DEVFLEET_REPO", "/opt/kirocrew")

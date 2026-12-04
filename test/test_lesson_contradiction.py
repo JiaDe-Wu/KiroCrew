@@ -26,6 +26,7 @@ from kiro_crew.providers.base import (
     EVENT_TEXT_CHUNK,
     EVENT_TOOL_CALL,
 )
+from kiro_crew.testing.synthetic_credentials import github_classic
 from kiro_crew.vector_memory import (
     _LESSON_NEGATIVE_SEP,
     LessonWriteOutcome,
@@ -35,6 +36,9 @@ from kiro_crew.vector_memory import (
     _lesson_slug,
     _split_stored,
 )
+
+#: A GitHub token: a bare 40-character run is no credential by itself.
+_TOKEN = github_classic(seed=61)
 
 #: These tests start background helper turns, which are skipped while the host's
 #: memory posture is critical (see ``ample_host_free_memory``).
@@ -343,7 +347,8 @@ class TestResolveAndSupersede:
             old_rule = {"rule": "Use X format", "category": "tool"}
             new_rule = {"rule": "Do NOT use X format", "category": "tool"}
             for key, value in (("lesson.old", old_rule), ("lesson.new", new_rule)):
-                await asyncio.to_thread(vs.set_semantic, key, value, 1.0, "user_explicit")
+                # A person-saved row is never swept, so seed extracted findings.
+                await asyncio.to_thread(vs.set_semantic, key, value, 1.0, "consolidation")
             state = MagicMock()
             session = _FakeBgSession("CONTRADICTORY")
             state.sessions.get_bg_session = AsyncMock(return_value=session)
@@ -375,22 +380,28 @@ class TestResolveAndSupersede:
         try:
             await asyncio.to_thread(
                 vs.set_semantic, "lesson.old", {"rule": "Use X", "category": "tool"},
-                1.0, "user_explicit",
+                1.0, "consolidation",
             )
             # COMPARE-AND-DELETE: the body read at write time rides along, so a row
             # replaced while the verdict ran is not tombstoned by key alone.
             seen_body = (await asyncio.to_thread(vs.get_lessons))[0]["value_json"]
             candidates = [{"key": "lesson.old", "rule": "Use X", "similarity": 0.6}]
-            with patch(
-                "kiro_crew.dashboard.handlers.cron._resolve_contradictions",
-                new=AsyncMock(return_value=[("lesson.old", seen_body)]),
-            ), patch("kiro_crew.dashboard.handlers.cron._sel"):
+            with (
+                patch(
+                    "kiro_crew.dashboard.handlers.cron._resolve_contradictions",
+                    new=AsyncMock(return_value=[("lesson.old", seen_body)]),
+                ),
+                patch("kiro_crew.dashboard.handlers.cron._sel"),
+            ):
                 await _resolve_and_supersede(
                     MagicMock(), "dashboard:ui", "Do NOT use X", candidates, vs
                 )
             assert await asyncio.to_thread(vs.get_semantic, "lesson.old") is None
         finally:
             await asyncio.to_thread(vs.close)
+
+    # The sweep's dashboard frames and its person-saved re-check live in
+    # test_lesson_sweep_delete.py (file line cap).
 
     async def test_swallows_exceptions(self, caplog):
         """A failed sweep must not propagate — the lesson is already persisted."""
@@ -399,10 +410,13 @@ class TestResolveAndSupersede:
         state = MagicMock()
         vs = MagicMock()
         candidates = [{"key": "lesson.x", "rule": "r", "similarity": 0.5}]
-        with patch(
-            "kiro_crew.dashboard.handlers.cron._resolve_contradictions",
-            new=AsyncMock(side_effect=RuntimeError("boom")),
-        ), caplog.at_level(logging.WARNING, logger=_CRON_LOGGER):
+        with (
+            patch(
+                "kiro_crew.dashboard.handlers.cron._resolve_contradictions",
+                new=AsyncMock(side_effect=RuntimeError("boom")),
+            ),
+            caplog.at_level(logging.WARNING, logger=_CRON_LOGGER),
+        ):
             # Must not raise.
             await _resolve_and_supersede(state, "dashboard:ui", "new", candidates, vs)
         vs.delete_semantic.assert_not_called()
@@ -421,7 +435,7 @@ class TestResolveAndSupersede:
             for key in ("lesson.a", "lesson.b"):
                 await asyncio.to_thread(
                     vs.set_semantic, key, {"rule": key, "category": "tool"},
-                    1.0, "user_explicit",
+                    1.0, "consolidation",
                 )
             real_delete = vs.delete_semantic
 
@@ -432,11 +446,18 @@ class TestResolveAndSupersede:
 
             monkeypatch.setattr(vs, "delete_semantic", _delete)
             candidates = [{"key": "lesson.a", "rule": "r", "similarity": 0.6}]
-            with patch(
-                "kiro_crew.dashboard.handlers.cron._resolve_contradictions",
-                new=AsyncMock(return_value=[("lesson.a", None), ("lesson.b", None)]),
-            ), patch("kiro_crew.dashboard.handlers.cron._sel"):
-                await _resolve_and_supersede(MagicMock(), "dashboard:ui", "new", candidates, vs)
+            with (
+                patch(
+                    "kiro_crew.dashboard.handlers.cron._resolve_contradictions",
+                    new=AsyncMock(
+                        return_value=[("lesson.a", None), ("lesson.b", None)]
+                    ),
+                ),
+                patch("kiro_crew.dashboard.handlers.cron._sel"),
+            ):
+                await _resolve_and_supersede(
+                    MagicMock(), "dashboard:ui", "new", candidates, vs
+                )
             # The second key is still retired despite the first raising.
             assert await asyncio.to_thread(vs.get_semantic, "lesson.b") is None
             assert await asyncio.to_thread(vs.get_semantic, "lesson.a") is not None
@@ -460,7 +481,7 @@ class TestResolveAndSupersede:
             key = "lesson.retiered"
             # What the sweep SAW at write time: an ordinary finding.
             snapshot = {"rule": "flush the widget cache", "category": "knowledge"}
-            await asyncio.to_thread(vs.set_semantic, key, snapshot, 1.0, "user_explicit")
+            await asyncio.to_thread(vs.set_semantic, key, snapshot, 1.0, "consolidation")
             seen_body = (await asyncio.to_thread(vs.get_lessons))[0]["value_json"]
 
             # What is under that key by the time the verdict lands: the same rule,
@@ -470,14 +491,19 @@ class TestResolveAndSupersede:
                 key,
                 {"rule": "flush the widget cache", "category": "knowledge", "applies": "always"},
                 1.0,
-                "user_explicit",
+                "consolidation",
             )
 
-            with patch(
-                "kiro_crew.dashboard.handlers.cron._resolve_contradictions",
-                new=AsyncMock(return_value=[(key, seen_body)]),
-            ), patch("kiro_crew.dashboard.handlers.cron._sel"):
-                await _resolve_and_supersede(MagicMock(), "dashboard:ui", "new rule", [], vs)
+            with (
+                patch(
+                    "kiro_crew.dashboard.handlers.cron._resolve_contradictions",
+                    new=AsyncMock(return_value=[(key, seen_body)]),
+                ),
+                patch("kiro_crew.dashboard.handlers.cron._sel"),
+            ):
+                await _resolve_and_supersede(
+                    MagicMock(), "dashboard:ui", "new rule", [], vs
+                )
 
             survivor = await asyncio.to_thread(vs.get_semantic, key)
             assert survivor is not None, "the re-authored standing rule was tombstoned"
@@ -526,10 +552,12 @@ class TestApiLessonsCreateSchedulesSweep:
             else LessonWriteResult(LessonWriteOutcome.REFUSED, "injection_blocked")
         )
         sweep = AsyncMock()
-        with patch.object(cron, "_get_memory", return_value=MagicMock(vector_store=vs)), \
-             patch.object(cron, "_is_restricted_session", return_value=False), \
-             patch.object(cron, "_sel"), \
-             patch.object(cron, "_resolve_and_supersede", new=sweep):
+        with (
+            patch.object(cron, "_get_memory", return_value=MagicMock(vector_store=vs)),
+            patch.object(cron, "_is_restricted_session", return_value=False),
+            patch.object(cron, "_sel"),
+            patch.object(cron, "_resolve_and_supersede", new=sweep),
+        ):
             resp = await cron.api_lessons_create(
                 self._request(state, submitted_applies=submitted_applies)
             )
@@ -552,10 +580,30 @@ class TestApiLessonsCreateSchedulesSweep:
                     "rule": "r",
                     "similarity": 0.6,
                     "applies": LESSON_APPLIES_ON_TOPIC,
+                    "source": "consolidation",
                 }
             ]
         )
         assert len(tasks) == 1
+
+    @pytest.mark.parametrize("source", ["user_explicit", None, "", 7])
+    async def test_a_finding_a_person_saved_is_never_swept(self, source):
+        """A model verdict may retire an extracted finding, not one a person saved.
+
+        The sweep deletes after ``learn_add`` returned, so its caller never hears
+        of it; a row whose writer is unknown is protected the same way.
+        """
+        candidate = {
+            "key": "lesson.mine",
+            "rule": "r",
+            "similarity": 0.6,
+            "applies": LESSON_APPLIES_ON_TOPIC,
+        }
+        if source is not None:
+            candidate["source"] = source
+        tasks = await self._run([candidate])
+        assert tasks == []
+        self._sweep.assert_not_called()
 
     async def test_no_task_when_no_candidates(self):
         tasks = await self._run([])
@@ -602,6 +650,7 @@ class TestApiLessonsCreateSchedulesSweep:
             "rule": "in repo Y do Z",
             "similarity": 0.6,
             "applies": LESSON_APPLIES_ON_TOPIC,
+            "source": "consolidation",
         }
         tasks = await self._run(
             [standing, finding], submitted_applies=submitted_applies
@@ -677,10 +726,14 @@ class TestApiLessonsCreateSaturatedEmbedQueue:
             request.headers = {"X-Session-Key": "dashboard:ui"}
             attach_body(request, {"rule": self._RULE, "category": "knowledge"})
 
-            with patch.object(cron, "_get_memory", return_value=MagicMock(vector_store=vs)), \
-                 patch.object(cron, "_is_restricted_session", return_value=False), \
-                 patch.object(cron, "_sel"), \
-                 patch.object(cron, "_resolve_and_supersede", new=AsyncMock()):
+            with (
+                patch.object(
+                    cron, "_get_memory", return_value=MagicMock(vector_store=vs)
+                ),
+                patch.object(cron, "_is_restricted_session", return_value=False),
+                patch.object(cron, "_sel"),
+                patch.object(cron, "_resolve_and_supersede", new=AsyncMock()),
+            ):
                 resp = await cron.api_lessons_create(request)
 
             assert resp.status == 200
@@ -720,10 +773,14 @@ class TestApiLessonsCreateForwardsNegative:
     async def _post(self, state, vector_store):
         from kiro_crew.dashboard.handlers import cron
 
-        with patch.object(cron, "_get_memory", return_value=MagicMock(vector_store=vector_store)), \
-             patch.object(cron, "_is_restricted_session", return_value=False), \
-             patch.object(cron, "_sel"), \
-             patch.object(cron, "_resolve_and_supersede", new=AsyncMock()):
+        with (
+            patch.object(
+                cron, "_get_memory", return_value=MagicMock(vector_store=vector_store)
+            ),
+            patch.object(cron, "_is_restricted_session", return_value=False),
+            patch.object(cron, "_sel"),
+            patch.object(cron, "_resolve_and_supersede", new=AsyncMock()),
+        ):
             resp = await cron.api_lessons_create(self._request(state))
         for t in list(state._background_tasks):
             await t
@@ -796,9 +853,13 @@ class TestApiLessonsDeleteOffloadsRemove:
         body = {"rule": "pin the port"}
         attach_body(request, body)
 
-        with patch.object(cron, "_get_memory", return_value=MagicMock(vector_store=None)), \
-             patch.object(cron, "_is_restricted_session", return_value=False), \
-             patch.object(cron, "_sel"):
+        with (
+            patch.object(
+                cron, "_get_memory", return_value=MagicMock(vector_store=None)
+            ),
+            patch.object(cron, "_is_restricted_session", return_value=False),
+            patch.object(cron, "_sel"),
+        ):
             resp = await cron.api_lessons_delete(request)
 
         assert resp.status == 200
@@ -883,13 +944,19 @@ class TestSplitStored:
         return f"lesson.{_lesson_slug(rule)}"
 
     def test_bare_rule_same_case(self):
-        assert _split_stored("Pin the port", "pin the port", self._key("Pin the port")) == (
-            "Pin the port", False
+        assert _split_stored(
+            "Pin the port", "pin the port", self._key("Pin the port")
+        ) == (
+            "Pin the port",
+            False,
         )
 
     def test_bare_rule_case_variant(self):
-        assert _split_stored("PIN THE PORT", "pin the port", self._key("PIN THE PORT")) == (
-            "PIN THE PORT", False
+        assert _split_stored(
+            "PIN THE PORT", "pin the port", self._key("PIN THE PORT")
+        ) == (
+            "PIN THE PORT",
+            False,
         )
 
     def test_rule_with_clause(self):
@@ -944,8 +1011,11 @@ class TestSplitStored:
 
     def test_an_ascii_case_variant_still_matches(self):
         """The trade only costs the ß case: ordinary case variation is unaffected."""
-        assert _split_stored("PIN THE PORT", "pin the port", self._key("PIN THE PORT")) == (
-            "PIN THE PORT", False
+        assert _split_stored(
+            "PIN THE PORT", "pin the port", self._key("PIN THE PORT")
+        ) == (
+            "PIN THE PORT",
+            False,
         )
 
     def test_case_folding_that_changes_length_is_not_sliced_by_normalised_length(self):
@@ -1306,8 +1376,10 @@ class TestApiLessonsSanitizesStoredFields:
         # The route sizes the body from the store's count; a MagicMock here would
         # not be a number.
         vs.count_lessons.return_value = len(rows)
-        with patch.object(cron, "_get_memory", return_value=MagicMock(vector_store=vs)), \
-             patch.object(cron, "_blocks_reads_session", return_value=False):
+        with (
+            patch.object(cron, "_get_memory", return_value=MagicMock(vector_store=vs)),
+            patch.object(cron, "_blocks_reads_session", return_value=False),
+        ):
             resp = await cron.api_lessons(self._request(state))
         assert resp.status == 200
         return json.loads(resp.text)["lessons"]
@@ -1332,7 +1404,7 @@ class TestApiLessonsSanitizesStoredFields:
                 "key": "lesson.y",
                 "value_json": json.dumps(
                     {
-                        "rule": "use key AKIAIOSFODNN7EXAMPLE for the bucket",
+                        "rule": f"use key {_TOKEN} for the bucket",
                         "category": "tool",
                         "negative": None,
                     }
@@ -1341,7 +1413,7 @@ class TestApiLessonsSanitizesStoredFields:
             }
         ]
         lessons = await self._get(rows)
-        assert "AKIAIOSFODNN7EXAMPLE" not in lessons[0]["rule"]
+        assert _TOKEN not in lessons[0]["rule"]
         assert lessons[0]["category"] == "tool"
 
     async def test_credential_bearing_category_is_redacted(self):
@@ -1353,7 +1425,7 @@ class TestApiLessonsSanitizesStoredFields:
                 "value_json": json.dumps(
                     {
                         "rule": "a rule",
-                        "category": "token AKIAIOSFODNN7EXAMPLE",
+                        "category": f"token {_TOKEN}",
                         "negative": None,
                     }
                 ),
@@ -1361,7 +1433,7 @@ class TestApiLessonsSanitizesStoredFields:
             }
         ]
         lessons = await self._get(rows)
-        assert "AKIAIOSFODNN7EXAMPLE" not in lessons[0]["category"]
+        assert _TOKEN not in lessons[0]["category"]
 
     async def test_non_string_jsonl_rule_does_not_crash(self):
         """The JSONL fallback branch: ``load_all`` builds Lesson rows without
@@ -1376,9 +1448,13 @@ class TestApiLessonsSanitizesStoredFields:
         bad.category = "knowledge"
         bad.ts = "t"
         state.lessons.load_all.return_value = [bad]
-        with patch.object(cron, "_get_memory", return_value=MagicMock(vector_store=None)), \
-             patch.object(cron, "_get_active_workspace", return_value="default"), \
-             patch.object(cron, "_blocks_reads_session", return_value=False):
+        with (
+            patch.object(
+                cron, "_get_memory", return_value=MagicMock(vector_store=None)
+            ),
+            patch.object(cron, "_get_active_workspace", return_value="default"),
+            patch.object(cron, "_blocks_reads_session", return_value=False),
+        ):
             resp = await cron.api_lessons(self._request(state))
         assert resp.status == 200
         lessons = json.loads(resp.text)["lessons"]
@@ -1435,8 +1511,10 @@ class TestApiLessonsReturnsTheNewest:
 
         state = MagicMock()
         vs = self._vector_store(rows)
-        with patch.object(cron, "_get_memory", return_value=MagicMock(vector_store=vs)), \
-             patch.object(cron, "_blocks_reads_session", return_value=False):
+        with (
+            patch.object(cron, "_get_memory", return_value=MagicMock(vector_store=vs)),
+            patch.object(cron, "_blocks_reads_session", return_value=False),
+        ):
             resp = await cron.api_lessons(self._request(state))
         assert resp.status == 200
         return json.loads(resp.text)["lessons"], vs
@@ -1451,9 +1529,13 @@ class TestApiLessonsReturnsTheNewest:
             SimpleNamespace(rule=r, category="tool", ts=f"t{i}", negative=None, repo_scope=None)
             for i, r in enumerate(rules)
         ]
-        with patch.object(cron, "_get_memory", return_value=MagicMock(vector_store=None)), \
-             patch.object(cron, "_get_active_workspace", return_value="default"), \
-             patch.object(cron, "_blocks_reads_session", return_value=False):
+        with (
+            patch.object(
+                cron, "_get_memory", return_value=MagicMock(vector_store=None)
+            ),
+            patch.object(cron, "_get_active_workspace", return_value="default"),
+            patch.object(cron, "_blocks_reads_session", return_value=False),
+        ):
             resp = await cron.api_lessons(self._request(state))
         assert resp.status == 200
         return json.loads(resp.text)["lessons"]

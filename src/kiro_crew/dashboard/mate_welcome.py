@@ -55,6 +55,7 @@ from typing import Any
 from kiro_crew import crewmate_prompts
 from kiro_crew import members as members_mod
 from kiro_crew.agent_files import ASSISTANT_DEFAULT_DISPLAY_NAME, ASSISTANT_MEMBER_NAME
+from kiro_crew.member_folder import open_member_folder
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +99,9 @@ FIRST_WELCOME_WITH_CREW_NO_TOOLS = (
 
 #: A created crewmate's first message: a hello with its name, then one plain
 #: question about its goal. The user just picked its name and look on the
-#: card, so the hello stays short and the question carries the message. The
+#: card, so the hello stays short and the question carries the message. A name
+#: that points at work is read for two or three goal guesses the user may pick
+#: from or pass over for a goal of their own; a plain name gets none. The
 #: answer becomes a ``set_goal`` card, and the goal's follow-up comes from the
 #: check-ins proposed once it is saved (``dashboard/goal_setup.py``,
 #: ``set_check_ins``), so the kickoff offers no schedule of its own.
@@ -112,7 +115,8 @@ GOAL_WELCOME = _GOAL_HELLO + crewmate_prompts.text("welcome.goal_tools")
 GOAL_WELCOME_NO_TOOLS = _GOAL_HELLO + crewmate_prompts.text("welcome.goal_no_tools")
 
 #: Appended to :data:`GOAL_WELCOME` when the create carried a description, so
-#: the crewmate confirms that goal instead of asking blind.
+#: the crewmate confirms that goal instead of asking blind. The draft comes
+#: first: guesses from the name follow it and never replace it.
 _GOAL_DRAFT = crewmate_prompts.text("welcome.goal_draft")
 _GOAL_KNOWN = _GOAL_DRAFT + crewmate_prompts.text("welcome.goal_known_tools")
 _GOAL_KNOWN_NO_TOOLS = _GOAL_DRAFT + crewmate_prompts.text("welcome.goal_known_no_tools")
@@ -256,12 +260,18 @@ def claim_greeting_marker(slug: str, slot_key: str) -> bool:
     processes, so exactly one caller ever sees True. Blocking IO; call it off
     the event loop.
     """
-    path = greeting_marker_path(slug)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        return False
+    with open_member_folder(slug) as folder:
+        try:
+            fd = os.open(
+                folder.leaf(GREETING_MARKER_FILENAME),
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+                dir_fd=folder.fd,
+            )
+        except FileExistsError:
+            # A link at the marker is refused, not read as "already claimed".
+            folder.refuse_link(GREETING_MARKER_FILENAME)
+            return False
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump({"slot_key": slot_key, "ts": time.time()}, fh)
     return True
@@ -326,7 +336,7 @@ async def maybe_start_first_greeting(state: Any, slug: str, ui_lang: object = ""
         return NOT_OWED
     from kiro_crew.member_mate_tools import binding_has_mate_tools
 
-    has_tools = await asyncio.to_thread(binding_has_mate_tools, entry)
+    has_tools = await asyncio.to_thread(binding_has_mate_tools, entry, member)
     if kind == members_mod.WELCOME_KIND_GOAL:
         kickoff = await asyncio.to_thread(
             goal_kickoff, entry, member, slug, has_mate_tools=has_tools
@@ -362,17 +372,31 @@ def app_is_stopping(state: Any) -> bool:
     return process_shutdown_requested(getattr(state, "sessions", None))
 
 
-def dispatch_hidden_turn(state: Any, slot: Any, prompt: str, *, human_seen: bool) -> bool:
+def dispatch_hidden_turn(
+    state: Any,
+    slot: Any,
+    prompt: str,
+    *,
+    human_seen: bool,
+    actor: str = "gateway",
+    mirror_reply_only: bool = False,
+) -> bool:
     """Run *prompt* as one gateway-authored turn in *slot*, with no user row for it.
 
-    Shared by the first welcome and the goal check-ins
-    (:mod:`kiro_crew.dashboard.goal_reminder`). The turn is not one the user
+    Shared by the first welcome, the goal check-ins
+    (:mod:`kiro_crew.dashboard.goal_reminder`) and an app's wake
+    (:mod:`kiro_crew.dashboard.app_bot_wake`, *actor* ``"app"``, the crew log's
+    name for a turn an app caused; every other caller is ``"gateway"``). The turn is not one the user
     sent (``_turn_user_sent`` stays false), so the operations only a user's turn
     may run (a guide, ``update_self``, most cards) refuse inside it; in a
     crewmate's own thread its goal, milestones and check-ins cards are still
     admitted (``handlers.guide.REQ_OWN_GOAL_TURN``).
 
-    Returns False, starting nothing, while the app is stopping
+    With *mirror_reply_only* a linked thread or channel gets only the turn's
+    final reply (the goal check-ins' Heartbeat passes it).
+
+    Returns False, starting nothing, while a pause holds *slot*
+    (``crew_pause.holds_slot``), or while the app is stopping
     (:func:`app_is_stopping`). A restart cancels every running turn, and a
     worker cut by it ends a turn that would wake its crewmate here; a turn
     started then writes its in-flight marker and is gone a moment later, so
@@ -386,6 +410,12 @@ def dispatch_hidden_turn(state: Any, slot: Any, prompt: str, *, human_seen: bool
 
     if app_is_stopping(state):
         logger.info("hidden gateway turn on %s not started: the app is stopping", slot.key)
+        return False
+    from kiro_crew import crew_pause
+
+    if crew_pause.holds_slot(slot):
+        # A paused Bot (or crew) starts nothing on its own until Resume.
+        logger.info("hidden gateway turn on %s not started: it is paused", slot.key)
         return False
     if human_seen:
         slot._human_seen = True
@@ -402,7 +432,11 @@ def dispatch_hidden_turn(state: Any, slot: Any, prompt: str, *, human_seen: bool
                 slot,
                 prompt,
                 _synthetic_payload=True,
-                _turn_actor="gateway",
+                # The gateway's prompt, not a message the person sent: it goes out as context,
+                # so a picture it names stays a path.
+                _text_injected=True,
+                _turn_actor=actor,
+                _mirror_reply_only=mirror_reply_only,
             ),
         ),
     )

@@ -15,6 +15,7 @@ import logging
 import os
 import posixpath
 import re
+import shlex
 from collections.abc import Iterable
 from typing import Any, NamedTuple, cast
 
@@ -29,22 +30,30 @@ from kiro_crew.acp._dispatch_parts.surfaced_text import (
 from kiro_crew.acp._dispatch_parts.tool_call_identity import (
     _harness_identifier,
     _permission_tool_id,
+    antigravity_call_is_unverifiable,
+    antigravity_command_conflict,
+    antigravity_gate_params,
+    antigravity_unverifiable_params,
     is_shell_kind,
+    meta_builtin_server_names,
 )
 from kiro_crew.acp._dispatch_parts.tool_call_provenance import scoped_tool_cache_key
 from kiro_crew.acp.harness_tool_names import (
     CLAUDE_READ_ONLY_BUILTINS,
     GOOSE_READ_ONLY_BUILTINS,
+    GOOSE_TOOL_IDS_BY_KIRO_TOOL,
     qualified_harness_tool_id,
 )
 from kiro_crew.acp.types import (
     EVENT_PERMISSION_REQUEST,
     OPTION_ALLOW_ALWAYS,
     OPTION_ALLOW_ONCE,
+    RECORDED_ALWAYS_ONLY,
     AcpEvent,
     JsonRpcMessage,
 )
 from kiro_crew.acp_backends import (
+    ACP_BACKEND_ANTIGRAVITY,
     ACP_BACKEND_CLAUDE,
     ACP_BACKEND_DEEPSEEK,
     ACP_BACKEND_GOOSE,
@@ -58,7 +67,6 @@ from kiro_crew.session_environment import WORKSPACE_DENY_ALIASES, WORKSPACE_TOOL
 
 # Logs under the facade's name, which operators and tests filter on.
 logger = logging.getLogger("kiro_crew.acp._dispatch")
-
 
 #: The workspace tool arguments that name a guest path (``cwd`` is ``run_command``'s).
 _WORKSPACE_PATH_ARGUMENTS = ("path", "cwd")
@@ -152,6 +160,59 @@ def reject_option_id(params: dict) -> str | None:
         if isinstance(opt_id, str) and opt_id.lower() in _DENY_OPTION_IDS:
             return opt_id
     return None
+
+
+def asks_allow_always(option_id: str | None, event: AcpEvent | None, *, always: bool) -> bool:
+    """Whether an approval answering with *option_id* asks for an allow-always.
+
+    An id the frame offered is read by the kind it was offered as, before its
+    spelling: a frame may offer its one-call allow under the id ``allow_always``,
+    and choosing it is a one-call approval. Either reading of one call wins, so
+    the canonical ``allow_once`` never asks for an allow-always, whatever the
+    frame offered under that id. No id at all asks for what *always* says.
+    """
+    if option_id is None:
+        return always
+    offered = event.offered_allow if event is not None else {}
+    if option_id in (offered.get("once"), OPTION_ALLOW_ONCE):
+        return False
+    return option_id in (offered.get("always"), OPTION_ALLOW_ALWAYS)
+
+
+def offered_allow_id(resolved_id: str, event: AcpEvent | None, *, always: bool) -> str | None:
+    """*resolved_id* when *event*'s frame offered it, else its id naming the same allow.
+
+    The last step before an approval is written. A harness reads an id it never
+    offered as a refusal (claude-agent-acp: "Permission option was not offered"),
+    so a canonical allow literal that reached here because no allow id was
+    recorded for the request is answered with the id the frame offered for that
+    kind (``allow-once`` for ``allow_once``). The kinds are the builder's
+    (``AcpEvent.offered_allow``): an option's explicit ``kind`` first, a
+    well-known id only when it has none. Only the canonical literals are changed.
+
+    The kind asked for is *always*, the caller's decision after any downgrade to
+    a one-call answer, never the literal's spelling: an id already resolved by
+    its kind may be spelled like the other literal (a one-call option offered
+    under the id ``allow_always``), and reading the spelling would turn a
+    one-call approval into an allow-always. An allow-always the frame did not
+    offer is answered with its one-call allow, and a one-call allow is never
+    answered with an allow-always.
+
+    ``None`` when the frame offers no allow of the kind asked for and the
+    literal names one of its options of another kind (an ``allow_once`` id
+    offered as allow-always), which the caller refuses rather than answer. A
+    frame that classified no allow leaves *resolved_id* as it was.
+    """
+    if event is None or resolved_id not in (OPTION_ALLOW_ONCE, OPTION_ALLOW_ALWAYS):
+        return resolved_id
+    offered = event.offered_allow
+    if always and offered.get("always"):
+        return offered["always"]
+    if offered.get("once"):
+        return offered["once"]
+    if offered and resolved_id in {o.get("id") for o in event.options}:
+        return None
+    return resolved_id
 
 
 # Legacy kiro permission options omit the spec-mandated `kind` field. Only
@@ -269,7 +330,28 @@ def gate_envelope(tool_call: dict[str, Any], nonce: str | None) -> dict[str, Any
         # Read only on the Strands harness (:func:`strands_envelope_identity`);
         # pi's extension writes none.
         "owner": owner if isinstance(owner, str) else "",
+        # pi only: the Kiro Crew server and tool its extension registered for this
+        # call (``crewMcpOwner``), read for the Connection approval and nothing else.
+        "mcp": _envelope_mcp_owner(body.get("mcp")),
     }
+
+
+def _pi_connection_identity(
+    harness_backend: str, envelope: dict[str, Any] | None, handed_off: Iterable[str]
+) -> tuple[str, str] | None:
+    """A pi envelope's ``mcp`` owner, when it names a server Crew handed this session."""
+    owner = envelope.get("mcp") if harness_backend == ACP_BACKEND_PI and envelope else None
+    return owner if owner is not None and owner[0] in tuple(handed_off or ()) else None
+
+
+def _envelope_mcp_owner(value: Any) -> tuple[str, str] | None:
+    """``(server, tool)`` from a gate envelope's ``mcp`` field, or ``None``."""
+    if not isinstance(value, dict):
+        return None
+    server, tool = value.get("server"), value.get("tool")
+    if isinstance(server, str) and server and isinstance(tool, str) and tool:
+        return server, tool
+    return None
 
 
 #: Strands built-in tool -> the ACP kind Crew judges it by. Keyed by the
@@ -442,6 +524,50 @@ def identified_mcp_call(event: AcpEvent) -> tuple[str, str] | None:
     return None
 
 
+#: The audit reasons of the two identity-channel refusals, the same on both drivers.
+REFUSAL_UNCLASSIFIED_CALL = "spec_disabled_tool_unclassified_call"
+REFUSAL_FOREIGN_SERVER = "spec_disabled_tool_foreign_server"
+#: The audit reason of the refusal of a request whose own arguments contradict the
+#: cached ones for its ``toolCallId`` (``AcpEvent.tool_call_id_reused``).
+REFUSAL_REUSED_CALL_ID = "tool_call_id_reused"
+
+
+def log_reused_call_id(log: logging.Logger, event: AcpEvent, session_id: object) -> None:
+    """Write the log line of that refusal under *log*, the same on both drivers."""
+    log.warning(
+        "refusing a permission request whose arguments contradict the ones cached for its "
+        "toolCallId (req=%s tool_call_id=%s): the id is reused, so which call would run "
+        "cannot be told [session=%s]",
+        _loggable_request_id(event.request_id),
+        _loggable_request_id(event.tool_call_id),
+        _loggable_request_id(session_id),
+    )
+
+
+def unclassified_call_refused(event: AcpEvent, *, frame_unclassified: bool) -> bool:
+    """Whether a permission request is refused as a call no channel classified.
+
+    *frame_unclassified* is the driver's own evidence that this session saw the
+    call's ``tool_call`` frame and it carried neither an ACP ``kind`` nor a harness
+    identity. A call still identified by a trusted channel (:func:`identified_mcp_call`)
+    is left to the MCP checks. The one decision both drivers make.
+    """
+    return frame_unclassified and identified_mcp_call(event) is None
+
+
+def foreign_server_refused(event: AcpEvent, placed: frozenset[str] | set[str]) -> bool:
+    """Whether a trusted identity names a server this session never placed.
+
+    *placed* is the server names the session's own ``mcpServers`` array carried. The
+    harness's own builtin extensions (:func:`meta_builtin_server_names`) are not
+    foreign. Only a TRUSTED identity is judged; the permission payload's prose is
+    never read. The one decision both drivers make.
+    """
+    if not (event.mcp_identity_trusted and event.mcp_server_name):
+        return False
+    return event.mcp_server_name not in set(placed) | meta_builtin_server_names()
+
+
 def is_mcp_tool_approval(msg: JsonRpcMessage, event: AcpEvent | None = None) -> bool:
     """Whether a ``session/request_permission`` is an MCP tool-call approval.
 
@@ -556,6 +682,36 @@ def kas_consent_tool(params: object) -> tuple[str, str]:
     return crew_name, target.strip()
 
 
+#: The ``_meta.kiro.consent.scope`` values KAS gives a rule the organisation set
+#: (its ``alwaysAllowUnavailableReason`` reads them as ``managed_rule``).
+_KAS_MANAGED_SCOPES = frozenset({"organization", "administration"})
+
+
+def kas_managed_ask(params: object) -> bool:
+    """Whether a KAS permission request's ``_meta.kiro.consent`` names an organisation's ``ask``.
+
+    KAS stamps ``matchedRule`` (with its ``effect``) and ``scope`` on the consent block
+    only for an explicit ``ask`` rule (``buildConsentRequest``). True only when the
+    rule's effect is ``ask`` and its scope is one the organisation sets; any other or
+    missing shape is False, and the policy fetch's record still applies
+    (``web_ask_rule``).
+    """
+    if not isinstance(params, dict):
+        return False
+    meta = params.get("_meta")
+    kiro = meta.get("kiro") if isinstance(meta, dict) else None
+    consent = kiro.get("consent") if isinstance(kiro, dict) else None
+    if not isinstance(consent, dict):
+        return False
+    rule = consent.get("matchedRule")
+    return (
+        isinstance(rule, dict)
+        and rule.get("effect") == "ask"
+        and isinstance(consent.get("scope"), str)
+        and consent["scope"] in _KAS_MANAGED_SCOPES
+    )
+
+
 #: The ``mcpServer.source`` claude-agent-acp stamps on a server the client handed it
 #: on the ``session/new`` array. A user, project or plugin server of the harness's own
 #: config carries another source, so a name Crew placed cannot be claimed by one.
@@ -608,6 +764,100 @@ def claude_mcp_identity(
     return server, tool
 
 
+def bridged_title_identity(
+    backend: str, stated_tool_name: str, placed_servers: Iterable[str], bridged: Iterable[str]
+) -> tuple[str, str]:
+    """The ``(server, tool)`` a dsh MCP call names, for a bridged server only.
+
+    dsh has no identity channel: it states the tool under the public name it
+    registered and dispatches by, on the ``tool_call`` frame for that call id. The name is split at a server prefix
+    only when exactly one placed server's prefix fits, and only a Crew-owned
+    Connection's server is named. A wrong split cannot widen anything: the gateway
+    proxy forwards a call only when its own bridge, tool and arguments match.
+    """
+    if not (backend == ACP_BACKEND_DEEPSEEK and stated_tool_name):
+        return "", ""
+
+    def prefix_of(server: str) -> str:
+        # ``publicToolName``'s clean case; a rewritten name carries a hash and fits none.
+        return f"mcp__{server}__"
+
+    fits = [
+        s
+        for s in set(placed_servers) | set(bridged)
+        if s
+        and stated_tool_name.startswith(prefix_of(s))
+        and len(stated_tool_name) > len(prefix_of(s))
+    ]
+    if len(fits) != 1 or fits[0] not in set(bridged):
+        return "", ""
+    tool = mcp_identity_name(stated_tool_name[len(prefix_of(fits[0])) :])
+    return (fits[0], tool) if tool else ("", "")
+
+
+def _args_name_another_call(own: object, cached: object) -> bool:
+    """Whether a request's own arguments contradict the ones the cache holds.
+
+    Equal arguments are one call, and so are two dicts that agree on every key they
+    share: a harness streams its arguments in pieces, and some (copilot, mimocode)
+    seed the cache with a rewritten form of them (``path`` for ``fileName``), so a
+    key the other side lacks is no evidence of another call. Nor is a ``command``
+    that is the cached one as a single shell-quoted word: codex-acp strips the
+    ``bash -lc`` off the approval's command but leaves a script that needed mixed
+    quoting quoted, and that word is the very script ``bash -lc`` runs. On Windows
+    it leaves the PowerShell that runs the script on the approval's command
+    (:func:`_is_cached_command`).
+    shortcut: a reused id whose arguments share no key with the cached ones is not
+    caught here, nor is a non-string value (a seeded path list); closing those needs
+    a gateway-minted call id.
+    """
+    if own == cached:
+        return False
+    if not (isinstance(own, dict) and isinstance(cached, dict)):
+        return True
+    return any(
+        isinstance(v, str)
+        and isinstance(cached.get(k), str)
+        and cached[k] != v
+        and not (k == "command" and _is_cached_command(v, cached[k]))
+        for k, v in own.items()
+    )
+
+
+#: The flags codex puts between the PowerShell it starts and ``-Command``.
+_POWERSHELL_WRAPPER_FLAGS = frozenset({"-nologo", "-noprofile"})
+
+
+def _is_cached_command(own: str, cached: str) -> bool:
+    """Whether an approval's ``command`` is the *cached* script in the shell that runs it.
+
+    Two spellings, both the harness's own: the script as one shell-quoted word, and
+    on Windows the PowerShell codex starts for it, ``"<...>\\powershell.exe"
+    -Command "<script>"`` (measured on codex-acp 2.12.1, which strips ``bash -lc``
+    but not this). The last word must be the cached script itself, so a reused id
+    that names another script is still refused.
+    """
+    words = _shell_words(own)
+    if not words or words[-1] != cached:
+        return False
+    if len(words) == 1:
+        return True
+    shell = words[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return (
+        shell.removesuffix(".exe") in ("powershell", "pwsh")
+        and words[-2].lower() == "-command"
+        and all(flag.lower() in _POWERSHELL_WRAPPER_FLAGS for flag in words[1:-2])
+    )
+
+
+def _shell_words(line: str) -> list[str] | None:
+    """*line* split into shell words, or ``None`` when its quoting does not close."""
+    try:
+        return shlex.split(line)
+    except ValueError:
+        return None
+
+
 def build_permission_event(
     msg: JsonRpcMessage,
     *,
@@ -626,6 +876,7 @@ def build_permission_event(
     harness_tool_name_cache: dict[str, str] | None = None,
     harness_backend: str = "",
     harness_mcp_servers: tuple[str, ...] = (),
+    bridged_mcp_servers: tuple[str, ...] = (),
     side_read_only: bool = False,
     deepseek_read_only_issue: str = "the harness composition was not read back",
     remote_workspace_server: str = "",
@@ -657,6 +908,8 @@ def build_permission_event(
     ``harness_mcp_servers`` are the server names
     Crew placed on the session, so an opencode MCP tool's fused name is split and a
     claude MCP call names its server (:func:`claude_mcp_identity`).
+    ``bridged_mcp_servers`` are the placed servers that are Crew-owned Connections;
+    a dsh call names one only through :func:`bridged_title_identity`.
 
     Single source of truth shared by ``AcpClient`` and ``AcpSessionHandle`` so
     the two transports cannot drift on the kiro/claude permission payload shape:
@@ -684,6 +937,8 @@ def build_permission_event(
         return None, None
     # A float id is kept exactly as the frame sent it, so the answer echoes it.
     request_id = cast("str | int", msg.id)
+    from kiro_crew.acp.kas_approve_for_me import auto_approval_by
+
     params = msg.params or {}
     tool_call = params.get("toolCall", {})
     tool_call = tool_call if isinstance(tool_call, dict) else {}
@@ -784,6 +1039,8 @@ def build_permission_event(
         if any_allow is not None:
             recorded["once"] = kind_to_id.get("allow_once") or any_allow
             recorded["always"] = kind_to_id.get("allow_always") or any_allow
+            if "allow_once" not in kind_to_id:
+                recorded[RECORDED_ALWAYS_ONLY] = "1"
         if any_reject is not None:
             recorded["reject"] = any_reject
 
@@ -800,6 +1057,31 @@ def build_permission_event(
     # same-origin repeat frames (re-ask after reject_once, mode-change
     # re-prompt) still find their entry.
     _ck = scoped_tool_cache_key(cache_scope, tool_call_id)
+    # The id is the model's, so a cached entry is evidence about the call that wrote
+    # it, not about this request. A request that states its OWN arguments and they
+    # are not the cached ones names a different call under a reused id, and neither
+    # side can be shown to be the call the harness will run. The event is marked
+    # ``tool_call_id_reused`` and every answering site refuses it before a card or a
+    # rule sees it; it is built from its own arguments with every cache a miss, so no
+    # trust from the earlier call reaches even the refusal's record. Not for a gate
+    # envelope, whose arguments are the harness's own.
+    _tool_call_id_reused = False
+    if envelope is None and tool_call_id and raw_params_cache is not None:
+        _own_args = next(
+            (v for v in (tool_call.get(k) for k in ("rawInput", "input", "params")) if v),
+            None,
+        )
+        _cached_args = raw_params_cache.get(_ck)
+        if (
+            _own_args is not None
+            and _cached_args is not None
+            and _args_name_another_call(_own_args, _cached_args)
+        ):
+            _tool_call_id_reused = True
+            tool_call = {**tool_call, "input": _own_args}
+            raw_params_cache = shell_cache = tool_input_cache = tool_input_redacted_cache = None
+            mcp_server_name_cache = tool_name_cache = diff_path_cache = tool_kind_cache = None
+            identity_unreadable_cache = harness_tool_name_cache = None
     # A permission frame that names no ``kind`` takes the one its preceding
     # ``tool_call`` frame carried, under the same origin-scoped id. KAS sends
     # ``toolCall: {toolCallId, status, title}`` here and puts ``kind`` on the
@@ -923,6 +1205,15 @@ def build_permission_event(
             # the cut -- but earns no durable trust, since a value was not seen
             # whole.
             _raw_params_trusted = envelope is not None and not envelope["truncated"]
+    # A harness whose tools spell an argument the gates read under another name
+    # (MiMo's ``notebook_path``, ``patch_text``) gains the canonical spelling here,
+    # beside its own, so the path and patch checks judge it. Table-driven by
+    # backend: a backend with no row gets its params back untouched. Imported at
+    # the one call, so the dispatch facade re-binds no per-backend table that only
+    # this line reads.
+    from kiro_crew.acp.harness_tool_names import canonical_tool_params
+
+    _resolved_raw_params = canonical_tool_params(harness_backend, _resolved_raw_params)
 
     # Trusted MCP server + tool identity recovered from the preceding tool_call
     # (identity is never read off the permission payload). .get() (not .pop()) mirrors the
@@ -940,6 +1231,51 @@ def build_permission_event(
         tool_name_cache.get(_ck) if (tool_name_cache is not None and tool_call_id) else None
     )
     _mcp_server_name = _cached_server or ""
+    # Antigravity names its command and file targets with keys the gate does not
+    # read; this adds the names it does (a copy, so the cached params stay as sent).
+    # Not for an MCP call, whose arguments are the tool's own.
+    _antigravity_stated_tool = (
+        harness_tool_name_cache.get(_ck, "")
+        if harness_tool_name_cache is not None and tool_call_id
+        else ""
+    )
+    _antigravity_unverifiable = (
+        harness_backend == ACP_BACKEND_ANTIGRAVITY
+        and not _cached_server
+        and antigravity_call_is_unverifiable(_resolved_raw_params, _antigravity_stated_tool)
+    )
+    if _antigravity_unverifiable:
+        # A call no command or path rule can judge (``run_workflow``'s Python, or
+        # ``invoke_subagent``'s sub-agents, whose own calls may never ask) is judged
+        # as a shell call with no command the gate can verify, which the
+        # unverifiable-shell tier refuses on every approval policy. The arguments
+        # that could supply a command are dropped, so none stands in for the call.
+        is_shell = _antigravity_unverifiable
+        _resolved_raw_params = antigravity_unverifiable_params(_resolved_raw_params)
+        tool_input = redact_text(_dumps_degraded(_resolved_raw_params, indent=2))
+        tool_input_redacted = True
+    elif harness_backend == ACP_BACKEND_ANTIGRAVITY and not _cached_server:
+        _stated_params = _resolved_raw_params
+        _resolved_raw_params = antigravity_gate_params(_resolved_raw_params, shell=is_shell)
+        if is_shell and tool_input:
+            try:
+                _rendered = json.loads(tool_input)
+            except (ValueError, TypeError):
+                _rendered = None
+            # shell_command reads the rendered input when the params name no command,
+            # so a conflict must not survive there either.
+            if antigravity_command_conflict(_stated_params) or antigravity_command_conflict(
+                _rendered
+            ):
+                _safe = (
+                    _resolved_raw_params
+                    if isinstance(_resolved_raw_params, dict)
+                    else antigravity_gate_params(_rendered, shell=is_shell)
+                )
+                tool_input = redact_text(_dumps_degraded(_safe, indent=2))
+                # A spelling was dropped, so the shown input is not the whole call.
+                tool_input_redacted = True
+
     # The Crew name of a KAS consent-classified tool, so the deny floor and the
     # governance ceiling are asked about it and not about its title alone. It
     # does NOT set ``_mcp_identity_trusted`` below: that flag records a cache hit.
@@ -1004,6 +1340,8 @@ def build_permission_event(
         and tool_call_id
         and identity_unreadable_cache.get(_ck, False)
     )
+    # Which check set the mark, the first that fired, so the refusal names it.
+    _unreadable_reason = "tool_call_identity" if _mcp_identity_unreadable else ""
     _frame_meta = params.get("_meta") if _cached_tool is not None else None
     _frame_kiro = _frame_meta.get("kiro") if isinstance(_frame_meta, dict) else None
     if isinstance(_frame_kiro, dict):
@@ -1017,11 +1355,21 @@ def build_permission_event(
             # cached name or the toolId as if the frame had named nothing. Only
             # for a harness handed the store (KAS, H13): the mark is what the
             # handle refuses on, and no other harness has that refusal mode.
-            if identity_unreadable_cache is not None and (
-                mcp_identity_unreadable(_identity.get("serverName"))
-                or mcp_identity_unreadable(_identity.get("toolName"))
-            ):
+            _refused_half = next(
+                (
+                    half
+                    for half in (_identity.get("serverName"), _identity.get("toolName"))
+                    if mcp_identity_unreadable(half)
+                ),
+                None,
+            )
+            if identity_unreadable_cache is not None and _refused_half is not None:
                 _mcp_identity_unreadable = True
+                _unreadable_reason = _unreadable_reason or (
+                    "request_identity_over_bound"
+                    if isinstance(_refused_half, str)
+                    else "request_identity_not_string"
+                )
             if (
                 _id_server
                 and _id_server != _mcp_server_name
@@ -1035,6 +1383,7 @@ def build_permission_event(
                 # server, and the call is judged by its toolId below.
                 if identity_unreadable_cache is not None:
                     _mcp_identity_unreadable = True
+                    _unreadable_reason = _unreadable_reason or "server_mismatch"
             if _id_server and _id_server == _mcp_server_name and not _tool_name and _id_tool:
                 _tool_name = _id_tool
         if not _tool_name:
@@ -1063,6 +1412,30 @@ def build_permission_event(
         _mcp_server_name, _tool_name = claude_mcp_identity(
             tool_call, harness_tool_name_cache.get(_ck, ""), harness_mcp_servers
         )
+    # dsh names a Connection's call only by its title: that names the
+    # call for the proxy's approval alone, never as a trusted MCP identity.
+    _connection_identity: tuple[str, str] | None = None
+    if (
+        bridged_mcp_servers
+        and envelope is None
+        and _mcp_identity_trusted
+        and not _mcp_server_name
+        and not _tool_name
+        and harness_tool_name_cache is not None
+    ):
+        _pair = bridged_title_identity(
+            harness_backend,
+            harness_tool_name_cache.get(_ck, ""),
+            harness_mcp_servers,
+            bridged_mcp_servers,
+        )
+        _connection_identity = _pair if all(_pair) else None
+        if _connection_identity and title in ("", "unknown"):
+            # dsh's ask names only the call id. The title the gate judges is the
+            # one the deny tiers and governance read as ``@server/tool`` and the
+            # grant tiers never trust, so a ceiling denying the server still binds
+            # before any approval is minted.
+            title = _redact(f"mcp__{_connection_identity[0]}__{_connection_identity[1]}")
     if harness_backend == ACP_BACKEND_STRANDS:
         # The Strands card carries no identity channel, so the caches above hold
         # empty names. The envelope is the identity: Kiro Crew's gate module read
@@ -1076,6 +1449,7 @@ def build_permission_event(
         else:
             _mcp_server_name, _tool_name, _mcp_identity_trusted = "", "", False
             _mcp_identity_unreadable = True
+            _unreadable_reason = _unreadable_reason or "strands_identity_unclassified"
 
     # The path the preceding tool_call's diff CONTENT BLOCK named, cached by the
     # same scoped toolCallId as the params. An edit backend may stream trusted
@@ -1097,12 +1471,17 @@ def build_permission_event(
         # Only from the envelope's owner: a project's own tool named ``shell``
         # must not meet an ``execute_bash`` matcher as the built-in shell.
         _harness_tool_id = strands_identity.harness_tool_id if strands_identity else ""
-    # goose, opencode and claude state no such id; the tool name their tool_call
-    # frame stated stands in for it, qualified so it is read through that
-    # backend's table.
+    # goose, opencode, claude and codex state no such id; the tool name their
+    # tool_call frame stated stands in for it, qualified so it is read through
+    # that backend's table.
     elif not _harness_tool_id and harness_tool_name_cache is not None and tool_call_id:
         _harness_tool_id = qualified_harness_tool_id(
-            harness_backend, harness_tool_name_cache.get(_ck, ""), harness_mcp_servers
+            harness_backend,
+            harness_tool_name_cache.get(_ck, ""),
+            harness_mcp_servers,
+            tool_kind=tool_kind,
+            mcp_server=_cached_server or "",
+            mcp_tool=_cached_tool or "",
         )
     # The kiro-cli built-in a claude read tool stands for comes only from the name
     # its preceding tool_call frame stamped (an MCP call's server and tool are read
@@ -1119,7 +1498,7 @@ def build_permission_event(
         _harness_builtin_tool = CLAUDE_READ_ONLY_BUILTINS.get(
             harness_tool_name_cache.get(_ck, ""), ""
         )
-        # claude states ``search`` for Grep and Glob (captured live, 0.94.0),
+        # claude states ``search`` for Grep and Glob (captured live, 0.107.0),
         # a kind the READ_ONLY gate does not take. The stamped name proves the
         # call is that search, so the kind is read as ``read`` for those two
         # alone; every other kind is kept as stated.
@@ -1150,6 +1529,20 @@ def build_permission_event(
             # goose does state is kept, and a non-read one still refuses the call.
             if tool_kind in ("", "other"):
                 tool_kind = "read"
+    # goose's own file writes (``write``, ``edit``) state no ACP kind either, and
+    # the identity channel reports their ``developer`` pair with no server, as it
+    # does the shell (``tool_call_identity``). The trusted name is the write, so
+    # ``other`` is read as ``edit`` and every write-plane row judges the target.
+    if (
+        harness_backend == ACP_BACKEND_GOOSE
+        and _mcp_identity_trusted
+        and not _mcp_server_name
+        and tool_kind in ("", "other")
+        and harness_tool_name_cache is not None
+        and tool_call_id
+        and harness_tool_name_cache.get(_ck, "") in GOOSE_TOOL_IDS_BY_KIRO_TOOL["fs_write"]
+    ):
+        tool_kind = "edit"
 
     # A remote workspace's tools stand in for the engine built-ins Crew unmounted
     # for that session, so they are read as those built-ins, as the claude and
@@ -1175,6 +1568,8 @@ def build_permission_event(
         )
         # An envelope for another call: refused before any consumer judges it.
         _mcp_identity_unreadable = _mcp_identity_unreadable or not _readable
+        if not _readable:
+            _unreadable_reason = _unreadable_reason or "workspace_arguments_unreadable"
         _resolved_raw_params = _anchored_in_workspace(_resolved_raw_params, remote_workspace_root)
         # Tagged by TYPE, which no model input can forge: governance then matches
         # these targets as the guest's POSIX paths, not as this gateway's. A call
@@ -1246,8 +1641,18 @@ def build_permission_event(
         title=title,
         tool_kind=tool_kind,
         raw_params_trusted=_raw_params_trusted,
+        tool_call_id_reused=_tool_call_id_reused,
+        connection_mcp_identity=_pi_connection_identity(
+            harness_backend, envelope, harness_mcp_servers
+        )
+        or _connection_identity,
         shell_classified=cached_shell is not None,
         options=options,
+        offered_allow={
+            slot: kind_to_id[kind]
+            for slot, kind in (("once", "allow_once"), ("always", "allow_always"))
+            if kind in kind_to_id
+        },
         tool_input=tool_input,
         tool_input_redacted=tool_input_redacted,
         tool_call_id=tool_call_id,
@@ -1257,6 +1662,7 @@ def build_permission_event(
         tool_name=_tool_name,
         mcp_identity_trusted=_mcp_identity_trusted,
         mcp_identity_unreadable=_mcp_identity_unreadable,
+        mcp_identity_unreadable_reason=_unreadable_reason,
         # The unreadable-identity store is handed to this parser only for a
         # member of ``ACP_BACKENDS_PERMISSION_KIND_FROM_TOOL_CALL`` (KAS; the
         # handle's ``_identity_unreadable_cache_for_wire`` and the client gate
@@ -1267,10 +1673,25 @@ def build_permission_event(
         diff_path=_diff_path,
         spawn_target=_spawn_target,
         harness_tool_id=_harness_tool_id,
+        # Read beside the tool id, from the same engine-written block, and only on
+        # KAS (the store above is handed to no other harness).
+        kas_managed_ask=bool(
+            identity_unreadable_cache is not None and envelope is None and kas_managed_ask(params)
+        ),
         harness_builtin_tool=_harness_builtin_tool,
         deepseek_tool_name=_deepseek_tool_name,
         deepseek_read_only_issue=_deepseek_read_only_issue,
         side_read_only_refusal=_side_read_only_refusal,
         tool_purpose=_purpose,
+        # KAS reads a reason only on its one-time Deny, which ``reject_tool``
+        # answers with when one was offered (``recorded["reject"]``).
+        takes_rejection_reason=bool(
+            kas_consent_meta
+            and recorded is not None
+            and kind_to_id.get("reject_once")
+            and recorded.get("reject") == kind_to_id.get("reject_once")
+        ),
+        # The engine's own verdict, read only off a KAS request; Crew's checks decide.
+        kas_auto_approval=auto_approval_by(params) if kas_consent_meta else "",
     )
     return event, recorded

@@ -10,6 +10,7 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from cron_gate_pool_stub import inline_cron_gate_pool
 from cron_gateway_integration_helpers import (
     _make_command_job,
     _make_gw,
@@ -111,6 +112,7 @@ class TestScriptExecution:
                 return_value={"status": "done", "message": "CR merged"},
             ),
             patch("kiro_crew.slack.gateway.vet_job_at_fire_time", return_value=None),
+            inline_cron_gate_pool(),
             patch("kiro_crew.slack.gateway.sel"),
         ):
 
@@ -469,6 +471,7 @@ class TestFireTimeGatesScriptAndMessage:
             patch("kiro_crew.mcp_cron._vet_cron_capability_governance", return_value=cap),
             patch("kiro_crew.mcp_cron.resolve_script_path", return_value=("/tmp/x.py", "run")),
             patch("kiro_crew.mcp_cron._vet_script_file", return_value=script_vet) as mock_vet_file,
+            inline_cron_gate_pool(),
             patch("kiro_crew.slack.gateway.sel") as mock_sel,
         ):
 
@@ -557,6 +560,7 @@ class TestFireTimeGatesScriptAndMessage:
         with (
             patch("kiro_crew.slack.gateway.CronService") as mock_cron_cls,
             patch("kiro_crew.mcp_cron._vet_cron_capability_governance", return_value=cap),
+            inline_cron_gate_pool(),
             patch("kiro_crew.slack.gateway.sel") as mock_sel,
         ):
 
@@ -1229,6 +1233,59 @@ class TestCronDefaultAgent:
         assert kwargs["crew_agent"] == ""
         # ... with no crew workspace bound off the collision.
         assert kwargs["cwd"] is None
+
+
+class TestUncapturedTemplateAgentChange:
+    """An uncaptured persistent template cron's stable record still names its old template."""
+
+    @staticmethod
+    def _uncaptured_job_with_stable_record(tmp_path, record_for):
+        from kiro_crew.cron import CronService
+        from kiro_crew.execution_context import bind_session_execution, execution_for_store
+
+        service = CronService(base_dir=tmp_path / "cron")
+        job = service.add_job("daily", "task", every_secs=3600, agent_id="kirocrew")
+        job.execution_context = None
+        service._save()
+        bind_session_execution(f"cron:{job.id}", record_for(execution_for_store))
+        service.update_job(job.id, agent_id="beta")
+        return CronService(base_dir=tmp_path / "cron").get_job(job.id)
+
+    @pytest.mark.asyncio
+    async def test_the_next_fire_binds_the_new_template(self, tmp_path):
+        from kiro_crew.execution_context import read_session_execution
+
+        job = self._uncaptured_job_with_stable_record(
+            tmp_path, lambda for_store: for_store("", template_id="kirocrew")
+        )
+        assert job.execution_context is None, "the uncaptured shape under test"
+        gw = _make_gw_for_llm()
+
+        result, _ = await _run_llm_callback(gw, job)
+
+        assert result == "Agent response here", job.last_error
+        assert gw.sessions.get_or_create.call_args_list[0].kwargs["agent"] == "beta"
+        assert read_session_execution(f"cron:{job.id}").template_id == "beta"
+
+    @pytest.mark.asyncio
+    async def test_a_record_naming_another_execution_is_still_refused(self, tmp_path):
+        from dataclasses import replace
+
+        from kiro_crew.execution_context import read_session_execution
+        from kiro_crew.memory_stores import UnknownMemoryStore
+
+        job = self._uncaptured_job_with_stable_record(
+            tmp_path,
+            lambda for_store: replace(for_store("", template_id="kirocrew"), app="some-app"),
+        )
+        before = read_session_execution(f"cron:{job.id}")
+        gw = _make_gw_for_llm()
+
+        with pytest.raises(UnknownMemoryStore, match="belongs to another execution"):
+            await _run_llm_callback(gw, job)
+
+        assert gw.sessions.get_or_create.call_args_list == []
+        assert read_session_execution(f"cron:{job.id}") == before
 
 
 class TestFailedOneShotIsParkedNotDeleted:

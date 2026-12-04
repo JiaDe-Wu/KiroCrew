@@ -10,6 +10,7 @@ import locale as _locale
 import logging
 import os
 import re as _re
+import sys as _sys
 import threading
 from collections.abc import Iterable, Mapping, MutableMapping
 from pathlib import Path
@@ -53,6 +54,16 @@ CRED_FEISHU_APP_SECRET = "FEISHU_APP_SECRET"
 CRED_JIRA_API_TOKEN = "JIRA_API_TOKEN"  # Jira Cloud/Server API token (resolved from .env)
 
 CRED_WAKATIME_API_KEY = "WAKATIME_API_KEY"  # vault-only; never loaded from .env
+
+# WakaTime OAuth credentials, vault-only for the same reason as the API key: a
+# value in .env reaches an agent subprocess through the environment, and the
+# spawn scrub only strips names it knows. The client ID is NOT a secret and
+# lives in config.wakatime instead. The tokens entry is one JSON object holding
+# the access token, refresh token, expiry, and redirect URI, so a refresh
+# commits them in one atomic vault replace.
+CRED_WAKATIME_OAUTH_CLIENT_SECRET = "WAKATIME_OAUTH_CLIENT_SECRET"
+
+CRED_WAKATIME_OAUTH_TOKENS = "WAKATIME_OAUTH_TOKENS"
 
 CRED_AZURE_DEVOPS_EXT_PAT = "AZURE_DEVOPS_EXT_PAT"
 
@@ -232,7 +243,7 @@ def enforce_env_permissions(ep: Path) -> None:
         # "cannot enforce permissions" warning for a file that does not exist.
         pass
     except OSError:
-        logger.warning("Cannot enforce permissions on %s", ep)
+        logger.warning("SECURITY: cannot enforce owner-only permissions on %s", ep)
 
 
 def parse_env_lines(text: str) -> dict[str, str]:
@@ -766,9 +777,13 @@ _warned_undecodable_env: set[str] = set()
 class EnvFileWideEncodingError(UnicodeDecodeError):
     """A ``.env`` starts with a UTF-16 or UTF-32 byte-order mark.
 
-    Readers catch exactly this to treat the file as unset. Any other decode
-    error (a BOM-less file invalid in the chosen encoding) propagates as it
-    always has, so the BOM handling cannot hide an unrelated bad file.
+    A caller that treats only a wide file as unset catches exactly this, so
+    any other decode error (a BOM-less file invalid in the chosen encoding)
+    still reaches it and the BOM handling cannot hide an unrelated bad file;
+    the in-place rewriters work this way. The three credential readers
+    (:meth:`KiroCrewConfig.load_credentials`, :func:`read_env_credentials_raw`
+    and :func:`read_env_file_credential`) catch every
+    :class:`UnicodeDecodeError` instead.
 
     ``encoding`` is the codec the mark declares (``"utf-32-le"`` and so on)
     and ``object`` holds only the mark itself, never the credentials after
@@ -852,7 +867,23 @@ def decode_env_bytes(raw: bytes, encoding: str | None = None, errors: str = "str
         # traceback that captures locals, and the rest of the file is secrets.
         reason = f"{_wide_family(codec)} byte-order mark"
         raise EnvFileWideEncodingError(codec, bom, 0, len(bom), reason)
-    return raw.decode(encoding or _locale.getpreferredencoding(False), errors)
+    if encoding:
+        return raw.decode(encoding, errors)
+    preferred = _locale.getpreferredencoding(False)
+    try:
+        return raw.decode(preferred, errors)
+    except UnicodeDecodeError:
+        # Under UTF-8 mode (the Desktop app sets PYTHONUTF8=1) the preferred
+        # encoding is always UTF-8, so a file saved in the real ANSI code page
+        # would fail here every time. ``getencoding`` ignores UTF-8 mode and names
+        # that code page. Tried only after UTF-8 failed, so a file that decodes
+        # as UTF-8 is unaffected.
+        if not _sys.flags.utf8_mode:
+            raise
+        actual = _locale.getencoding()
+        if _codecs.lookup(actual) == _codecs.lookup(preferred):
+            raise
+        return raw.decode(actual, errors)
 
 
 def read_env_file(
@@ -911,14 +942,14 @@ def read_env_file_credential(
 
     Same line format :meth:`KiroCrewConfig.load_credentials` parses (one pair
     per line, ``#`` comments, no quotes required, last occurrence wins).
-    Returns ``""`` when the file is absent, unreadable or UTF-16/UTF-32 encoded —
-    callers treat the credential as unset rather than failing.
+    Returns ``""`` when the file is absent, unreadable or undecodable (UTF-16/
+    UTF-32, or a byte invalid in its encoding) — callers treat the credential
+    as unset rather than failing.
 
     ``definitive``, when given, receives ONE bool from this same read: True when
     the file was decoded or does not exist, so an empty answer means the key is
-    not there; False when it could not be read or is UTF-16/UTF-32, so an empty
-    answer proves nothing. Any other decode error propagates, as before, and
-    records nothing.
+    not there; False when it could not be read or decoded, so an empty answer
+    proves nothing.
 
     Blocking file IO: call via ``asyncio.to_thread`` from async paths.
     """
@@ -929,7 +960,7 @@ def read_env_file_credential(
         if definitive is not None:
             definitive.append(True)
         return ""
-    except EnvFileWideEncodingError as exc:
+    except UnicodeDecodeError as exc:
         warn_undecodable_env(ep, exc)
         if definitive is not None:
             definitive.append(False)
@@ -941,8 +972,10 @@ def read_env_file_credential(
     if definitive is not None:
         definitive.append(True)
     # The shared parser, so this per-key read sees the file exactly as the boot
-    # load and the live watcher do (last occurrence of a key wins).
-    return parse_env_lines(text).get(key, "")
+    # load and the live watcher do (last occurrence of a key wins), looked up by
+    # ``os.environ`` entry: on Windows a ``jira_api_token`` line is the value boot
+    # seeded into ``JIRA_API_TOKEN``, so it answers for that key here too.
+    return _effective_entry_values(parse_env_lines(text)).get(_env_name_key(key), "")
 
 
 # Key -> the reason last logged by :func:`resolve_env_credentials`, so a

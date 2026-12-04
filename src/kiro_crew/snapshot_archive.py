@@ -19,12 +19,14 @@ import re
 import shutil
 import stat as _stat
 import tarfile
+import zlib
 from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Callable
 
 from kiro_crew import pinned_fs, platform_compat
+from kiro_crew.memory_graph_files import is_graph_layout_file
 from kiro_crew.memory_stores import MEMORY_STORES_DIR_NAME
 from kiro_crew.snapshot_components import (
     COMPONENTS,
@@ -33,8 +35,10 @@ from kiro_crew.snapshot_components import (
     _is_host_local,
     _never_ships,
     _tree_roots_replace_clears,
+    is_named_workspace_tree,
     is_product_tree_database,
 )
+from kiro_crew.sqlite_uri import read_only_uri
 
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 
@@ -72,6 +76,7 @@ def _safe_name(value: object, default: str = "unknown", limit: int = 300) -> str
 
 def _rejection_recording_filter(
     rejected: list[str],
+    rejected_named: list[str] | None = None,
 ) -> "Callable[..., tarfile.TarInfo | None]":
     """`_data_filter`, plus a record of every entry it DROPPED for a structural reason.
 
@@ -86,16 +91,30 @@ def _rejection_recording_filter(
     a tree that replace clears: there a hostile entry is dropped and the restore succeeds
     (`test_symlink_filtered_out`). Only inside a cleared tree does a drop delete the
     operator's own tree.
+
+    A drop under a top-level ``workspace-<name>/`` goes to *rejected_named* instead: that
+    tree is replaced only when the manifest declares ``named-workspaces``, which extraction
+    cannot know yet, so the caller decides once it has read the manifest.
     """
     cleared_trees = _tree_roots_replace_clears()
+    cleared_folded = {t.casefold() for t in cleared_trees}
 
     def _f(info: tarfile.TarInfo, dest: str = "") -> tarfile.TarInfo | None:
         kept = _data_filter(info, dest)
         if kept is None and not _never_ships(info.name):
-            # Entries are `<bundle-root>/<tree>/...`; the tree is what decides.
-            parts = PurePosixPath(info.name).parts
-            if len(parts) > 1 and parts[1] in cleared_trees:
+            # Entries are `<bundle-root>/<tree>/...`; the tree is what decides. Split the
+            # way extraction will write it: Windows honours `\` as a separator too, so a
+            # `<root>/workspace\x` member lands in `workspace/` there and must count.
+            # Its names compare without case there, as the filesystem does.
+            windows = platform_compat.IS_WINDOWS
+            parts = (PureWindowsPath if windows else PurePosixPath)(info.name).parts
+            tree = parts[1] if len(parts) > 1 else ""
+            if windows:
+                tree = tree.casefold()
+            if tree and tree in (cleared_folded if windows else cleared_trees):
                 rejected.append(_safe_name(info.name))
+            elif rejected_named is not None and tree and is_named_workspace_tree(tree):
+                rejected_named.append(_safe_name(info.name))
         return kept
 
     return _f
@@ -181,6 +200,15 @@ _FIRST_VERSION_WITH_NAMED_STORES = 4
 #: here rather than in `portability` because that module imports this one, and the
 #: restore side has to read the threshold.
 EXPORT_MANIFEST_VERSION = 3
+
+#: Skip reason for a selected component whose tree ROOT is a supported link
+#: (`_LINKABLE_TREE_ROOTS`): the bundle leaves it out rather than follow the link. Not one
+#: of `pinned_fs`'s codes on purpose. Those say "never the intent" (a link INSIDE a tree)
+#: or "lost on the way"; this one is a whole selected component missing, which
+#: `pinned_fs.omits_wanted_data` answers True for, as it does for every code it does not
+#: know. So `--keep` keeps an older bundle that still holds the folder, and `--strict`
+#: reports the bundle incomplete.
+SKIP_LINKED_TREE_ROOT = "linked_tree_root"
 
 
 _FIRST_EXPORT_VERSION_WITH_NAMED_STORES = 3
@@ -374,7 +402,7 @@ def _copy_database_consistently(
                 ),
             )
         return DB_UNSAFE_SOURCE
-    ro_uri = f"{src.absolute().as_uri()}?mode=ro"
+    ro_uri = read_only_uri(src)
     immutable_for: Exception | None = None
     try:
         try:
@@ -729,6 +757,16 @@ def _report_skip(reason: str, path: str) -> None:
         print(f"⚠️  Skipping vanished entry during snapshot copy: {safe}")
     elif reason == pinned_fs.SKIP_UNREADABLE_ENTRY:
         print(f"⚠️  Skipping entry this process may not read: {safe}")
+    elif reason == SKIP_LINKED_TREE_ROOT:
+        print(
+            f"⚠️  Not carrying {safe}: it is a link, and a bundle never follows one. Copy "
+            "the folder it names by hand."
+        )
+    elif reason == pinned_fs.SKIP_MASKED_BY_SANDBOX:
+        print(
+            f"⚠️  Not carrying {safe}: this run is inside Kiro Crew's sandbox, which hides "
+            "it. A `kirocrew snapshot` run from your own terminal carries it."
+        )
     else:
         print(f"⚠️  Skipping hardlinked or non-regular file during snapshot copy: {safe}")
 
@@ -742,7 +780,7 @@ def _staging_is_pinned(*, allow_unpinned: bool, what: str) -> bool:
 
     This is the whole "refuse rather than fall back" rule, in one place. The reason it
     is a refusal and not a warning: a by-name walk is not a slightly weaker version of
-    a pinned walk, it is the mechanism whose failure closed two pull requests. An
+    a pinned walk, because an ancestor swapped mid-walk can redirect every deeper open. An
     operator who needs a snapshot on a platform without ``dir_fd`` can still have one,
     but they say so on the command line and the archive records that they did, so the
     weaker mode is never something the tool chose on their behalf.
@@ -783,7 +821,9 @@ def _staging_ignore(tree: str, root: Path) -> Callable[[str, list[str]], set[str
         rel = os.path.relpath(directory, root_str)
         below = () if rel == os.curdir else Path(rel).parts
         for name in contents:
-            if _is_host_local((*tree_parts, *below, name)):
+            parts = (*tree_parts, *below, name)
+            # Derived layouts must not reach SQLite backup: a hot journal needs a write.
+            if _is_host_local(parts) or is_graph_layout_file(parts):
                 skipped.add(name)
         return skipped
 
@@ -1099,6 +1139,91 @@ def _manifest_components(snap: Path) -> list[str] | None:
             + ", ".join(_safe_name(d) for d in dropped)
         )
     return known
+
+
+#: The largest ``MANIFEST.json`` the readers below parse. A real one is a few kilobytes
+#: even with a long ``skipped`` list; the bound keeps a hostile member out of memory.
+_MANIFEST_READ_LIMIT = 16 * 1024 * 1024
+
+
+def _skips_in(raw: bytes) -> frozenset[PurePath] | None:
+    """The data-home-relative paths the manifest *raw* lists under ``skipped``.
+
+    ``None`` when *raw* is not a manifest object with a ``skipped`` list.
+    Both slash spellings are accepted so a Windows omission preserves live data on POSIX.
+    """
+    try:
+        manifest = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    skipped = manifest.get("skipped") if isinstance(manifest, dict) else None
+    if not isinstance(skipped, list):
+        return None
+    return frozenset(
+        PurePath(PureWindowsPath(entry["path"]).as_posix())
+        for entry in skipped
+        if isinstance(entry, dict) and isinstance(entry.get("path"), str) and entry["path"]
+    )
+
+
+def _recorded_skips(snap: Path) -> frozenset[PurePath] | None:
+    """What the EXTRACTED bundle *snap* lists as skipped; ``None`` with no skip record.
+
+    A replace restore asks this before it removes a live document the bundle lacks.
+    ``None`` (no manifest, or one with no ``skipped`` list) keeps the ordinary reading of
+    that absence: the source had none. The restore has already parsed this manifest whole
+    (``_manifest_components``), so it is read here with no size bound and no swallowed
+    error: either would turn a record this reader could not take in into that removal.
+    An ``OSError`` propagates, and the replace rolls back instead.
+    """
+    mf = snap / "MANIFEST.json"
+    if not mf.is_file():
+        return None
+    return _skips_in(mf.read_bytes())
+
+
+def _records_omission_of(skips: frozenset[PurePath] | None, rel: str) -> bool:
+    """Whether *skips* lists the data-home-relative *rel*, or a directory above it."""
+    if not skips:
+        return False
+    path = PurePath(rel)
+    return any(path == skip or skip in path.parents for skip in skips)
+
+
+def _bundle_lacks_all(bundle: Path, paths: list[str]) -> bool:
+    """Whether the published *bundle* is known to hold nothing at or under any of *paths*.
+
+    The ``--keep`` prune asks this of an OLDER bundle after a run that omitted *paths*
+    (data-home-relative). Its manifest must be readable with a ``skipped`` list, and no
+    regular-file member may sit at or under any requested path. A skip record alone
+    does not prove absence: ``db_unpinned_source`` can accompany a staged byte copy.
+
+    False otherwise, an unreadable archive or manifest included: a surplus bundle costs
+    disk, and a prune on a guess can cost the last copy of the data.
+    """
+    wanted = [PurePath(p) for p in paths]
+    manifest_read = False
+    try:
+        with tarfile.open(bundle) as tf:
+            for member in tf:
+                parts = PurePosixPath(member.name).parts
+                if len(parts) < 2:
+                    continue
+                if len(parts) == 2 and parts[1] == "MANIFEST.json" and not manifest_read:
+                    if not member.isfile() or member.size > _MANIFEST_READ_LIMIT:
+                        return False
+                    handle = tf.extractfile(member)
+                    skips = _skips_in(handle.read()) if handle is not None else None
+                    if skips is None:
+                        return False
+                    manifest_read = True
+                    continue
+                rel = PurePath(*parts[1:])
+                if member.isfile() and any(rel == p or p in rel.parents for p in wanted):
+                    return False
+    except (OSError, EOFError, tarfile.TarError, zlib.error):
+        return False
+    return manifest_read
 
 
 def _bundle_carries_named_stores(snap: Path) -> bool:

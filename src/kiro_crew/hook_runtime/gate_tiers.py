@@ -6,7 +6,7 @@ another tier. A tier body answers one question about one call and returns a
 ``ToolHookResult`` through its counted factories, or ``None`` to let the next row
 decide. :class:`GateFacts` carries the call, the surface asking, and the values
 the tiers derive from them, derived on first use from one platform-context
-snapshot per judgement (the effective deny set is resolved twice from it).
+snapshot per judgement (the effective deny set is resolved once from it).
 
 Composed onto ``kiro_crew.hooks``; see :mod:`kiro_crew.hook_runtime`. The tier
 bodies read the facade's globals at call time, so a test that patches
@@ -26,7 +26,6 @@ if TYPE_CHECKING:
         _GATE_TIER_KINDS,
         _HOST_SEARCH_BUILTIN_TOOLS,
         _READ_ONLY_TOOL_KINDS,
-        KIRO_TOOL_ALIASES,
         GateRule,
         GateTier,
         HookManager,
@@ -38,12 +37,14 @@ if TYPE_CHECKING:
         _builtin_app_for_agent,
         _cu_read_only_auto_approve,
         _governance_denial,
+        _grant_matches,
         _host_builtin_alias,
         _is_declared_builtin_mcp_server,
         _is_deepseek_read_only_builtin,
         _is_first_party_app,
         _is_first_party_read_only_mcp_tool,
         _is_harness_read_only_builtin,
+        _is_host_file_read_builtin_call,
         _is_host_read_only_builtin,
         _is_host_search_builtin_call,
         _normalize_tool_name,
@@ -51,6 +52,7 @@ if TYPE_CHECKING:
         _search_deny_target,
         _tool_matches,
         audit_bash_exfiltration,
+        builtin_names,
         command_invokes_git,
         current_context,
         deepseek_policy_alias,
@@ -81,9 +83,9 @@ class GateFacts:
     each computed on first use and kept for the rest of the judgement; the pure
     projections of the frozen call (the canonical MCP name, the governance
     reference, the exempt command) are simply recomputed. The effective deny set is
-    resolved twice, both times against the one snapshot: once for the enabled rule
-    ids and once for the deny-rules tier. Two consequences matter. The platform
-    context is read ONCE per call (:meth:`snapshot`), so a live ceiling refresh
+    resolved once against the one snapshot, and both its readers take that one
+    result: the enabled rule ids and the deny-rules tier. Two consequences matter.
+    The platform context is read ONCE per call (:meth:`snapshot`), so a live ceiling refresh
     cannot land between two reads and judge one call half under the old ceiling
     and half under the new one. And a value no tier reaches is never computed -- a
     call the first tier denies reads neither the context nor the effective deny
@@ -105,6 +107,7 @@ class GateFacts:
         classifier_only: bool,
         trust_reads: bool = False,
         deny_waivers: frozenset[str] = frozenset(),
+        pre_tool_hooks_fire: bool = False,
     ) -> None:
         self.manager = manager
         self.call = call
@@ -121,9 +124,13 @@ class GateFacts:
         #: read-only tier alone (``_tier_read_only``), for the first-party MCP
         #: proof; no deny tier, governance or grant tier consults it.
         self.trust_reads = trust_reads
+        #: The surface runs the PreToolUse hooks on this request whatever the gate
+        #: answers. Read by ``_tier_batch_guard_grant`` alone, to answer a grant a
+        #: hook held (``ToolCall.spec_hook_held``); no deny tier consults it.
+        self.pre_tool_hooks_fire = pre_tool_hooks_fire
         #: Why this call will ask when no row decides it, for the person who
-        #: answers the prompt. Set only by :func:`grant_spec_builtin`; the gate's
-        #: fall-through ``allow`` carries it as its reason. Never read to decide.
+        #: answers the prompt. Set by :func:`grant_spec_builtin` and the parent-limits
+        #: row; the fall-through ``allow`` carries it as its reason. Never read to decide.
         self.ask_note = ""
         self._memo: dict[str, Any] = {}
 
@@ -241,7 +248,7 @@ class GateFacts:
         input vetting) keep passing."""
         return self._once(
             "enabled_ids",
-            lambda: security.enabled_rule_ids(self.manager._effective_denied(self.ctx)),
+            lambda: security.enabled_rule_ids(self.denied_regexes),
         )
 
     @property
@@ -355,7 +362,10 @@ class GateFacts:
 
         def compute() -> list[str]:
             call = self.call
-            targets = [self.judged_normalized, self.judged_title]
+            # A title without a display prefix normalizes to itself, and a deny
+            # verdict depends only on the string, so each distinct form is asked
+            # once: a shell parse of a long command is the gate's biggest cost.
+            targets = list(dict.fromkeys((self.judged_normalized, self.judged_title)))
             if self.canonical_mcp_name:
                 targets.append(self.canonical_mcp_name)
             if call.mcp_tool and call.mcp_tool not in targets:
@@ -455,7 +465,7 @@ class GateFacts:
         of a call the client did not classify as a shell call: the title and the
         ACP ``kind`` are agent-influenced. A KAS id is read under the kiro-cli
         names it may be admitted as, never a deny-only one, and every name with a
-        row must lack ``commands`` (``code`` keeps it). Enterprise only, so the
+        row must lack ``commands`` (``code`` keeps it). LTS only, so the
         ``oss`` gate is unchanged.
         """
         from kiro_crew import edition
@@ -463,7 +473,7 @@ class GateFacts:
 
         call = self.call
         if (
-            not edition.is_enterprise()
+            not edition.is_lts()
             or not call.identity_trusted
             or call.identity_unreadable
             or call.is_shell
@@ -513,16 +523,18 @@ def _tier_unverifiable_shell(facts: GateFacts, tier: GateTier) -> ToolHookResult
         return ToolHookResult.deny(
             "Blocked: shell command could not be verified for security policy (deny-by-default)"
         )
-    # The frame PRESENTED an MCP server or tool name longer than Crew's own tool
-    # surface admits (``ToolCall.identity_unreadable``). ``mcp_tool`` is empty
-    # because the name could not be retained, not because there was none, so the
-    # exact ``@server/tool`` deny it may be under cannot be checked below, and
-    # judging it by title would hand a denied tool to the grant tiers. Denied
+    # The frame PRESENTED an MCP server or tool name Crew cannot read
+    # (``ToolCall.identity_unreadable``; the reason names which check). ``mcp_tool``
+    # is empty because the name could not be retained, not because there was none,
+    # so the exact ``@server/tool`` deny it may be under cannot be checked below,
+    # and judging it by title would hand a denied tool to the grant tiers. Denied
     # outright, the same shape as a shell command that cannot be read.
     if call.identity_unreadable:
+        from kiro_crew.deny_notice import unreadable_identity_clause
+
+        clause = unreadable_identity_clause(call.identity_unreadable_reason)
         return ToolHookResult.deny(
-            "Blocked: MCP tool identity could not be read (name over the "
-            "tool-surface bound; deny-by-default)"
+            f"Blocked: MCP tool identity could not be read ({clause}; deny-by-default)"
         )
     return None
 
@@ -594,11 +606,12 @@ def _rule_sensitive_path(facts: GateFacts, target: str) -> str | None:
     tool, not a file, so resolving it as a path is a category error that under a
     resolver stall refused the call fail-closed with a "Path:" wording naming no
     path. Only an exact verified-identity match is spared; any other title, and
-    every argument, stays gated.
+    every argument, stays gated. A proven fetch's URL title is spared too (``names_fetch_url``).
     """
     return (
         sensitive_path_refusal(target)
         if target not in (facts.exempt_command, facts.exempt_identity)
+        and not (target == facts.judged_normalized and facts.call.names_fetch_url(target))
         else None
     )
 
@@ -979,10 +992,9 @@ def _tier_governance(facts: GateFacts, tier: GateTier) -> ToolHookResult | None:
 
         # claude states no _meta.kiro identity: its read built-in is named by
         # harness_builtin_tool, so a ceiling's deny on web_search binds it too.
-        # A title that is the harness's own name for that built-in (pi's
-        # ``read`` beside ``fs_read``) is the same ONE tool,
-        # asked as one identity as deepseek's is below; any other title is still
-        # asked on its own.
+        # A title that is the harness's own name for that built-in (pi's ``read``
+        # beside ``fs_read``) is the same ONE tool, asked as one identity as
+        # deepseek's is below; any other title is still asked on its own.
         builtin = call.harness_builtin_tool
         if not call.mcp_server and is_harness_read_alias(call.title, builtin):
             alias_groups = ((call.title, builtin),)
@@ -1007,6 +1019,10 @@ def _tier_governance(facts: GateFacts, tier: GateTier) -> ToolHookResult | None:
     own_scopes = facts.governance_own_scopes
     if "tools" in own_scopes and not alias_groups and call.mcp_tool not in identity:
         identity = (*identity, call.mcp_tool)
+    # A shell call's title may not carry its command (KAS titles it "Run Command"),
+    # so it is judged under ``commands`` on its recovered command alone. The first
+    # tier has already refused a shell call whose command could not be recovered.
+    shell_command = call.command if call.is_shell and call.command else ""
     gov_reason = _governance_denial(
         facts.ctx,
         call.title,
@@ -1017,11 +1033,13 @@ def _tier_governance(facts: GateFacts, tier: GateTier) -> ToolHookResult | None:
         call.raw_params,
         diff_path=call.diff_path,
         mcp_ref=facts.governance_mcp_ref,
+        mcp_identity_trusted=call.identity_trusted,
         extra_titles=identity,
         alias_groups=alias_groups,
         deny_aliases=deny_aliases,
         spawn_target=call.spawn_target,
         own_scopes=own_scopes,
+        shell_command=shell_command,
     )
     if gov_reason:
         return ToolHookResult.deny_policy(gov_reason)
@@ -1049,11 +1067,11 @@ def _tier_app_own_server(facts: GateFacts, tier: GateTier) -> ToolHookResult | N
     prompt-injected agent can title a Bash call ``mcp__<app>:srv__x``, but kiro-cli
     only sets ``mcp_server`` for a genuine MCP-served call, so a forged shell/host
     title carries an empty server name and never matches (fail-closed). Restricted
-    to builtins on purpose: only a builtin's server is provably first-party. A
+    to first-party apps on purpose: a builtin, or a former builtin adopted from its
+    pin under repository-bound trust (``apps/builtin_adoption_gate.py``). A
     THIRD-PARTY app's server is arbitrary installed code whose internals the gate
-    cannot see, so its own-server calls are NOT auto-approved here -- the OS
-    sandbox it runs under and the third-party admission gate bound its behavior
-    instead.
+    cannot see, so its own-server calls are NOT auto-approved here; the OS sandbox
+    and the third-party admission gate bound its behavior instead.
 
     Placed AFTER every deny tier and governance in the table, so a ceiling/profile
     can still deny even a builtin's own server and every sensitive-path / keystone
@@ -1068,9 +1086,10 @@ def _tier_app_own_server(facts: GateFacts, tier: GateTier) -> ToolHookResult | N
     that prefix from the MUTABLE global MCP config, so a ``<app>:evil`` entry that
     landed there (not declared by the app) would otherwise be trusted. The server
     must be DECLARED in the app's SHIPPED manifest
-    (``_is_declared_builtin_mcp_server``, an in-memory set warmed at boot from
-    immutable manifests -- same discipline as ``_BUILTIN_APP_NAMES``) so only a
-    genuinely app-own server auto-approves.
+    (``_is_declared_builtin_mcp_server``, an in-memory set warmed at boot and after
+    every app lifecycle or trust change from
+    immutable manifests, adopted servers re-checked against them, like
+    ``_BUILTIN_APP_NAMES``) so only a genuinely app-own server auto-approves.
 
     An app identity is recovered for a builtin whose slot carries NONE. Only a
     request with an authenticated app scope sets ``Slot._app``, so a builtin whose
@@ -1143,6 +1162,9 @@ def _operator_confirms(facts: GateFacts, grant_targets: tuple[str, ...]) -> bool
     if patterns:
         call = facts.call
         targets = [*grant_targets, call.title, facts.normalized]
+        if not call.mcp_server and call.mcp_tool:
+            # A built-in answers to its aliases too (``run_command`` -> ``execute_bash``).
+            targets += builtin_names(call.mcp_tool)
         if call.mcp_server:
             tool_ref = mcp_identity_ref(call.mcp_server, call.mcp_tool)
             targets += [tool_ref, f"Running: {tool_ref}", mcp_identity_ref(call.mcp_server, "")]
@@ -1154,7 +1176,7 @@ def _operator_confirms(facts: GateFacts, grant_targets: tuple[str, ...]) -> bool
 
 
 def _tier_operator_grants(facts: GateFacts, tier: GateTier) -> ToolHookResult | None:
-    """The operator's ``auto_approve_tools`` patterns.
+    """The operator's ``auto_approve_tools`` patterns and per-tool identity grants.
 
     Matched against both the original title (preserves "Running: "/"Reading "
     prefixes) and the normalized name (stripped), so "Running: *" and bare
@@ -1180,6 +1202,13 @@ def _tier_operator_grants(facts: GateFacts, tier: GateTier) -> ToolHookResult | 
     (over-denying is safe); a grant may not. An identity that is present but
     unproven falls back to the title, exactly as before.
 
+    ``auto_approve_tool_identities`` (the grants the approval card's "Always
+    allow this tool" and the MCP tool list write) uses case-insensitive literal
+    equality against a verified identity, never glob or path normalization and
+    never the title: a shell call's title can be the model's
+    own ``description``, so one reading ``@ops/list`` must not win that grant.
+    ``confirm_tools`` outranks it exactly as it outranks ``auto_approve_tools``.
+
     ``classifier_only`` skips this tier (see the app-own-server tier for why).
     """
     if facts.classifier_only:
@@ -1199,9 +1228,19 @@ def _tier_operator_grants(facts: GateFacts, tier: GateTier) -> ToolHookResult | 
         identity_grant = False
     if _operator_confirms(facts, grant_targets):
         return None
+    # Observe-only launch check; imported here so the tool list stays light.
+    from kiro_crew.tool_grant_launch_audit import observe_granted_call
+
     for pattern in facts.config.auto_approve_tools:
-        if any(_tool_matches(pattern, target) for target in grant_targets):
+        if any(_grant_matches(pattern, target) for target in grant_targets):
+            if identity_grant:
+                observe_granted_call(facts.call, facts.agent, "pattern")
             return ToolHookResult.auto_approve(identity_grant=identity_grant)
+    if identity_ref and any(
+        grant.lower() == identity_ref.lower() for grant in facts.config.auto_approve_tool_identities
+    ):
+        observe_granted_call(facts.call, facts.agent, "identity")
+        return ToolHookResult.auto_approve(identity_grant=True)
     if identity_ref:
         # Runtime breadcrumb for the deliberate title-match exclusion: a pattern
         # that matches the agent-authored title does not grant an
@@ -1209,43 +1248,85 @@ def _tier_operator_grants(facts: GateFacts, tier: GateTier) -> ToolHookResult | 
         # symptom is a card nobody answers, so say once per (pattern, identity)
         # which rewrite restores the grant.
         for pattern in facts.config.auto_approve_tools:
-            if _tool_matches(pattern, call.title) or _tool_matches(pattern, facts.normalized):
+            if _grant_matches(pattern, call.title) or _grant_matches(pattern, facts.normalized):
                 _note_title_only_grant_pattern(pattern, identity_ref)
     return None
 
 
 def _spec_builtin_names(call: ToolCall) -> tuple[str, ...]:
-    """Every name a KAS built-in call answers to on the grant plane.
-
-    Its stamped id, kiro-cli's spelling of that id (``shell`` -> ``execute_bash``),
-    the kiro-cli policy names that are the SAME work (``read_file`` -> ``fs_read``),
-    and for a shell call both of KAS's shell tools. A deny-only alias is left out: ``delete_file`` is governed under
-    ``fs_write`` but a ``fs_write`` grant never mounted it, so it never approves it.
-    """
-    raw = call.mcp_tool
-    names = [raw, KIRO_TOOL_ALIASES.get(raw, raw)]
-    may_admit, _deny_only = policy_alias_split(raw)
-    names.extend(may_admit)
-    if "execute_bash" in names:
-        # KAS's one built-in alias pair: both shell tools reach the permission
-        # frame as ``run_command``, so a grant of either names this call.
-        names.append("execute_pwsh")
-    return tuple(dict.fromkeys(n for n in names if n))
+    """Every name a KAS built-in call answers to on the grant plane (``tool_names.builtin_names``)."""
+    return builtin_names(call.mcp_tool)
 
 
 def _spec_command_granted(call: ToolCall, names: tuple[str, ...]) -> bool:
     """Whether a spec's ``toolsSettings.shell.allowedCommands`` grants this call.
 
     Only a shell call (kiro-cli's ``execute_bash`` among its names) with its
-    command recovered by the host and plain, or a chain of plain commands, each of
+    command recovered by the host and plain once its plain redirects are taken off,
+    or a chain of plain commands, each of
     which one of ``spec_granted_commands`` matches whole
     (:func:`_command_matches_any`), as kiro-cli anchors each entry at both ends. Each entry is read
     by :mod:`kiro_crew.platform.allowed_commands`, which accepts only the syntax
     both engines read alike and matches it in linear time; any other grants nothing.
+    Every file a redirect opens must pass Crew's floors
+    (:func:`kiro_crew.platform.redirect_floor.redirects_clear`).
     """
     if not call.spec_granted_commands or "execute_bash" not in names or not call.is_shell:
         return False
-    return _command_matches_any(call.command, call.spec_granted_commands)
+    from kiro_crew.platform.redirect_floor import redirects_clear
+
+    return _command_matches_any(call.command, call.spec_granted_commands) and redirects_clear(
+        call.command, call.spec_write_cwd
+    )
+
+
+def _spec_write_granted(call: ToolCall, names: tuple[str, ...]) -> bool:
+    """Whether a spec's write ``allowedPaths`` grants this call.
+
+    Only a file write (kiro-cli's ``fs_write`` among its names, so never a
+    deny-only alias such as ``delete_file``) whose every target one of
+    ``spec_granted_paths`` covers, as written and symlink-resolved
+    (:func:`_write_target_uncovered`, the ``spec-write-allowlist`` row's own
+    reading). A write whose targets cannot all be read grants nothing.
+    """
+    if not call.spec_granted_paths or "fs_write" not in names:
+        return False
+    candidates = edit_target_candidates(call.raw_params, call.diff_path, tool_kind=call.kind)
+    if candidates.truncated or candidates.unanchored or not candidates:
+        return False
+    return all(
+        _write_target_uncovered(target, call.spec_granted_paths, call.spec_write_cwd) is None
+        for target in candidates
+    )
+
+
+def _spec_read_granted(call: ToolCall, names: tuple[str, ...]) -> bool:
+    """Whether a spec's read ``allowedPaths`` grants this call.
+
+    Only KAS's ``read_file`` (kiro-cli's ``fs_read`` among its names) with exactly
+    one target, which one of ``spec_granted_read_paths`` covers as written and
+    symlink-resolved (:func:`_write_target_uncovered`), and which is a file now.
+    The last check keeps the read to that file: on a miss ``read_file`` retries
+    another name (a leading folder dropped, a whitespace variant beside it) that
+    no entry was checked against. KAS expands only ``~`` and ``~/``, so a
+    ``~user`` target grants nothing. Any other read keeps its prompt.
+    """
+    if not call.spec_granted_read_paths or "fs_read" not in names:
+        return False
+    if call.mcp_tool != "read_file":
+        return False
+    targets = target_paths(call.raw_params)
+    if targets.truncated or len(targets) != 1:
+        return False
+    target = targets[0]
+    if target.startswith("~") and target != "~" and not target.startswith("~/"):
+        return False
+    patterns, cwd = call.spec_granted_read_paths, call.spec_write_cwd
+    if _write_target_uncovered(target, patterns, cwd) is not None:
+        return False
+    # shortcut: a file removed between this check and KAS's read lets the retry
+    # run; upgrade if KAS ever reads the approved path only.
+    return os.path.isfile(os.path.join(cwd, os.path.expanduser(target)))
 
 
 def _spec_command_composed(call: ToolCall, names: tuple[str, ...], patterns: Sequence[str]) -> bool:
@@ -1278,11 +1359,12 @@ def _tier_spec_shell_allowlist(facts: GateFacts, tier: GateTier) -> ToolHookResu
 
     On kiro-cli such a spec refuses every shell command its ``allowedCommands``
     do not match. KAS and claude have no rule for it, so the KAS session handle and
-    the claude direct client stamp the spec's usable patterns on their own agent's
-    permission requests
+    the claude direct client stamp the spec's usable patterns (then each entry Kiro
+    Crew cannot read, which matches nothing and which the refusal names) on their
+    own agent's permission requests
     (``AcpEvent.spec_shell_allowlist``; ``None`` when the spec does not set it, a
-    sub-session's or native KAS sub-agent's request carries ``None`` too, a native
-    claude sub-agent's the parent's), and this row
+    sub-session's request carries ``None`` too, a native KAS or claude
+    sub-agent's the parent's), and this row
     refuses a shell call (kiro-cli's ``execute_bash`` among its names, no MCP
     server behind it) unless its recovered command passes the same match the
     ``spec-builtin-grant`` row grants by (:func:`_spec_command_granted`: plain, or
@@ -1300,18 +1382,37 @@ def _tier_spec_shell_allowlist(facts: GateFacts, tier: GateTier) -> ToolHookResu
         return None
     if _command_matches_any(call.command, allowlist):
         return None
+    if call.spec_shell_readonly and _command_is_read_only(call.command):
+        # `autoAllowReadonly: true`: kiro-cli runs a read-only command its
+        # allowlist does not match. It goes on to the rows below, where the
+        # read-only row answers it, and nothing a deny row refused comes back.
+        return None
     if _spec_command_composed(call, ("execute_bash",), allowlist):
         return ToolHookResult.deny_policy(
-            "Blocked by this agent's spec: toolsSettings.execute_bash.denyByDefault is set "
+            "Blocked by this agent's spec: its shell settings set denyByDefault "
             "and this command matches allowedCommands, but a chain (&&, ||, ;, |) matches only "
             "when every command in it does and it holds no quote, backslash, non-ASCII "
-            "character or --%, and >, <, $() or backticks never match. "
+            "character or --%, and $(), backticks or a redirect before the command never "
+            "match. "
             "Run the script alone, or move the pipeline into the script."
         )
+    from kiro_crew.platform import allowed_commands
+
+    # The projection carries each entry Kiro Crew cannot read; it matched nothing
+    # above, and naming it is all an unattended run's record can show of it.
     return ToolHookResult.deny_policy(
-        "Blocked by this agent's spec: toolsSettings.execute_bash.denyByDefault is set "
+        "Blocked by this agent's spec: its shell settings set denyByDefault "
         "and the command matches none of its allowedCommands"
+        + allowed_commands.unreadable_note(tuple(allowlist))
     )
+
+
+def _command_is_read_only(command: str | None) -> bool:
+    """Whether *command* is one the read-only row answers: recovered, not running
+    git, and read-only by the bash classifier (:func:`_tier_read_only`)."""
+    if not command:
+        return False
+    return not command_invokes_git(command) and is_read_only_bash(command)
 
 
 def _is_spec_write_call(call: ToolCall) -> bool:
@@ -1324,7 +1425,7 @@ def _is_spec_write_call(call: ToolCall) -> bool:
 
 
 def _write_target_uncovered(target: str, patterns: Sequence[str], cwd: str) -> str | None:
-    """Why the write *target* is not covered by *patterns*, or ``None`` when it is.
+    r"""Why the write *target* is not covered by *patterns*, or ``None`` when it is.
 
     ``~`` is expanded, as kiro-cli expands it, and a relative target is joined to
     *cwd*, the session's own directory, which KAS resolves it against; with no
@@ -1336,12 +1437,23 @@ def _write_target_uncovered(target: str, patterns: Sequence[str], cwd: str) -> s
     entries' own directory parts resolved, as kiro-cli canonicalizes each entry,
     so an entry written through a link still covers its real directory.
     Resolution is bounded: one that does not complete, or fails, leaves the
-    target uncovered.
-    """
+    target uncovered. On Windows a local-drive alias (``\\?\C:\...``) is judged as its plain
+    spelling only when Win32 reads that spelling as written, so both open one file; UNC never."""
     from kiro_crew.platform import allowed_paths
+    from kiro_crew.platform_compat_links import names_a_verbatim_only_file
+    from kiro_crew.security import paths_resolver
     from kiro_crew.security.paths_resolver import PathResolutionStalled, _resolved_forms_bounded
 
-    expanded = os.path.expanduser(target)
+    raw = os.path.expanduser(target)
+    expanded = paths_resolver._fold_windows_alias(raw)
+    plain = os.path.normcase(expanded)
+    if expanded != raw and (  # kept raw where Win32 opens another file than the plain spelling
+        os.path.normcase(os.path.abspath(expanded)) != plain
+        or (raw.startswith(("\\\\?\\", "\\??")) and "/" in raw)  # verbatim "/", or rooted \??/
+        or plain.endswith(":\\")  # the volume, not the folder
+        or names_a_verbatim_only_file("\\\\?\\" + expanded)
+    ):
+        expanded = raw
     if not os.path.isabs(expanded):
         if not os.path.isabs(cwd):
             return "it is a relative path and the session directory is unknown"
@@ -1398,8 +1510,8 @@ def _tier_spec_write_allowlist(facts: GateFacts, tier: GateTier) -> ToolHookResu
     cover, instead of asking. KAS and claude have no rule for it, so the KAS session
     handle and the claude direct client stamp the spec's usable entries, anchored
     at the session's directory, on their own agent's permission requests (``AcpEvent.spec_write_allowlist``; ``None`` when
-    the spec does not set it, and on a sub-session's or native KAS sub-agent's
-    request; a native claude sub-agent's carries the parent's), and this row refuses a file write (:func:`_is_spec_write_call`, no
+    the spec does not set it, and on a sub-session's request; a native KAS or
+    claude sub-agent's carries the parent's), and this row refuses a file write (:func:`_is_spec_write_call`, no
     MCP server behind it) unless every target it names is covered
     (:func:`_write_target_uncovered`, matched by
     :mod:`kiro_crew.platform.allowed_paths`). A write whose targets cannot all be
@@ -1414,7 +1526,7 @@ def _tier_spec_write_allowlist(facts: GateFacts, tier: GateTier) -> ToolHookResu
     allowlist = call.spec_write_allowlist
     if allowlist is None or call.mcp_server or not _is_spec_write_call(call):
         return None
-    prefix = "Blocked by this agent's spec: toolsSettings.fs_write.fallbackAction is deny and "
+    prefix = "Blocked by this agent's spec: its write settings set fallbackAction to deny and "
     candidates = edit_target_candidates(call.raw_params, call.diff_path, tool_kind=call.kind)
     if candidates.truncated or candidates.unanchored or not candidates:
         return ToolHookResult.deny_policy(prefix + "the write's target path could not be read")
@@ -1423,6 +1535,61 @@ def _tier_spec_write_allowlist(facts: GateFacts, tier: GateTier) -> ToolHookResu
         if why is not None:
             return ToolHookResult.deny_policy(f"{prefix}{why}: {target}")
     return None
+
+
+def _tier_spec_denies(facts: GateFacts, tier: GateTier) -> ToolHookResult | None:
+    """A KAS spec's checked ``deniedCommands`` / write ``deniedPaths``: refuse a call
+    of the session's own agent that one names, on every approval policy
+    (:mod:`kiro_crew.platform.spec_denied_gate`). Only ever refuses."""
+    from kiro_crew.platform.spec_denied_gate import spec_denies_refusal
+
+    reason = spec_denies_refusal(facts.call, _spec_builtin_names(facts.call))
+    return None if reason is None else ToolHookResult.deny_policy(reason)
+
+
+def _tier_spec_unjudged_denies(facts: GateFacts, tier: GateTier) -> ToolHookResult | None:
+    """A Bot worker's ``deniedCommands`` entries that neither KAS nor the gate can
+    judge: refuse that agent's shell calls that are not read-only.
+
+    The KAS projection records them for a Bot's worker only
+    (``kas_spec_denies.with_unjudged_denies``), and the session handle stamps them
+    on its own agent's requests and a native KAS sub-agent's
+    (``AcpEvent.spec_unjudged_denies``; empty on every other session and on a
+    sub-session's request). A worker runs under its Bot's
+    Permissions, and under Trust an ask is answered for the person, so an entry
+    nobody can check must not reach an ask: this row refuses a shell call (kiro-cli's
+    ``execute_bash`` among its names, no MCP server behind it) unless its recovered
+    command is one the read-only row answers (:func:`_command_is_read_only`), which
+    no such entry blocks. Gate-only entries carry a conditional flag in the record and
+    hold unless ``spec_denied_gate.shell_denies_match`` returns a definite
+    no-match. The earlier ``spec-denies`` row uses that same judge to refuse
+    matches. A deny holds on every policy.
+
+    shortcut: an entry with a regex alternation (``(\\s|$)``) is unjudged; teach
+    ``allowed_commands.parse`` alternation inside a group to refuse only matches.
+    """
+    call = facts.call
+    unjudged = call.spec_unjudged_denies
+    if not unjudged or call.mcp_server:
+        return None
+    if not call.is_shell and "execute_bash" not in _spec_builtin_names(call):
+        return None
+    if _command_is_read_only(call.command):
+        return None
+    from kiro_crew.agent_sdk.kas_tool_view import unjudged_denies_for_command
+
+    unjudged = unjudged_denies_for_command(unjudged, call.command)
+    if not unjudged:
+        return None
+    # The first three are named and the rest counted. A literal: the tiers run on
+    # ``hooks``' globals (``compose``), where a module constant here is unbound.
+    named = ", ".join(unjudged[:3])
+    more = len(unjudged) - 3
+    return ToolHookResult.deny_policy(
+        "Blocked by this agent's spec: Kiro Crew cannot check some of its "
+        f"deniedCommands ({named}{f' and {more} more' if more > 0 else ''}), "
+        "so this command cannot run on the Bot's worker"
+    )
 
 
 def _tier_spec_builtin_grant(facts: GateFacts, tier: GateTier) -> ToolHookResult | None:
@@ -1456,7 +1623,8 @@ def _tier_spec_builtin_grant(facts: GateFacts, tier: GateTier) -> ToolHookResult
 
     A shell call reaches here only with its command recovered: the first row denies
     one whose command it could not read. The surface's own checks that follow an
-    auto-approve (the name-grant shim, PreToolUse script hooks) still run.
+    auto-approve still run: the name-grant shim, and PreToolUse script hooks where the
+    surface fires them.
 
     The body is :func:`grant_spec_builtin` with no extra condition.
     """
@@ -1481,14 +1649,28 @@ def grant_spec_builtin(
         return None
     call = facts.call
     granted = call.spec_granted_builtins
-    if not (granted or call.spec_granted_commands):
+    if not (
+        granted
+        or call.spec_granted_commands
+        or call.spec_denied_grant
+        or call.spec_granted_paths
+        or call.spec_granted_read_paths
+    ):
         return None
     if not call.kas_builtin_ids or not call.identity_trusted:
         return None
     if call.mcp_server or not call.mcp_tool:
         return None
     names = _spec_builtin_names(call)
-    if not any(name in granted for name in names) and not _spec_command_granted(call, names):
+    from kiro_crew.platform.spec_denied_gate import denied_grant_applies
+
+    if (
+        not any(name in granted for name in names)
+        and not _spec_command_granted(call, names)
+        and not denied_grant_applies(call, names)
+        and not _spec_write_granted(call, names)
+        and not _spec_read_granted(call, names)
+    ):
         if _spec_command_composed(call, names, call.spec_granted_commands):
             from kiro_crew.platform.allowed_commands import COMPOSITION_NOTICE
 
@@ -1507,14 +1689,17 @@ def grant_spec_builtin(
 
 
 def _tier_batch_guard_grant(facts: GateFacts, tier: GateTier) -> ToolHookResult | None:
-    """A write-class MCP tool the agent spec auto-approves, which the batch write
-    guard kept at ``ask`` on KAS (``batch_guard.withhold_write_auto_approval``).
+    """An MCP tool the agent spec auto-approves that KAS keeps at ``ask``: a write the
+    batch write guard holds (``batch_guard.withhold_write_auto_approval``), or a
+    tool a PreToolUse hook holds (``kas_hook_coverage.hook_held_grants``).
 
-    The guard runs inside ``approve_tool``, so a call the engine approves itself is
-    never judged. With the guard on, the projection gives each such write an
-    ``ask`` and records its ``@server/tool`` ref in ``spec_granted_builtins``; this
-    row answers the request it now raises, so the write still runs with no prompt,
-    and the transport's guard then refuses it only when it was batched with a read.
+    Neither the guard (in ``approve_tool``) nor the hook sees a call the engine
+    approves itself, so the projection records each ref (a write in
+    ``spec_granted_builtins``, a hook-held tool in ``spec_hook_held``) and this row
+    answers it: the grant runs unprompted, and the guard refuses a write batched with
+    a read. A hook-held ref is answered only when the surface fires the PreToolUse
+    hooks on the request (``pre_tool_hooks_fire``), so the hook still decides; on a
+    surface that does not say so (a channel bot's turn) the call keeps asking.
 
     A ``grant`` row, after every deny tier and governance, and only when all hold:
     not ``classifier_only``; the call's MCP identity is host-trusted; its
@@ -1530,7 +1715,8 @@ def _tier_batch_guard_grant(facts: GateFacts, tier: GateTier) -> ToolHookResult 
     if not call.identity_trusted or not call.mcp_server or not call.mcp_tool:
         return None
     ref = mcp_identity_ref(call.mcp_server, call.mcp_tool)
-    if not ref or ref not in call.spec_granted_builtins:
+    held = facts.pre_tool_hooks_fire and ref in call.spec_hook_held
+    if not ref or not (ref in call.spec_granted_builtins or held):
         return None
     from kiro_crew.platform.governance import may_skip_gate
     from kiro_crew.platform.governance_profiles import any_configured_profile_governs
@@ -1692,6 +1878,30 @@ def _tier_read_only(facts: GateFacts, tier: GateTier) -> ToolHookResult | None:
             mcp_identity_trusted=call.identity_trusted,
         )
         and not _operator_confirms(facts, (call.title, facts.normalized, call.mcp_tool))
+    ):
+        return ToolHookResult.auto_approve(read_only=True)
+    # kiro-cli's file reader (``read``), proven the same way
+    # (``_is_host_file_read_builtin_call``): its permission request carries no
+    # kind, so the allow-list below never sees it, and the title fallback has no
+    # ``Reading`` form. Only the file reader: ``web_fetch`` reaches the network.
+    # A confirm pattern may name it in the spec spelling, ``fs_read``.
+    if (
+        kind in ("", "read")
+        and _is_host_file_read_builtin_call(
+            call.mcp_tool,
+            call.mcp_server,
+            call.raw_params,
+            mcp_identity_trusted=call.identity_trusted,
+        )
+        and not _operator_confirms(
+            facts,
+            (
+                call.title,
+                facts.normalized,
+                call.mcp_tool,
+                _host_builtin_alias(call.mcp_tool, call.mcp_server),
+            ),
+        )
     ):
         return ToolHookResult.auto_approve(read_only=True)
     # Trust the SEMANTIC kind, as an ALLOW-list. ``kind`` is passed through

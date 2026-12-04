@@ -4,7 +4,7 @@
  * suites split from it; shared fixtures are in src/test/DrivePageTestUtils.tsx.
  */
 import { describe, it, expect, vi, beforeEach, onTestFinished } from 'vitest'
-import { screen, fireEvent, waitFor, within } from '@testing-library/react'
+import { screen, fireEvent, waitFor, within, act } from '@testing-library/react'
 import { renderWithProviders } from '../../test/helpers'
 import { i18nT } from '../../i18n/t'
 import { fmtBytes } from '../../i18n/format'
@@ -436,6 +436,37 @@ describe('DrivePage sections: drag and drop', () => {
     const strip = await screen.findByTestId('drive-upload-error')
     expect(strip.textContent).toContain('doomed.md')
   })
+
+  it('keeps focus on the rename Save while the move runs and refuses a second press', async () => {
+    // Native `disabled` on the rename Save while the move is out drops a
+    // keyboard user's focus to the page body. The button announces unavailable
+    // with `aria-disabled`, stays in the tab order, keeps focus, and the commit
+    // guard refuses a second press (one move, not two).
+    vi.mocked(awsControlApi.driveList).mockResolvedValue(listing)
+    let finish: (v: { moved: boolean }) => void = () => {}
+    vi.mocked(awsControlApi.driveMove).mockReturnValue(
+      new Promise((resolve) => { finish = resolve }) as ReturnType<typeof awsControlApi.driveMove>,
+    )
+    await renderDrive('drive')
+
+    await chooseFromMenu(await screen.findByTestId('drive-more'), 'drive-rename')
+    const input = await screen.findByTestId('drive-rename-input')
+    fireEvent.change(input, { target: { value: 'renamed.pdf' } })
+
+    const save = screen.getByTestId('drive-rename-save')
+    save.focus()
+    fireEvent.click(save)
+    fireEvent.click(save)
+    await waitFor(() => expect(save).toHaveAttribute('aria-disabled', 'true'))
+    expect(save).not.toBeDisabled()
+    expect(save).toHaveFocus()
+
+    await act(async () => finish({ moved: true }))
+    await waitFor(() =>
+      expect(screen.queryByTestId('drive-rename-input')).not.toBeInTheDocument(),
+    )
+    expect(awsControlApi.driveMove).toHaveBeenCalledTimes(1)
+  })
 })
 
 describe('DrivePage sections: move without a pointer', () => {
@@ -866,6 +897,42 @@ describe('DrivePage sections: keyboard paths and honest copy', () => {
     await waitFor(() => expect(screen.queryByTestId('share-dialog')).toBeNull())
     // Focus returns in a passive effect one tick after the dialog unmounts, so
     // a synchronous read races it under shard load; wait for it to settle.
+    await waitFor(() => expect(document.activeElement).toBe(trigger))
+  })
+
+  // A screen reader's activation, Switch Control and `element.click()` open a
+  // row menu with a click alone: no pointer or key event reaches the trigger,
+  // so only its `onClick` can remember it as the opener.
+  it.each([
+    { view: 'list', more: 'drive-more', share: 'drive-share' },
+    { view: 'grid', more: 'drive-grid-more', share: 'drive-grid-share' },
+    { view: 'search', more: 'drive-search-more', share: 'drive-search-share' },
+  ])('the share dialog returns focus to the $view menu that a click alone opened', async ({ view, more, share }) => {
+    stubDrivePresent()
+    vi.mocked(awsControlApi.driveList).mockResolvedValue({
+      files: [{ key: 'report.pdf', size: 2048, modified: '2026-08-20T00:00:00Z' }], folders: [],
+    })
+    vi.mocked(awsControlApi.driveSearch).mockResolvedValue({
+      results: [{ key: 'docs/deep/report.pdf', size: 55, modified: '2026-09-01T00:00:00Z' }], capped: false, limit: 200,
+    })
+    await renderDrive('drive')
+    await screen.findByTestId('drive-file')
+    if (view === 'grid') {
+      fireEvent.click(screen.getByTitle('Grid view'))
+      await screen.findByTestId('drive-grid')
+    }
+    if (view === 'search') {
+      fireEvent.change(screen.getByTestId('drive-search-input'), { target: { value: 'report' } })
+    }
+    const trigger = await screen.findByTestId(more)
+
+    // `detail: 0` is the click a screen reader or `element.click()` sends.
+    fireEvent.click(trigger, { detail: 0 })
+    fireEvent.click(await screen.findByTestId(share))
+    await findTrappedDialog('share-dialog')
+
+    fireEvent.keyDown(document, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByTestId('share-dialog')).toBeNull())
     await waitFor(() => expect(document.activeElement).toBe(trigger))
   })
 })

@@ -3,27 +3,48 @@ ladder, the channel target, and the linked-Slack and cross-surface legs."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
+import os
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
+from kiro_crew import redaction_seams
 from kiro_crew.dashboard.chat_utils import (
     RecoveryPayload,
     is_synthetic_recovery_item,
     slack_mirror_is_paused,
 )
+from kiro_crew.dashboard.session_notice_marks import _session_notice_is_new
+from kiro_crew.dashboard.slack_reconnect_wait import wait_for_slack_reconnect
 from kiro_crew.messaging.display_safety import redact_for_display
 from kiro_crew.messaging.egress import channel_egress_parts, send_channel_parts
-from kiro_crew.messaging.link import CHAT_TYPE_DIRECT, parse_session_key
-from kiro_crew.messaging.renderer import split_options_trailer
+from kiro_crew.messaging.link import (
+    CHAT_TYPE_DIRECT,
+    parse_session_key,
+    split_namespaced_channel_id,
+)
+from kiro_crew.messaging.outbound_files import (
+    OutboundFile,
+    extract_local_refs_off_loop,
+    iter_local_refs,
+    strip_url_syntax,
+)
+from kiro_crew.messaging.renderer import MIRROR_ECHO_LABEL, split_options_trailer
+from kiro_crew.messaging.upload_gate import uploads_restricted
 from kiro_crew.mirror_admission import admission_required, verify_mirror_admission
 from kiro_crew.platform import redact_via_context
+from kiro_crew.span_rewrite import rewrite_spans
 
 if TYPE_CHECKING:
     from kiro_crew.dashboard.chat_runner import (
         _RECIPIENT_LOGGED,
         _RECIPIENT_LOGGED_CAP,
         SLACK_NAMESPACE,
+        STOP_REASON_CANCELLED,
+        _reply_by_voice,
+        append_and_surface,
         code_channel_post_thread,
         logger,
         mirror_is_paused,
@@ -231,6 +252,28 @@ def _key_named_row_admitted(state: Any, session_key: str, link: Any) -> bool:
     moved one, one signed under a rotated key -- is refused, audited, and logged
     once naming the remedy: re-bind it from the conversation or the dashboard.
     """
+    if _key_named_row_verified(state, session_key, link):
+        return True
+    channel_type = str(getattr(link, "channel_type", "") or "channel")
+    _audit_admission_refusal(session_key, link)
+    _log_once(
+        ("unadmitted-key-named", channel_type, str(getattr(link, "channel_id", "") or "")),
+        logging.WARNING,
+        "cross-surface: a %s channel session's mirror row carries no valid gateway "
+        "admission (written before rows were signed, rewritten outside the gateway, or "
+        "signed under a rotated key); refusing the send. Re-bind it: send a message or "
+        "the channel's link command in that conversation, or re-link from the dashboard",
+        channel_type,
+    )
+    return False
+
+
+def _key_named_row_verified(state: Any, session_key: str, link: Any) -> bool:
+    """The decision :func:`_key_named_row_admitted` takes, with no audit and no log.
+
+    Also asked by the dashboard-turn leg after a refused send, to tell the user why
+    the reply did not reach the channel; it never admits anything the leg refused.
+    """
     if not admission_required(session_key):
         return True
     if verify_mirror_admission(session_key, link):
@@ -252,17 +295,6 @@ def _key_named_row_admitted(state: Any, session_key: str, link: Any) -> bool:
         # user id (Telegram, iMessage) and the cron leg's user-id rung, which
         # resolves the postable DM through the transport for exactly this peer.
         return True
-    channel_type = str(getattr(link, "channel_type", "") or "channel")
-    _audit_admission_refusal(session_key, link)
-    _log_once(
-        ("unadmitted-key-named", channel_type, str(getattr(link, "channel_id", "") or "")),
-        logging.WARNING,
-        "cross-surface: a %s channel session's mirror row carries no valid gateway "
-        "admission (written before rows were signed, rewritten outside the gateway, or "
-        "signed under a rotated key); refusing the send. Re-bind it: send a message or "
-        "the channel's link command in that conversation, or re-link from the dashboard",
-        channel_type,
-    )
     return False
 
 
@@ -589,16 +621,18 @@ async def _deliver_linked_slack_message(
     message: str,
 ) -> None:
     """Mirror one system message to a linked Slack thread."""
-    slack_client = getattr(state, "slack_client", None)
-    if slack_client is None:
-        return
-    if slack_mirror_is_paused(state, session_key):
-        return
     thread_ts = getattr(slot, "_slack_thread_ts", "")
     channel_id = getattr(slot, "_slack_channel", "")
     if (not thread_ts or not channel_id) and sessions is not None:
         thread_ts, channel_id = sessions.get_slack_link(session_key)
     if not (thread_ts and channel_id):
+        return
+    # A reconnect may have taken the client: post through the one it publishes.
+    await wait_for_slack_reconnect(state)
+    slack_client = getattr(state, "slack_client", None)
+    if slack_client is None:
+        return
+    if slack_mirror_is_paused(state, session_key):
         return
     try:
         # Top-level in a code channel, like every other post its session makes.
@@ -630,6 +664,245 @@ def _cross_surface_reply_text(segments: list[str], trailing: str) -> str:
     return "\n\n".join([*(e for e in earlier if e), segments[-1]])
 
 
+#: Refusal lines a mirrored reply's follow-up names before the rest collapse into a
+#: count -- the channel renderers' own budget.
+_MAX_REJECTION_LINES = 3
+
+
+def _local_file_name(path: str) -> str:
+    """The name a reader is shown for a local file at *path*, never the path."""
+    tail = path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    return _upload_display_name(tail)
+
+
+def _label_local_images(text: str) -> str:
+    """*text* with each local ``![alt](path)`` replaced by ``Image: <name>``.
+
+    The mirror never prints a path on this host: a picture it does not send is
+    named instead. The scan is the channel renderers' own
+    (``outbound_files.iter_local_refs``), so inline code, fences and remote
+    destinations are left as written. Blocking; call it off the event loop.
+    """
+    labels: list[tuple[int, int, str]] = []
+    for ref in iter_local_refs(text):
+        name = _local_file_name(strip_url_syntax(ref.dest))
+        labels.append((ref.start, ref.end, f"{_ECHO_IMAGE_PREFIX}{name}" if name else ""))
+    return rewrite_spans(text, labels)
+
+
+async def _mirror_upload_roots(state: Any, session_key: str) -> tuple[str, str]:
+    """``(cwd, scratch)`` a mirrored reply's pictures may come from, or ``("", "")``.
+
+    The live provider's own ``cwd`` and ``$KIROCREW_SCRATCH``, read the way the
+    channel dispatchers read them at ``bind_provider``; a reply is delivered after
+    its turn, so the provider that wrote it is still bound. A non-absolute cwd is
+    no root at all, and scratch counts only beside a valid cwd.
+    """
+    get_provider = getattr(getattr(state, "sessions", None), "get_provider", None)
+    provider = get_provider(session_key) if callable(get_provider) else None
+    root = str(getattr(provider, "cwd", "") or "")
+    if not os.path.isabs(root):
+        return "", ""
+    scratch = str(getattr(provider, "work_scratch_dir", None) or "")
+    return root, scratch if os.path.isabs(scratch) else ""
+
+
+async def _cross_surface_images(
+    state: Any, session_key: str, channel_type: str, text: str, limits: Any
+) -> tuple[str, list[OutboundFile], list[str]]:
+    """Pull a mirrored reply's local images out for upload; name every other one.
+
+    Returns ``(text, files, notes)``: the text with every local reference either
+    cut (it is in *files*) or replaced by ``Image: <name>``, the validated files, and
+    one ``Warning:`` line per refused reference, naming it rather than its path. *limits*
+    is the channel's answer for this conversation (``outbound_image_limits``, its
+    renderer's budgets), ``None`` where its renderer would send no picture there.
+    Every admission gate is the renderers' own: the shared ``uploads_restricted``
+    ceiling, extraction rooted at the provider's cwd and scratch only
+    (:func:`_mirror_upload_roots`), and the channel's budgets. A gate that does not
+    admit costs the picture, never the text.
+    """
+    # Off-loop like the renderers' scans; asked first so a reply with no picture
+    # costs no session probe and writes no restricted-session audit row.
+    if not await asyncio.to_thread(iter_local_refs, text):
+        return text, [], []
+    root, scratch = await _mirror_upload_roots(state, session_key)
+    if limits is None or not root:
+        return await asyncio.to_thread(_label_local_images, text), [], []
+    # circular import: the handlers package imports the dashboard chat world.
+    from kiro_crew.dashboard.handlers._shared import _probe_persisted_session
+
+    if await uploads_restricted(
+        state,
+        session_key,
+        channel_type=channel_type,
+        persisted_probe=_probe_persisted_session,
+    ):
+        return await asyncio.to_thread(_label_local_images, text), [], []
+    try:
+        result = await extract_local_refs_off_loop(
+            text, within_root=root, limits=limits, scratch_root=scratch
+        )
+    except Exception:
+        logger.warning("cross-surface: outbound image extraction failed", exc_info=True)
+        return await asyncio.to_thread(_label_local_images, text), [], []
+    operation = f"{channel_type}_mirror.upload_files"
+    if result.rejections:
+        sel().log_api_access(
+            caller=session_key,
+            operation=operation,
+            outcome="denied",
+            source=channel_type,
+            resources=f"{len(result.rejections)} rejection(s)",
+            # Only the closed reason CODES, never the LLM-authored destination.
+            error=",".join(sorted({item.reason for item in result.rejections})),
+        )
+    if result.files:
+        sel().log_api_access(
+            caller=session_key,
+            operation=operation,
+            outcome="allowed",
+            source=channel_type,
+            resources=f"{len(result.files)} file(s)",
+        )
+    notes = [
+        f"Warning: {_local_file_name(strip_url_syntax(item.dest)) or 'image'} not sent: {item.detail}"
+        for item in result.rejections[:_MAX_REJECTION_LINES]
+    ]
+    if len(result.rejections) > _MAX_REJECTION_LINES:
+        notes.append(f"Warning: …and {len(result.rejections) - _MAX_REJECTION_LINES} more")
+    body = await asyncio.to_thread(_label_local_images, result.rewritten_text.strip())
+    return body, list(result.files), notes
+
+
+async def _send_mirror_images(
+    transport: Any, link: Any, images: list[OutboundFile], notes: list[str]
+) -> None:
+    """Send each image through *transport*; add a ``Warning:`` line naming each that failed."""
+    for image in images:
+        try:
+            sent = await transport.send_outbound_image(
+                link.channel_id, image, thread_id=link.thread_id
+            )
+        except Exception:
+            logger.debug(
+                "cross-surface: image upload to %s raised", link.channel_type, exc_info=True
+            )
+            sent = False
+        if not sent:
+            # Extraction cut this reference out of the text, so a failed upload
+            # names the picture rather than leave a reply about a picture with no
+            # picture.
+            notes.append(f"Warning: Couldn't upload: {_local_file_name(image.path) or 'image'}")
+
+
+def _notice_unsigned_mirror_refusal(state: Any, slot: Any, session_key: str, link: Any) -> None:
+    """Tell the dashboard chat that its replies are not reaching the linked channel.
+
+    Called after the cross-surface leg resolved no target. Shown only when the
+    reason was a key-named mirror row whose admission does not hold
+    (:func:`_key_named_row_verified`) -- most often a row saved before rows were
+    signed -- because the refusal is otherwise visible only in a log, and the turn
+    looks delivered. Says what re-binds it. Decides nothing: the send was already
+    refused. Shown once per chat for each row; best-effort, never fails a turn.
+    """
+    if slot is None or link is None:
+        return
+    try:
+        channel_type = getattr(link, "channel_type", None)
+        # A registered transport means the channel type is one of ours, so no text
+        # off the agent-writable row reaches the notice.
+        if not isinstance(channel_type, str) or state.get_channel_transport(channel_type) is None:
+            return
+        if _key_named_row_verified(state, session_key, link):
+            return
+        text = (
+            f"This reply was not sent to the linked {channel_type} conversation. Its link "
+            "was saved before Kiro Crew signed links, or was changed outside Kiro Crew, so "
+            "sends to it are refused. To re-link it, send one message from that "
+            "conversation, or link the session again from the dashboard."
+        )
+        # Keyed on the location only: the admission field is agent-writable, so a
+        # mark over it could be churned to repeat the row and evict other marks.
+        mark = (channel_type, str(getattr(link, "channel_id", "") or ""))
+        if not _session_notice_is_new(slot, text, *mark):
+            return
+        append_and_surface(
+            state,
+            slot,
+            "notice",
+            text,
+            "msg msg-info",
+        )
+    except Exception:  # noqa: BLE001 - an informational row must never fail a turn
+        logger.debug("cross-surface: could not show the mirror refusal notice", exc_info=True)
+
+
+#: The channel the unlinked-origin notice speaks for. A Feishu DM row can carry its
+#: ``feishu:<open_id>`` origin with no binding (one saved by a build that did not bind
+#: Feishu conversations); there the origin spells the very location the inbound bind
+#: writes, and no session-resume pick can move the conversation, so one message from the
+#: DM links it to the session that answers there. Other channels get no notice: Discord,
+#: Teams and Webex spell the origin differently from the bound location, Telegram,
+#: Discord and Teams offer resume picks, WhatsApp and iMessage bind nothing, WeCom can push
+#: only into a conversation the user has written to, and Weixin, which binds as Feishu
+#: does, has no notice of its own.
+_UNLINKED_ORIGIN_CHANNEL = "feishu"
+
+
+async def _notice_unlinked_origin(state: Any, slot: Any, session_key: str) -> None:
+    """Tell the dashboard chat that its replies reach no channel, though one shows as linked.
+
+    Called after the cross-surface leg found no binding at all. A channel-born
+    session can hold only its namespaced origin in ``slack_channel_id`` and no
+    ``mirror`` row. The dashboard draws that origin as a live link, but this leg
+    sends through the ``mirror`` row alone, so every reply is dropped until a
+    message from the conversation binds the session that answers it
+    (``bind_origin_mirror``). Says so once per conversation, in the chat and at
+    WARNING, for a :data:`_UNLINKED_ORIGIN_CHANNEL` DM key whose origin is on that
+    channel, while the channel runs, the origin is not muted and the conversation
+    has not opted out. Decides nothing: nothing was sent. Best-effort, never fails
+    a turn.
+    """
+    if slot is None:
+        return
+    try:
+        sessions = state.sessions
+        origin = split_namespaced_channel_id(sessions.get_slack_link(session_key)[1])
+        parsed = parse_session_key(session_key)
+        if origin is None or parsed is None or parsed.chat_type != CHAT_TYPE_DIRECT:
+            return
+        channel_type, conversation_id = origin
+        if channel_type != _UNLINKED_ORIGIN_CHANNEL or parsed.surface != channel_type:
+            return
+        if state.get_channel_transport(channel_type) is None:
+            return
+        if mirror_is_paused(state, session_key, origin=True):
+            return
+        # Off the loop: this read promotes a legacy opt-out, which writes the map.
+        if await asyncio.to_thread(sessions.mirror_opt_out, session_key):
+            return
+        # Ids stay out of the WARNING, as out of the admission refusals above.
+        _log_once(
+            ("unlinked-origin", channel_type, conversation_id),
+            logging.WARNING,
+            "cross-surface: a %s channel session has no mirror binding to the "
+            "conversation it started in, so its dashboard replies are not sent there; "
+            "the next message from that conversation binds the session that answers it",
+            channel_type,
+        )
+        text = (
+            f"This reply was not sent to the {channel_type} conversation this session "
+            "started in, because this session is not linked to it. One message from "
+            "that conversation links it to the session that answers there."
+        )
+        if not _session_notice_is_new(slot, text, channel_type, conversation_id):
+            return
+        append_and_surface(state, slot, "notice", text, "msg msg-info")
+    except Exception:  # noqa: BLE001 - an informational row must never fail a turn
+        logger.debug("cross-surface: could not show the unlinked-origin notice", exc_info=True)
+
+
 async def _deliver_cross_surface_reply(
     state: Any, session_key: str, assistant_text: str, *, slot: Any = None
 ) -> None:
@@ -639,9 +912,11 @@ async def _deliver_cross_surface_reply(
     mirror link, resolves the registered ``MessagingTransport`` for that channel
     and pushes the reply via ``send_message`` — capability-gated on
     ``supports_proactive_send``. Slack keeps its dedicated rich streaming mirror
-    inline in the turn loop, so it is skipped here. Silent no-op when the session
+    inline in the turn loop, so it is skipped here. Sends nothing when the session
     has no non-Slack mirror, the transport is not registered, or the channel
-    cannot send proactively (WhatsApp outside its 24-hour window). A channel whose
+    cannot send proactively (WhatsApp outside its 24-hour window). A Feishu DM
+    with no binding says so in the chat (:func:`_notice_unlinked_origin`), as a
+    refused unsigned row does (:func:`_notice_unsigned_mirror_refusal`). A channel whose
     push is per-TARGET rather than blanket answers that in ``send_message`` itself
     — WeCom pushes through ``aibot_send_msg`` but only into a conversation the user
     has already written to. Best-effort: a delivery failure never disrupts the
@@ -688,20 +963,53 @@ async def _deliver_cross_surface_reply(
         return
     target = _resolve_channel_target(state, session_key, binding[0])
     if target is None:
+        if binding[0] is None:
+            await _notice_unlinked_origin(state, slot, session_key)
+        else:
+            _notice_unsigned_mirror_refusal(state, slot, session_key, binding[0])
         return
     link, transport = target
+    # Local images first, BEFORE any splitter (the outbound-files contract): a
+    # reference cut in half by chunking is unrecognisable to extraction. The
+    # channel answers its renderer's budgets for THIS conversation, or None where
+    # its renderer would send no picture (a Feishu group, a Webex space, a channel
+    # with no upload path), and the picture is then named instead.
+    limits = None
+    budgets = getattr(transport, "outbound_image_limits", None)
+    if getattr(transport.capabilities, "files_outbound", False) and callable(budgets):
+        try:
+            limits = await budgets(link.channel_id, link.thread_id)
+        except Exception:
+            logger.debug("cross-surface: no image budget from %s", link.channel_type, exc_info=True)
+    text, images, notes = await _cross_surface_images(
+        state, session_key, link.channel_type, assistant_text, limits
+    )
     # Strip, display-redact, number the ``[OPTIONS:]`` choices (``send_message``
     # takes none, so the mirror builds no button), chunk and send: the shared
     # unattended-egress leg, ``messaging.egress``. Chunking keeps a long reply
     # whole rather than hard-truncated by the transport (Telegram caps at 4096).
-    parts = await channel_egress_parts(assistant_text, transport.capabilities, number_options=True)
+    # An answer that was nothing but images sends only the images.
+    parts = (
+        await channel_egress_parts(text, transport.capabilities, number_options=True)
+        if text or not images
+        else []
+    )
     try:
         await send_channel_parts(transport, link.channel_id, parts, thread_id=link.thread_id)
+        await _send_mirror_images(transport, link, images, notes)
+        if notes:
+            # A follow-up rather than appended text: prose after an
+            # ``[OPTIONS:]`` trailer would break its parse.
+            note_parts = await channel_egress_parts("\n".join(notes), transport.capabilities)
+            await send_channel_parts(
+                transport, link.channel_id, note_parts, thread_id=link.thread_id
+            )
         logger.info(
-            "cross-surface: mirrored reply to %s:%s (%d part(s))",
+            "cross-surface: mirrored reply to %s:%s (%d part(s), %d image(s))",
             link.channel_type,
             link.channel_id,
             len(parts),
+            len(images),
         )
     except Exception:
         logger.debug("Failed to mirror reply to %s", link.channel_type, exc_info=True)
@@ -715,8 +1023,11 @@ async def _deliver_cross_surface_user_message(
     The user-message half of the channel-neutral cross-surface leg: before the
     turn's reply is delivered, push what the user typed in the dashboard to the
     linked channel so the remote conversation reads coherently (question then
-    reply), matching Slack's ``💬 _msg_`` echo. Capability-gated and best-effort,
-    mirroring ``_deliver_cross_surface_reply``. Slack is handled by its dedicated
+    reply), matching Slack's labelled echo. The label is the same
+    ``MIRROR_ECHO_LABEL`` in plain text: ``transport.send_message`` takes one
+    string for every channel, and no bold markup renders the same on all of
+    them. Capability-gated and best-effort, mirroring
+    ``_deliver_cross_surface_reply``. Slack is handled by its dedicated
     streaming mirror; the caller guards out slash commands and recovery turns.
     """
     if not user_message:
@@ -733,7 +1044,7 @@ async def _deliver_cross_surface_user_message(
     try:
         await transport.send_message(
             link.channel_id,
-            f"💬 {_prepare_mirror_msg(user_message)}",
+            f"{MIRROR_ECHO_LABEL} {_prepare_mirror_msg(user_message)}",
             thread_id=link.thread_id,
         )
         logger.info(
@@ -745,11 +1056,103 @@ async def _deliver_cross_surface_user_message(
         logger.debug("Failed to mirror user message to %s", link.channel_type, exc_info=True)
 
 
+#: What a dashboard attachment reads as in the cross-surface echo.
+_ECHO_IMAGE_PREFIX = "Image: "
+_ECHO_FILE_PREFIX = "File: "
+
+
+def _upload_display_name(name: str) -> str:
+    """*name* without the ``<32 hex>_`` prefix the dashboard upload handler adds.
+
+    ``file_api/uploads.py`` stores each upload as ``f"{uuid4().hex}_{name}"``;
+    the prefix is for uniqueness on disk and means nothing to a reader.
+    """
+    head, sep, rest = name.partition("_")
+    if sep and rest and len(head) == 32 and all(c in "0123456789abcdef" for c in head):
+        return rest
+    return name
+
+
+def _name_local_attachments(message: str, attached_files: Sequence[str] = ()) -> str:
+    """*message* with each dashboard attachment named instead of its server path.
+
+    The composer writes a pasted picture as ``![image](<uploads path>)`` and a
+    file as ``[attached_file N] <uploads path>``, *attached_files* being the
+    message's ``meta.files`` the markers index into; mirrored as typed, the
+    channel shows a path on this host that no phone can open. Each becomes its
+    file name; the file itself stays in the dashboard. The bytes are NOT sent:
+    the uploads store is no root a channel upload admits (only the provider's cwd
+    and scratch are), so sending them would widen what may leave this host. The
+    image scan is the channel renderers' own (``outbound_files.iter_local_refs``),
+    and the file marker parse is the title path's
+    (``chat_title._strip_attached_file_tokens``), given every name in full: the
+    echo's own 500-character cut (``_prepare_mirror_msg``) is the only bound, so
+    no attachment is dropped from it unseen.
+
+    Blocking (a full scan of the message); call it off the event loop.
+    """
+    # circular import: chat_title imports the dashboard state this package is part of.
+    from kiro_crew.dashboard.chat_title import _strip_attached_file_tokens
+
+    message = _label_local_images(message)
+    files = tuple(attached_files)
+    named = _strip_attached_file_tokens(
+        message,
+        files,
+        labels={path: _local_file_name(path) for path in files if path},
+        budget=[len(message) + 1],
+        label_prefix=_ECHO_FILE_PREFIX,
+    )
+    return named.strip() if named != message else message
+
+
+async def _mirror_echo_text(turn: Any, message: str) -> str:
+    """*message* as both mirror echoes show it: every dashboard attachment named.
+
+    The ``[attached_file N]`` markers index into this turn's own ``meta.files``
+    (``turn._attachment_meta``, else the flat ``turn._attachments``). Off-loop:
+    the image scan walks the whole message.
+    """
+    files = (getattr(turn, "_attachment_meta", None) or {}).get(
+        "files", getattr(turn, "_attachments", ())
+    )
+    return await asyncio.to_thread(_name_local_attachments, message, tuple(files or ()))
+
+
 _MIRROR_ECHO_LIMIT = 500
 
 #: The dashboard -> Slack mirror's working placeholder, posted under the prompt
 #: echo and deleted once the task stream, the answer or the turn's end takes over.
-_MIRROR_THINKING = "💭 _Thinking…_"
+_MIRROR_THINKING = "_Thinking…_"
+
+
+async def _speak_linked_reply(turn: Any, spoken: str) -> None:
+    """Speak *spoken*, the answer the linked-Slack mirror just posted, into that thread.
+
+    Only a turn that answers a message routed from the thread carries
+    ``_slack_voice`` (the session key the thread resolved to, the sender, and whether
+    it was a voice memo), and ``_reply_by_voice`` then applies the voice settings an
+    unlinked thread's answer gets. A cancelled turn has no finished answer to speak,
+    and a bound code channel's own session (posted top-level, ``mirror_post_thread``
+    gives None) stays text-only, a button answer as much as a typed message.
+    The clip reaches every member of the thread, so it is made in the CHANNELS seam,
+    as the thread's text is, not in the turn's own CHAT seam.
+    """
+    voice = turn._slack_voice
+    if voice is None or turn._mirror_post_ts is None or turn._stop_reason == STOP_REASON_CANCELLED:
+        return
+    thread_key, user_id, had_voice_input = voice
+    with redaction_seams.output_seam(redaction_seams.CHANNELS):
+        await _reply_by_voice(
+            turn.state.slack_client,
+            turn._mirror_chan,
+            turn._mirror_post_ts,
+            user_id,
+            thread_key,
+            spoken,
+            spoken,
+            had_voice_input,
+        )
 
 
 async def _retire_mirror_thinking(slack_client: Any, channel: str | None, ts: str) -> str:
@@ -767,6 +1170,7 @@ async def _retire_mirror_thinking(slack_client: Any, channel: str | None, ts: st
     return ""
 
 
+@redaction_seams.in_seam(redaction_seams.CHANNELS)
 def _prepare_mirror_msg(raw_user_message: str) -> str:
     """Prepare a user message for the cross-surface / Slack mirror echo.
 
@@ -793,8 +1197,9 @@ def _prepare_mirror_msg(raw_user_message: str) -> str:
 def _prompt_typed_in_dashboard(turn: Any) -> bool:
     """Whether this turn's prompt is one a person typed in the dashboard.
 
-    The mirror echo (Slack's ``> 💬`` quote and the cross-surface leg) exists to
-    show a remote surface what was asked in the dashboard. It is an ALLOWLIST:
+    The mirror echo (Slack's ``> *Sent from Kiro Crew:*`` quote and the
+    cross-surface leg) exists to show a remote surface what was asked in the
+    dashboard. It is an ALLOWLIST:
     every condition is a positive structural stamp the dispatch set, and each
     defaults to the answer "no", so a producer added later is never echoed
     until it says it is the person. None is read off the message text, which
@@ -818,6 +1223,8 @@ def _prompt_typed_in_dashboard(turn: Any) -> bool:
       its echo was posted (``_recovery_echo_owed``, carried on the requeued entry
       by ``_mirror_echo_owed``), so the thread never shows an answer without its
       question, and never shows the question twice.
+    * not ``_prompt_on_channel``: a channel challenge link's prompt, sent by the
+      dashboard but already in the thread it came from (``channel_prompt``).
     """
     return bool(
         turn._directive_user_origin
@@ -828,6 +1235,7 @@ def _prompt_typed_in_dashboard(turn: Any) -> bool:
         and not getattr(turn, "_is_synthetic", turn._synthetic_payload)
         and (not turn._synthetic_recovery_turn or turn._recovery_echo_owed)
         and not turn._turn_provenance_restored
+        and not getattr(turn, "_prompt_on_channel", False)
     )
 
 

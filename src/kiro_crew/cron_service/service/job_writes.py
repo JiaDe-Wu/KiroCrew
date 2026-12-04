@@ -12,19 +12,26 @@ tests patch on :mod:`kiro_crew.cron`, or one that module defines, is read throug
 it on each call (``seams``).
 
 Instance fields written: ``_jobs``.
+
+Instance fields read: ``_history``, ``_push_refresh``.
 """
 
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import logging
 from typing import TYPE_CHECKING, Any, Callable
 
 from kiro_crew import milestones
-from kiro_crew.cron_service.fields import validate_managed_by
-from kiro_crew.cron_service.identity import bind_cron_memory
+from kiro_crew.cron_service.fields import (
+    _validate_cron_string_fields,
+    check_delivery_pin,
+    validate_managed_by,
+)
+from kiro_crew.cron_service.identity import agent_sequence_dispatches, bind_cron_memory
 from kiro_crew.cron_service.model import CronJob
 
 if TYPE_CHECKING:
@@ -54,11 +61,14 @@ def add_job(
     member_id: str = "",
     model: str = "",
     silent: bool = False,
+    header: str | None = None,
     timezone: str = "",
     skip_dates: list[str] | None = None,
     strict_schedule: bool = False,
     hide_in_chat: bool = False,
     new_chat_per_run: bool = False,
+    notify_only: bool = False,
+    on_tab_close: str = "resume",
     folder_id: str = "",
     chat_folder_id: str = "",
     project_path: str = "",
@@ -74,8 +84,12 @@ def add_job(
     auto_pause_after_failures: int | None = None,
     alert_after_failures: int | None = None,
     person_owner: bool = False,
+    owner_grant: tuple[str, str] = ("", ""),
 ) -> CronJob:
     """Add a new job. Provide one of ``every_secs``, ``at_ts``, or ``cron_expr``.
+
+    ``owner_grant`` is ``(member_id, mode)`` of the Bot that made the job through
+    ``cron_add`` (``cron_service.owner_grant.creator_grant``); only that tool knows it.
 
     ``enabled=False`` creates the job already paused (``user_paused=True``,
     as :meth:`enable_job` does) in the FIRST persist, so no crash or
@@ -107,11 +121,14 @@ def add_job(
         member_id=member_id,
         model=model,
         silent=silent,
+        header=header,
         timezone=timezone,
         skip_dates=skip_dates,
         strict_schedule=strict_schedule,
         hide_in_chat=hide_in_chat,
         new_chat_per_run=new_chat_per_run,
+        notify_only=notify_only,
+        on_tab_close=on_tab_close,
         folder_id=folder_id,
         chat_folder_id=chat_folder_id,
         project_path=project_path,
@@ -130,6 +147,7 @@ def add_job(
     # Only MCP ``cron_add`` knows this. A key, not a flag: a moved session_key voids it.
     if person_owner:
         job.person_owner_key = job.session_key
+    job.owner_member_id, job.owner_approval_mode = owner_grant
     self._persist_add_locked(job)
     self._arm_timer()
     logger.info("Added cron job '%s' (%s)", name, job.id)
@@ -344,6 +362,8 @@ async def add_job_async(
     strict_schedule: bool = False,
     hide_in_chat: bool = False,
     new_chat_per_run: bool = False,
+    notify_only: bool = False,
+    on_tab_close: str = "resume",
     folder_id: str = "",
     chat_folder_id: str = "",
     project_path: str = "",
@@ -360,6 +380,8 @@ async def add_job_async(
     alert_after_failures: int | None = None,
     source_preset: str = "",
     source_template_prompt: str = "",
+    channel_type: str = "",
+    target_id: str = "",
 ) -> CronJob:
     """Event-loop-safe :meth:`add_job`: the lock+save runs off the loop.
 
@@ -395,6 +417,8 @@ async def add_job_async(
         strict_schedule=strict_schedule,
         hide_in_chat=hide_in_chat,
         new_chat_per_run=new_chat_per_run,
+        notify_only=notify_only,
+        on_tab_close=on_tab_close,
         folder_id=folder_id,
         chat_folder_id=chat_folder_id,
         project_path=project_path,
@@ -420,6 +444,11 @@ async def add_job_async(
     if source_preset:
         job.source_preset = source_preset
         job.source_template_prompt = source_template_prompt
+    # Dashboard-only too: the Schedule page is the one surface that picks a
+    # channel destination, so it is set here the same way.
+    _validate_cron_string_fields({"channel_type": channel_type, "target_id": target_id})
+    check_delivery_pin(channel, channel_type, target_id)
+    job.channel_type, job.target_id = channel_type, target_id
     await asyncio.to_thread(self._persist_add_locked, job)
     self._arm_timer()
     logger.info("Added cron job '%s' (%s)", name, job.id)
@@ -432,7 +461,8 @@ def update_job(self: CronService, job_id: str, **kwargs: Any) -> CronJob | None:
     """Update fields on an existing job. Returns updated job or None if not found.
 
     Accepted kwargs: name, message, every_secs, cron_expr, agent_id, channel,
-    approval_mode, silent, skip_dates, timezone, thread_ts, model,
+    approval_mode, silent, header (None = the default caption, "" = none),
+    skip_dates, timezone, thread_ts, model,
     project_path ("" clears it; agent jobs only),
     timeout_secs (per-wake execution budget, 1..86400),
     auto_pause_after_failures (0..10000; 0 = never auto-pause),
@@ -640,3 +670,65 @@ def _unack_job_locked(self: CronService, job_id: str, ack_id: str | None = None)
                     raise
                 return True
     return False
+
+
+async def record_continued_run_async(
+    self: CronService, job_id: str, result: str, ended_at: float
+) -> bool:
+    """Record *result* as the outcome of a failed run a person finished with Continue.
+
+    The dashboard calls this when a Continue in the job's own tab finishes a run
+    that ended without a result (``dashboard/cron_run_ending.py``); *ended_at* is
+    the time on the marker of that run's ending row. The job record only: no
+    history row, delivery or tab write. Returns whether it wrote. Raises
+    :class:`CronStoreBusy` (retryable) on sustained contention, and
+    :class:`OSError` when the job's run history cannot be read.
+    """
+    wrote = await asyncio.to_thread(self._record_continued_run_locked, job_id, result, ended_at)
+    if wrote and self._push_refresh:
+        self._push_refresh("crons")
+    return wrote
+
+
+def _record_continued_run_locked(
+    self: CronService, job_id: str, result: str, ended_at: float
+) -> bool:
+    """Lock/reload/mutate/save core of :meth:`record_continued_run_async`.
+
+    A run whose history row started after *ended_at* is a later run, and the job's
+    outcome is that run's, so nothing is written. Every run's row starts at its
+    claim, which comes before its own ending is written.
+    """
+    with self._file_lock():
+        self._sync_for_write()
+        job = next((j for j in self._jobs if j.id == job_id), None)
+        if (
+            job is None
+            or job.script
+            or job.command
+            or agent_sequence_dispatches(job.agent_sequence)
+            or not job.persistent_session
+            or job.new_chat_per_run
+            or job.hide_in_chat
+            or job.last_status != "error"
+            or job.last_error_kind == "never_started"
+            or job.auto_paused
+            or self.is_running(job_id)
+        ):
+            return False
+        newest, _total = self._history._get_job_history_sync(job_id, 0, 1)
+        if newest and newest[0].get("started_at", 0.0) > ended_at:
+            return False
+        before = copy.copy(job)
+        job.set_run_result(result)
+        job.last_status = "ok"
+        job.last_error = None
+        job.last_error_kind = ""
+        job.record_success()
+        # Restore the job a failed save never persisted (see :meth:`_ack_job_locked`).
+        try:
+            self._save()
+        except BaseException:
+            vars(job).update(vars(before))
+            raise
+        return True

@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from kiro_crew.channel_spec_hooks import SessionSpecGate
 from kiro_crew.constants import DENY_CAUSE_POLICY, DENY_CAUSE_SURFACE_POLICY
 from kiro_crew.context_assembly.budget import window_for_provider_client
 from kiro_crew.executors import run_in_embed_pool, run_in_tool_gate_pool
@@ -16,6 +17,7 @@ from kiro_crew.llm_helpers import _extract_json_of_type, _steer_host_deny
 from kiro_crew.permission_floor import OUTCOME_REJECTED_TRANSPORT_FLOOR
 from kiro_crew.platform.context import redact_log_via_context
 from kiro_crew.providers.base import EVENT_COMPLETE, EVENT_PERMISSION_REQUEST, EVENT_TEXT_CHUNK
+from kiro_crew.sandbox import SandboxCeilingUnsealable, SandboxUnavailableError
 from kiro_crew.sel import sel
 from kiro_crew.start_priority import StartPriority
 from kiro_crew.task_models import (
@@ -24,6 +26,7 @@ from kiro_crew.task_models import (
     Task,
     TaskStatus,
 )
+from kiro_crew.task_status_file import validate_status_file
 from kiro_crew.tool_gate_busy import hook_gate_busy
 
 if TYPE_CHECKING:
@@ -41,11 +44,27 @@ _DECOMPOSITION_DENY_REASON = (
 )
 
 
+class PlanSandboxRefused(ValueError):
+    """A plan the host could not make because it cannot sandbox the planning session.
+
+    Its text is the failed plan's ordinary message; ``refusal`` is the refusal's own text,
+    the machine owner's runbook, which only a caller answering that owner shows.
+    """
+
+    def __init__(self, message: str, refusal: str) -> None:
+        super().__init__(message)
+        self.refusal = refusal
+
+
 # ── Name Resolution ──
 
 
-def auto_name(spec_content: str, spec_path: str = "") -> str:
-    """Derive a human-readable name from spec content."""
+def auto_name(spec_content: str, spec_path: str = "", first_step: str = "") -> str:
+    """Derive a human-readable name from spec content.
+
+    *first_step* stands in for the first-line fallback: a YAML workflow's first
+    line is a key such as ``agents:``, never a name.
+    """
     lines = [line.strip() for line in spec_content.splitlines()]
     for line in lines:
         if line.startswith("# Task:"):
@@ -55,8 +74,9 @@ def auto_name(spec_content: str, spec_path: str = "") -> str:
             return line[2:].strip()[:60]
     if spec_path:
         return Path(spec_path).stem.replace("_", " ").title()[:60]
-    # Fallback: first non-empty line, trimmed to word boundary
-    for line in lines:
+    # Fallback: first non-empty line (of first_step, if any), trimmed to word boundary
+    fallback = [step_line.strip() for step_line in first_step.splitlines()] or lines
+    for line in fallback:
         if line and not line.startswith(("#", "---", "```")):
             if len(line) <= 60:
                 return line
@@ -107,9 +127,12 @@ def group_parallel_tasks(
 
 def normalize_cross_group_deps(tasks: list[Task]) -> list[Task]:
     """Ensure cross-group deps are complete: if a task depends on any task
-    in a prior group, it must depend on ALL tasks in that group.
+    in a prior group, it must depend on ALL tasks in that group that come
+    before it. A member at or after the task's own index is unrelated work the
+    wave only happens to hold (the parser keeps ``0 < d < i``), so it is not
+    added; a declared dependency on a step of the plan is always kept.
 
-    Only used for LLM-generated plans. User edits via update_plan_tasks
+    Used for parsed plans (LLM and YAML). User edits via update_plan_tasks
     bypass this to respect explicit dependency choices."""
     if not tasks:
         return tasks
@@ -144,7 +167,7 @@ def normalize_cross_group_deps(tasks: list[Task]) -> list[Task]:
                 dep_groups.add(idx_to_group[d])
         full_deps: set[int] = set()
         for gi in dep_groups:
-            full_deps.update(groups[gi])
+            full_deps.update(d for d in groups[gi] if d < task.index or d in task.depends_on)
         task.depends_on = sorted(full_deps)
 
     return tasks
@@ -254,11 +277,15 @@ async def decompose(
     task_id: str = "",
     agent: str = "",
     start_priority: StartPriority = StartPriority.BACKGROUND,
+    context_groups: frozenset[str] | None = None,
+    memory_shadow: bool = False,
 ) -> list[Task]:
     """Use LLM to break a spec into ordered implementation tasks.
 
     ``start_priority`` orders the decompose session's start: FOREGROUND only when a
     person is waiting on the plan (rule: ``kiro_crew.start_priority``).
+    ``context_groups`` and ``memory_shadow`` carry the run's memory scope
+    (``inclusion.run_scope``), so the planning turn gets what its steps get.
     """
     prompt = (
         "You are a task decomposition agent. Break this specification "
@@ -314,6 +341,9 @@ async def decompose(
             start_priority=start_priority,
         )
         if ctx:
+            from kiro_crew.context_assembly import inclusion
+
+            _span: list[int] = []
             # Off-loop: build_message embeds the episodic query (blocking urllib).
             full_prompt, _ = await run_in_embed_pool(
                 ctx.build_message,
@@ -330,15 +360,42 @@ async def decompose(
                 resumed=_resumed,
                 # Triggers read the spec, not the decomposition instructions.
                 skill_trigger_text=spec,
+                context_groups=context_groups,
+                **inclusion.shadow_span_kwargs(prompt, _span, memory_shadow),
             )
+            if memory_shadow and is_new:
+                inclusion.log_memory_shadow("task plan", session_key, full_prompt, _span)
         else:
             full_prompt = prompt
 
+        # Not a person's turn: a person-only directive is refused and audited;
+        # the JSON text is left as it is, so the refusal lives in its SEL row.
+        from kiro_crew.dashboard.session_directive_apply import person_only_directive_refuser
+
+        _refuse_person_only = person_only_directive_refuser(session_key, [])
+        _spec_gate = SessionSpecGate(client, session_key)
         text = ""
         async for event in client.stream(full_prompt):
+            await _refuse_person_only(event)
             if event.kind == EVENT_TEXT_CHUNK:
                 text += event.text
             elif event.kind == EVENT_PERMISSION_REQUEST:
+                # The agent spec's own PreToolUse hooks first, as on a step's turn.
+                _spec_refusal = await _spec_gate.refusal(event) if _spec_gate.gated else None
+                if _spec_refusal is not None:
+                    sel().log_tool_invocation(
+                        session_key=session_key,
+                        agent=agent or "kirocrew",
+                        source="taskrunner",
+                        tool_name=event.title,
+                        tool_kind=event.tool_kind,
+                        outcome="rejected",
+                        request_id=event.request_id,
+                        metadata={"phase": "decomposition", "reason": "spec_hook_deny"},
+                    )
+                    await _steer_host_deny(client, event, _spec_refusal[0], cause=DENY_CAUSE_POLICY)
+                    await client.reject_tool(event.request_id)
+                    continue
                 # Gate decomposition-phase tool calls through the
                 # same deny-list/hook check used during execution, instead of
                 # unconditionally approving. A prompt-injection embedded in the
@@ -368,7 +425,10 @@ async def decompose(
                             outcome="denied",
                             request_id=event.request_id,
                             error="hook_deny",
-                            metadata={"phase": "decomposition"},
+                            metadata={
+                                "phase": "decomposition",
+                                **({"rule_id": hook_result.tier} if hook_result.tier else {}),
+                            },
                         )
                         await _steer_host_deny(
                             client,
@@ -404,6 +464,32 @@ async def decompose(
                     )
                     await client.reject_tool(event.request_id)
                     continue
+                # An organisation's ``ask`` on a KAS web call (``web_ask_rule``):
+                # this phase has nobody to ask, so it is refused, never approved.
+                from kiro_crew.web_ask_rule import held_phrases
+
+                _web_held = held_phrases(event)
+                if _web_held:
+                    sel().log_tool_invocation(
+                        session_key=session_key,
+                        agent=agent or "kirocrew",
+                        source="taskrunner",
+                        tool_name=event.title,
+                        tool_kind=event.tool_kind,
+                        outcome="denied",
+                        request_id=event.request_id,
+                        error="web_ask_rule",
+                        metadata={"phase": "decomposition"},
+                    )
+                    await _steer_host_deny(
+                        client,
+                        event,
+                        "; ".join(_web_held)
+                        + ", so a person must approve it, and this phase has no approver",
+                        cause=DENY_CAUSE_SURFACE_POLICY,
+                    )
+                    await client.reject_tool(event.request_id)
+                    continue
                 approval_sent = await client.approve_tool(event.request_id)
                 sel().log_tool_invocation(
                     session_key=session_key,
@@ -423,6 +509,11 @@ async def decompose(
                 break
 
         return parse_tasks(text)
+    except (SandboxCeilingUnsealable, SandboxUnavailableError):
+        # The host cannot sandbox the planning session. The refusal's own text names
+        # the host's remedy, so it reaches the caller instead of becoming an empty plan
+        # behind a stack trace.
+        raise
     except Exception:
         logger.exception("Decomposition failed")
         return []
@@ -469,7 +560,12 @@ def plan_to_chat_context(run: Project) -> str:
             "description": t.description,
             "depends_on": t.depends_on,
             "requires_approval": t.requires_approval,
-            **({"force_approval": True} if t.force_approval else {}),
+            # Always explicit, so update_plan_tasks never fills it in by position
+            # after a step is inserted or deleted.
+            "force_approval": t.force_approval,
+            # Always explicit too: an edit that carries it on its steps is read by
+            # that, never by position.
+            "status_file": t.status_file,
         }
         for t in run.tasks
     ]
@@ -497,6 +593,9 @@ def update_plan_tasks(run: Project, tasks: list[dict]) -> Project:
         raise ValueError(f"Run {run.task_id} is not in an updatable state (status={run.status})")
     new_tasks: list[Task] = []
     existing_map = {t.index: t for t in run.tasks} if run.tasks else {}
+    # The plan chat's Tasks JSON carries status_file on every step; the step
+    # editor, which edits steps in place, carries it on none.
+    edit_names_status_file = any(isinstance(item, dict) and "status_file" in item for item in tasks)
     for i, item in enumerate(tasks, 1):
         if not isinstance(item, dict) or "title" not in item:
             continue
@@ -510,6 +609,21 @@ def update_plan_tasks(run: Project, tasks: list[dict]) -> Project:
             new_fa = bool(item["force_approval"])
         else:
             new_fa = existing_map[i].force_approval if i in existing_map else False
+        # An item that names status_file sets it (null or "" clears it), so a step
+        # inserted, removed or moved in the chat JSON keeps its own. Only an edit
+        # that names it on no item, an in-place edit, keeps the old step's at the
+        # same index, where the index is the step's identity.
+        if "status_file" in item:
+            raw_status_file = item["status_file"]
+            status_file = (
+                ""
+                if raw_status_file is None or raw_status_file == ""
+                else validate_status_file(str(item["title"]), raw_status_file)
+            )
+        elif edit_names_status_file or i not in existing_map:
+            status_file = ""
+        else:
+            status_file = existing_map[i].status_file
         new_tasks.append(
             Task(
                 index=i,
@@ -517,6 +631,7 @@ def update_plan_tasks(run: Project, tasks: list[dict]) -> Project:
                 description=item.get("description", item["title"]),
                 requires_approval=bool(item.get("requires_approval")),
                 force_approval=new_fa,
+                status_file=status_file,
                 depends_on=valid_deps,
             )
         )
@@ -541,6 +656,7 @@ _YAML_ALLOWED_AGENT_KEYS = frozenset(
         "shell",
         "requires_approval",
         "force_approval",
+        "status_file",
     }
 )
 _YAML_APPROVAL_KEYS = ("requires_approval", "force_approval")
@@ -631,6 +747,9 @@ def decompose_yaml(yaml_content: str) -> list[Task]:
         for approval_key in _YAML_APPROVAL_KEYS:
             if approval_key in spec and not isinstance(spec[approval_key], bool):
                 raise ValueError(f"Agent '{name}' {approval_key} must be a boolean")
+        status_file = (
+            validate_status_file(name, spec["status_file"]) if "status_file" in spec else ""
+        )
 
         deps = spec.get("depends_on", [])
         if deps is None:
@@ -661,6 +780,7 @@ def decompose_yaml(yaml_content: str) -> list[Task]:
                 depends_on=dep_indices,
                 requires_approval=spec.get("requires_approval", False),
                 force_approval=spec.get("force_approval", False),
+                status_file=status_file,
             )
         )
 
@@ -671,8 +791,10 @@ def decompose_yaml(yaml_content: str) -> list[Task]:
 # Matches the "Agent: ...\nTimeout: ...\n\n<prompt>" preamble that decompose_yaml
 # packs into Task.description on import, so export can round-trip it back out into
 # the dedicated `agent`/`timeout`/`prompt` YAML keys instead of double-wrapping.
+# The prompt part is optional: an agent with no prompt or shell is stripped down
+# to the bare "Agent: ...\nTimeout: ..." pair on import.
 _YAML_PREAMBLE_RE = re.compile(
-    r"^Agent:\s*(?P<agent>[^\n]*)\nTimeout:\s*(?P<timeout>[^\n]*)\n\n(?P<prompt>.*)$",
+    r"^Agent:[ \t]*(?P<agent>[^\n]*)\nTimeout:[ \t]*(?P<timeout>[^\n]*)(?:\n\n(?P<prompt>.*))?$",
     re.DOTALL,
 )
 
@@ -697,8 +819,8 @@ def plan_to_yaml(tasks: list[Task]) -> str:
     Inverse of :func:`decompose_yaml` — the emitted YAML re-imports through
     ``decompose_yaml`` to the same task graph (titles + dependency structure).
     ``depends_on`` is emitted as agent-name references (not indices) so the DAG
-    survives re-import's renumbering. Approval gates round-trip so saving a
-    reusable plan never weakens it.
+    survives re-import's renumbering. Approval gates and a step's declared
+    ``status_file`` round-trip so saving a reusable plan never weakens it.
     """
     if not tasks:
         raise ValueError("no tasks to export")
@@ -726,7 +848,7 @@ def plan_to_yaml(tasks: list[Task]) -> str:
                 spec["agent"] = agent_val
             if timeout_val:
                 spec["timeout"] = timeout_val
-            prompt = m.group("prompt")
+            prompt = m.group("prompt") or ""
         else:
             prompt = t.description or ""
         spec["prompt"] = prompt
@@ -737,6 +859,8 @@ def plan_to_yaml(tasks: list[Task]) -> str:
             spec["requires_approval"] = True
         if t.force_approval:
             spec["force_approval"] = True
+        if t.status_file:
+            spec["status_file"] = t.status_file
         agents[idx_to_name[t.index]] = spec
 
     return _yaml.safe_dump(

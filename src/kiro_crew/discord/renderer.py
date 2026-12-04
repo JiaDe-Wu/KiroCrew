@@ -6,7 +6,9 @@ the base :class:`Renderer`'s ``dispatch``) onto Discord's REST API:
 * ``on_turn_start`` -- typing indicator loop (Discord's lasts ~10s per trigger)
   plus the status ladder's first reaction on the user's own message.
 * ``on_text_chunk`` -- throttled in-place ``edit_message`` streaming, with any
-  trailing ``[OPTIONS:]`` markup held back from the visible stream.
+  trailing ``[OPTIONS:]`` markup held back from the visible stream. The bubble
+  being streamed carries a ⏹ Stop button (``x:<nonce>``); every seal and the
+  final edit replace it, and ``on_done`` retires its nonce.
 * ``on_thinking`` -- a ``-# 💭`` subtext note, only when ``discord.show_thinking``
   is on; off (the default) reasoning is never accumulated.
 * ``on_tool_call`` -- a transient ``🔧 {tool}…`` footer on live frames.
@@ -85,11 +87,14 @@ from kiro_crew.discord.client import (
     EDIT_GONE,
     EDIT_OK,
 )
-from kiro_crew.discord.renderer_approval import DiscordApprovalDecider
+from kiro_crew.discord.renderer_approval import DiscordApprovalDecider, approval_prompt_text
 from kiro_crew.discord.renderer_components import (
     _STYLE_DANGER,
     _STYLE_SUCCESS,
     build_option_components,
+    build_stop_components,
+    register_stop_turn,
+    retire_stop_turn,
 )
 from kiro_crew.discord.renderer_text import (
     _as_subtext,
@@ -204,6 +209,7 @@ class DiscordRenderer(Renderer):
         react_message_id: str = "",
         reactions_enabled: bool = True,
         show_thinking: bool = False,
+        show_timing_footer: bool = True,
         now: Callable[[], float] | None = None,
     ) -> None:
         super().__init__(capabilities)
@@ -224,6 +230,9 @@ class DiscordRenderer(Renderer):
         # When discord.show_thinking is on, reasoning is surfaced as its own
         # subtext note. Off (the default) it is never accumulated at all.
         self._show_thinking = show_thinking
+        # discord.show_timing_footer: off, the "-# Finished in …" line is left
+        # off the final message and nothing else about the reply changes.
+        self._show_timing_footer = show_timing_footer
         self._thinking = ""
         self._thinking_posted = False
         # Read at turn end for the footer's context chip; unbound until the
@@ -254,6 +263,11 @@ class DiscordRenderer(Renderer):
         # message being edited (None -> next render sends a new one), the last
         # text pushed (skip no-op edits), and the edit throttle timestamp.
         self._stream_mid: str | None = None
+        # The turn's Stop button: the nonce its custom_id carries (minted with the
+        # first streamed bubble, retired when the turn finalizes) and the one
+        # message whose last confirmed state still shows it.
+        self._stop_nonce = ""
+        self._stop_mid: str | None = None
         self._shown = ""
         # The message the reader last saw, whole, so the next thing shown can be
         # graded against it. A rotation seals a bubble whose tail is a credential
@@ -325,7 +339,7 @@ class DiscordRenderer(Renderer):
             else None
         )
         sealed = bool(self._segment_text().strip()) or components is not None
-        await self._seal_current(components=components)
+        await self._seal_rotated_part(components=components, extract_uploads=True)
         clean_summary = _neutralize_md(summary)
         if clean_summary:
             chip: str | None = "> ↪️ " + clean_summary
@@ -566,20 +580,24 @@ class DiscordRenderer(Renderer):
         self._buf = [tail + protocol_suffix]
         self._delivery_text = None
 
-    async def _seal_rotated_part(self) -> None:
-        """Seal one length-rotation part, and mark its place when it never landed.
+    async def _seal_rotated_part(
+        self, *, components: list[dict] | None = None, extract_uploads: bool = False
+    ) -> None:
+        """Seal one part whose text is dropped next, and mark its place when it never landed.
 
-        A rotation drops the part's text once it is sealed and moves on, so a part
-        whose every send failed is gone for good while the parts after it still go
-        out. Without a mark the reader sees the parts on either side of the gap as
-        one continuous answer. A part with nothing to send attempts nothing and
-        gets no mark; a part whose fallback send landed is delivered and gets none.
+        A length rotation and a steer boundary both drop the part's text once it is
+        sealed and move on, so a part whose every send failed is gone for good while
+        the parts after it still go out. Without a mark the reader sees the parts on
+        either side of the gap as one continuous answer. A part with nothing to send
+        attempts nothing and gets no mark; a part whose fallback send landed is
+        delivered and gets none. ``components`` and ``extract_uploads`` pass through
+        to :meth:`_seal_current`; a steer seal is semantic, so it extracts.
 
         The notice is not counted as a delivery: ``delivery_failed`` stays about
         whether any of the reply reached the reader.
         """
         attempted = self._seals_attempted
-        if await self._seal_current(extract_uploads=False):
+        if await self._seal_current(components=components, extract_uploads=extract_uploads):
             return
         if self._seals_attempted == attempted:
             return
@@ -653,9 +671,15 @@ class DiscordRenderer(Renderer):
             predecessor = self._seam_predecessor()
             graded = self._seam_safe(text)
             self._shown = graded
-            mid = await self._client.send_message(self._channel_id, graded)
+            # The Stop button rides on the bubble being streamed, and only on it:
+            # later live edits pass no components, which keeps it, and every seal
+            # or finalize edit replaces it.
+            stop = await self._stop_components()
+            mid = await self._client.send_message(self._channel_id, graded, components=stop)
             if mid is not None:
                 self._stream_mid = mid
+                if stop is not None:
+                    self._stop_mid = mid
                 # The delivered frame is the predecessor the NEXT fresh message
                 # grades against, so record ``graded`` -- not the note -- and then
                 # clear the hold. Recording the note would leave ``_sent_tail``
@@ -847,6 +871,45 @@ class DiscordRenderer(Renderer):
         """
         self._sent_tail = text
 
+    async def _stop_components(self) -> list[dict] | None:
+        """The Stop row for a fresh live bubble, or ``None`` when it gets none.
+
+        Only a turn that holds its session gets one: ``bind_context_source`` runs
+        once the session is acquired, so a hook auto-reply (which acquires nothing
+        and may stream beside another turn on the same key) never offers a Stop that
+        would cancel that other turn. The nonce is minted once per turn; a
+        finalized turn mints nothing.
+
+        A bubble still showing Stop is cleared before a new one gets it, so at most
+        one message carries the button: that bubble's seal edit failed and its text
+        went out as a fresh send instead.
+        """
+        if self._finalized or self._context_source is None or not self._session_key:
+            return None
+        if not self._stop_nonce:
+            # The driver streams in the task that claimed the session, so this is
+            # the task the session manager names as the turn's holder.
+            self._stop_nonce = register_stop_turn(
+                self._session_key, self._channel_id, asyncio.current_task()
+            )
+        await self._clear_stop_button()
+        return build_stop_components(self._stop_nonce)
+
+    async def _clear_stop_button(self) -> None:
+        """Best-effort: take the Stop button off the message still showing it.
+
+        Only reached for a bubble whose seal or finalize edit did not land, since a
+        landed one replaced the button. Harmless when it fails too: the nonce is
+        retired at turn end, so a press on a leftover button stops nothing.
+        """
+        mid, self._stop_mid = self._stop_mid, None
+        if mid is None:
+            return
+        try:
+            await self._client.edit_message_components(self._channel_id, mid, [])
+        except Exception:
+            logger.debug("discord: clearing a leftover Stop button failed", exc_info=True)
+
     async def _land_sealed(
         self,
         text: str,
@@ -866,14 +929,27 @@ class DiscordRenderer(Renderer):
                 # gets; without it the seal ships ungraded text and restores the
                 # credential span the fresh-send grade repaired.
                 edited = self._seam_against(self._bubble_above, text)
+                # A sealed bubble has stopped streaming, so its components are
+                # REPLACED -- the options, or ``[]`` -- never left as they were:
+                # ``None`` would keep the live Stop button, and adding a Stop row
+                # beside five option rows would have Discord refuse the whole edit.
                 edit_outcome = await self._client.edit_message_with_files_outcome(
-                    self._channel_id, self._stream_mid, edited, files, components=components
+                    self._channel_id,
+                    self._stream_mid,
+                    edited,
+                    files,
+                    components=[] if components is None else components,
                 )
                 if edit_outcome == EDIT_OK:
+                    if self._stop_mid == self._stream_mid:
+                        self._stop_mid = None
                     self._seals_landed += 1
                     self._tally_redactions(edited)
                     self._record_sent(edited)
                     return True
+                if edit_outcome == EDIT_GONE and self._stop_mid == self._stream_mid:
+                    # Deleted, so nothing is left to clear.
+                    self._stop_mid = None
                 # The edit did not land: fall through to a fresh send.
                 self._stream_mid = None
             # Any fresh send lands BELOW the message the reader currently sees --
@@ -1138,12 +1214,14 @@ class DiscordRenderer(Renderer):
         note = _as_subtext(f"💭 {body}")
         try:
             posted = await self._client.send_message(self._channel_id, note)
-            self._tally_redactions(body)
         except Exception:
             logger.debug("discord: thinking note send failed", exc_info=True)
             return
         if posted is None:
             return
+        # Counted only once the note landed: the turn's redaction notice must not
+        # report a redaction in text the reader never received.
+        self._tally_redactions(body)
         # Record the note as the seam predecessor ONLY when the next thing shown
         # will land BELOW it -- i.e. no live bubble is still open above it
         # (``_stream_mid is None``). Then the note is genuinely the last message on
@@ -1210,17 +1288,23 @@ class DiscordRenderer(Renderer):
                 ],
             }
         ]
-        # The tool name is LLM-authored and Discord renders the message as
-        # markdown, so it goes through the same display-form scan as streamed text.
-        # The driver's byte-level pass sees `AKIA**…**` as broken while the rendered
-        # prompt shows it whole -- the reason _redact_transformed exists.
-        # The request's OWN title first: `_last_tool` is the last tool_call seen
-        # and is never cleared, so it names the previous tool for any permission
-        # that arrives without one of its own. Either source is LLM-authored, so
-        # the display-form scan above applies to both.
+        # The title, purpose and input are LLM-authored and Discord renders the
+        # message as markdown, so each goes through the same display-form scan as
+        # streamed text, off the loop. The driver's byte-level pass sees `AKIA**…**`
+        # as broken while the rendered prompt shows it whole -- the reason
+        # _redact_transformed exists.
+        # The request's OWN title only. No tool call id reaches this prompt, so the
+        # last tool_call seen (`_last_tool`) cannot be tied to the request and is
+        # never used: an untitled request reads `this tool` (approval_prompt_text).
         try:
-            tool = await asyncio.to_thread(
-                _redact_transformed, tool_title or self._last_tool or "this tool"
+            content = await asyncio.to_thread(
+                approval_prompt_text,
+                tool_title,
+                tool_purpose,
+                tool_input,
+                _redact_transformed,
+                _redact_all,
+                self.prompt_mcp_identity,
             )
             # A turn parked on a human is not a stalled turn: hold the watchdog until
             # the next real activity (``_note_progress``) resumes it, so waiting for
@@ -1229,7 +1313,7 @@ class DiscordRenderer(Renderer):
                 self._ladder_paused = True
                 self._ladder.pause_stall_watchdog()
             posted = await self._client.send_message(
-                self._channel_id, f"🔐 Approve `{tool}`?", components=components
+                self._channel_id, content, components=components
             )
             if not posted:
                 # This client reports a failed send by RETURNING no message id
@@ -1250,9 +1334,8 @@ class DiscordRenderer(Renderer):
             # The prompt never reached the channel, so nothing can be pressed and
             # no wait will run the ``finally`` that normally closes this window.
             # Retire it here instead of leaving a live nonce and reservation for a
-            # prompt nobody saw. Raised on, because a caller that swallowed this
-            # would leave the driver waiting out the whole window on an invisible
-            # prompt and then call that elapsed wait a decision.
+            # prompt nobody saw. Raised on, so the turn fails with the send's own
+            # error.
             DiscordApprovalDecider.retire(key)
             raise
 
@@ -1266,6 +1349,11 @@ class DiscordRenderer(Renderer):
         if self._finalized:
             return
         self._finalized = True
+        # The turn is over, so its Stop button stops nothing from here on -- least
+        # of all the next turn on this session, which can start once the dispatcher
+        # releases it after ``close()``. Retired before the first await, so no
+        # raise or cancellation in the finalization below can skip it.
+        retire_stop_turn(self._stop_nonce)
         self._stop_typing()
         ok = stop_reason != "error"
         if self._ladder is not None:
@@ -1357,18 +1445,23 @@ class DiscordRenderer(Renderer):
             # failed to send report as delivered, which is the exact
             # succeeded-with-no-reply case `delivery_failed` exists to catch.
             self._seals_attempted += 1
-            if self._stream_mid is not None:
-                if await self._client.edit_message(
-                    self._channel_id,
-                    self._stream_mid,
-                    placeholder,
-                    components=components,
-                ):
-                    self._seals_landed += 1
-                    self._tally_redactions(placeholder)
-            elif await self._client.send_message(
+            # ``[]`` without options: ``None`` would keep the live Stop button.
+            landed = self._stream_mid is not None and await self._client.edit_message(
+                self._channel_id,
+                self._stream_mid,
+                placeholder,
+                components=[] if components is None else components,
+            )
+            if landed and self._stop_mid == self._stream_mid:
+                self._stop_mid = None
+            # An edit that did not land falls through to a fresh send, as
+            # `_land_sealed` does: otherwise the live "🔧 tool…" frame is the
+            # turn's last word and the notice or option buttons never appear.
+            if not landed and await self._client.send_message(
                 self._channel_id, placeholder, components=components
             ):
+                landed = True
+            if landed:
                 self._seals_landed += 1
                 self._tally_redactions(placeholder)
             await self._maybe_send_redaction_notice()
@@ -1402,15 +1495,22 @@ class DiscordRenderer(Renderer):
 
     async def close(self) -> None:
         """Idempotent teardown: stop the typing indicator, finalize the turn if
-        it never reached on_done, and drain the status ladder.
+        it never reached on_done, take off a Stop button no finalize edit
+        replaced, and drain the status ladder.
 
         The ladder is closed LAST and awaited: its debounce and stall timers are
         loop callbacks and its emoji edits are tasks, so a turn torn down by an
         exception would otherwise leave both running against a finished turn.
         """
         self._stop_typing()
-        if not self._finalized:
-            await self.on_done(stop_reason="error")
+        try:
+            if not self._finalized:
+                await self.on_done(stop_reason="error")
+        finally:
+            # Every finalize edit that landed replaced the Stop button; this takes
+            # it off a bubble whose edit did not, or that a silent close or a
+            # raising finalize left in place. Its nonce is already retired.
+            await self._clear_stop_button()
         ladder, self._ladder = self._ladder, None
         if ladder is not None:
             await ladder.close()
@@ -1484,6 +1584,20 @@ __all__ = sorted(n for n in set(globals()) | set(_EXPORTS) if not n.startswith("
 if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and IDEs
     from kiro_crew.discord.renderer_approval import (  # noqa: F401
         _APPROVAL_TIMEOUT_S,
+        _ASCII,
+        _CUT_MARKER,
+        _HIDDEN,
+        _INPUT_CHARS,
+        _LINE_CHARS,
+        _LINE_MAX,
+        _NAME_MAX,
+        _break_backtick_pairs,
+        _cut,
+        _inline,
+        _literal_scan,
+        _Scan,
+        _shown,
+        _tag_spans,
     )
     from kiro_crew.discord.renderer_components import (  # noqa: F401
         _BUTTON_LABEL_CHARS,
@@ -1494,12 +1608,17 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _FULL_CHOICES_MAX,
         _MAX_ACTION_ROWS,
         _MAX_BUTTONS,
+        _STOP_TURNS,
+        _STOP_TURNS_LOCK,
+        _STOP_TURNS_MAX,
         _STYLE_PRIMARY,
         _STYLE_SECONDARY,
+        STOP_PREFIX,
         _choice_ref,
         _remember_full_choice,
         build_model_components,
         full_choice_text,
+        stop_turn_target,
     )
     from kiro_crew.discord.renderer_status import (  # noqa: F401
         _TYPING_REFRESH_S,
@@ -1509,8 +1628,6 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _own_reaction_route,
     )
     from kiro_crew.discord.renderer_text import (  # noqa: F401
-        _STEER_MARKER_RE,
-        _STEER_SUMMARY_RE,
         _redact_steer,
         _transform_buries_refs,
     )

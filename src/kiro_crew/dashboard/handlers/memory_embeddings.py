@@ -65,10 +65,12 @@ from kiro_crew.embeddings import (
     make_sync_embed_fn,
     model_download_manager,
     model_file_present,
+    ollama_backend_selected,
     reconcile_store_embedding_space,
     reembed_progress,
     reset_shared_embedder,
     resolve_custom_model,
+    resolve_ollama_settings,
     validate_custom_model_path,
 )
 from kiro_crew.executors import embed_executor
@@ -398,7 +400,7 @@ def _apply_embedding_model(store: object, raw: str, loop: "asyncio.AbstractEvent
                 progress=_store_progress_adapter(prog, completed, total), pace=False
             )
             after = target.embedding_repair_state(generation)[1]  # type: ignore[attr-defined]
-            # Reconcile against the store's own NULL count, exactly as before: the
+            # Reconcile against the store's own NULL count: the
             # adapter cannot see semantic-KV rows (that phase reports no progress)
             # and must not count rows a concurrent writer resolved.
             completed += max(0, before - after)
@@ -435,6 +437,26 @@ def _probe_model_path(raw: str) -> tuple[str, str, int]:
         return "", "", 0
 
 
+async def _ollama_provider_refusal() -> web.Response | None:
+    """409 when ``memory.embedding_provider`` selects the Ollama server backend.
+
+    The in-process model setup routes (model apply, enable) would write
+    llama.cpp settings the Ollama provider overrides, so they refuse instead.
+    """
+    if not await asyncio.to_thread(ollama_backend_selected):
+        return None
+    return web.json_response(
+        {
+            "ok": False,
+            "error": 'memory.embedding_provider is "ollama_http", so the Ollama '
+            'server makes the vectors — set it back to "llama_cpp" to change the '
+            "model from here",
+            "code": "ollama_provider_active",
+        },
+        status=409,
+    )
+
+
 async def api_memory_embedding_model(request: web.Request) -> web.Response:
     """POST /api/memory/embedding-model — validate and apply a custom model.
 
@@ -447,6 +469,8 @@ async def api_memory_embedding_model(request: web.Request) -> web.Response:
     Owner-gated first: an apply rewrites the owner's config and re-embeds the
     owner's whole vector store.
     """
+    from kiro_crew import embedding_source_governance as _source_gov
+
     owner_denied = await require_owner_dashboard_request(request, "memory.embedding_model")
     if owner_denied is not None:
         return owner_denied
@@ -474,6 +498,19 @@ async def api_memory_embedding_model(request: web.Request) -> web.Response:
     # truthiness it has always been read with.
     raw_validate_only = body.get("validate_only")
     validate_only = _coerce_bool(raw_validate_only, bool(raw_validate_only))
+
+    # An LTS policy decides which source may be loaded at all; refuse before the
+    # file is probed, so a refused model is never opened. Always permitted on oss.
+    source = _source_gov.CUSTOM if raw else _source_gov.BUNDLED
+    if not _source_gov.source_permitted(source, audit=True):
+        return web.json_response(
+            {
+                "ok": False,
+                "error": _source_gov.refused_reason(source),
+                "code": _source_gov.LOCKED_CODE,
+            },
+            status=409,
+        )
 
     # Validate BEFORE writing, so a typo never lands in config.
     size_bytes = 0
@@ -508,6 +545,12 @@ async def api_memory_embedding_model(request: web.Request) -> web.Response:
             },
             status=409,
         )
+    # The Ollama provider wins over memory.embed_model_path, so a model applied
+    # here would never serve, and its reconcile would compare it against the
+    # server's space and fail. Refuse it like the env override above.
+    ollama_refusal = await _ollama_provider_refusal()
+    if ollama_refusal is not None:
+        return ollama_refusal
 
     prog = reembed_progress()
 
@@ -621,11 +664,18 @@ def _embedding_repair_status(state: object, generation: str) -> dict[str, object
 
 async def api_memory_embedding_status(request: web.Request) -> web.Response:
     """GET /api/memory/embedding-status — embedding system status + setup progress."""
+    from kiro_crew import embedding_source_governance as _source_gov
+
     embedder = get_shared_embedder()
     mgr = model_download_manager()
     step = str(mgr.status["step"])
-    model_present = model_file_present()
-    custom = resolve_custom_model()
+    memory_config = await asyncio.to_thread(_read_memory_config)
+    # An Ollama server makes the vectors: the vendored runtime, the GGUF file
+    # and the bundled download below are not in use, so their faults are not
+    # this backend's. Its health is the server probe ``is_ready`` reads.
+    ollama = ollama_backend_selected(memory_config)
+    model_present = embedder.is_ready() if ollama else model_file_present()
+    custom = None if ollama else resolve_custom_model()
 
     # The vendored llama.cpp runtime load result, read the way ``kirocrew
     # doctor`` reads it: the import failed AND vendored libs ship for this
@@ -642,12 +692,18 @@ async def api_memory_embedding_status(request: web.Request) -> web.Response:
     def _runtime_load_failed() -> bool:
         return _load_llama_class() is None and _platform_libs_dirname() is not None
 
-    runtime_failed = await asyncio.to_thread(_runtime_load_failed)
+    runtime_failed = not ollama and await asyncio.to_thread(_runtime_load_failed)
 
     setup_step = _SETUP_STEP_LEGACY.get(step, step)
     setup_error = str(mgr.status["error"])
     can_retry = step == "failed" and bool(setup_error)
-    if custom is not None:
+    if ollama:
+        # Nothing to download: no bundled-model step or error applies. An
+        # unusable Ollama config is this backend's own fault, so report it.
+        can_retry = False
+        setup_error = resolve_ollama_settings(memory_config).error
+        setup_step = "error" if setup_error else "done"
+    elif custom is not None:
         # No download is pending or possible in custom mode, so the download
         # manager's step ("idle" — it never ran) would leave the frontend
         # polling forever. Report a TERMINAL state derived from whether the
@@ -661,7 +717,6 @@ async def api_memory_embedding_status(request: web.Request) -> web.Response:
             setup_step = "done"
             setup_error = ""
 
-    memory_config = await asyncio.to_thread(_read_memory_config)
     generation = embedding_rebuild_generation(memory_config)
     repair = await asyncio.to_thread(
         _embedding_repair_status, getattr(request, "app", {}).get("state"), generation
@@ -669,7 +724,23 @@ async def api_memory_embedding_status(request: web.Request) -> web.Response:
     inherited = bool(
         custom is not None and legacy_embedding_ids(memory_config.get("embed_model_legacy_ids"))
     )
-    if custom is not None and setup_error:
+    # The bundled model's file may be present while the policy refuses it; custom
+    # and Ollama refusals already arrive as their own setup error.
+    bundled_refused = (
+        not ollama and custom is None and not _source_gov.source_permitted(_source_gov.BUNDLED)
+    )
+    if bundled_refused:
+        can_retry = False
+        error_code = _source_gov.LOCKED_CODE
+        setup_error = _source_gov.refused_reason(_source_gov.BUNDLED)
+    elif ollama and setup_error in (
+        _source_gov.refused_reason(_source_gov.OLLAMA),
+        _source_gov.EGRESS_REASON,
+    ):
+        error_code = _source_gov.LOCKED_CODE
+    elif ollama and setup_error:
+        error_code = "ollama_config_invalid"
+    elif custom is not None and setup_error:
         error_code = custom.error_code or "model_path_unreadable"
     elif setup_error:
         error_code = "model_download_failed"
@@ -744,6 +815,7 @@ async def api_memory_embedding_status(request: web.Request) -> web.Response:
                 (model_present or embedder.is_ready())
                 and not (custom is not None and custom.error)
                 and not runtime_failed
+                and not bundled_refused
             ),
             "needs_docker": False,
             "docker_available": True,
@@ -821,6 +893,9 @@ async def _ensure_pip_available() -> tuple[bool, str]:
             await kill_and_reap(proc)
             logger.warning("ensurepip bootstrap timed out")
             return False, "pip bootstrap (ensurepip) timed out"
+        except asyncio.CancelledError:
+            await kill_and_reap(proc)
+            raise
         if proc.returncode != 0:
             logger.warning("ensurepip bootstrap failed: %s", _redact_pip_stderr(stderr))
             return False, "pip bootstrap (ensurepip) failed"
@@ -846,6 +921,33 @@ async def api_memory_enable_embeddings(request: web.Request) -> web.Response:
     owner_denied = await require_owner_dashboard_request(request, "memory.enable_embeddings")
     if owner_denied is not None:
         return owner_denied
+    # Setup below writes embedding_provider = "llama_cpp" and the bundled width,
+    # which would quietly undo the Ollama provider at the next restart.
+    ollama_refusal = await _ollama_provider_refusal()
+    if ollama_refusal is not None:
+        return ollama_refusal
+    # Setup downloads the bundled model when no model file is present, whatever a
+    # custom path says, and an LTS policy may refuse that source.
+    from kiro_crew import edition_locks
+    from kiro_crew import embedding_source_governance as _source_gov
+
+    if not _source_gov.source_permitted(_source_gov.BUNDLED) and not (
+        await asyncio.to_thread(model_file_present)
+    ):
+        edition_locks.audit_refusal(
+            "embedding_source:bundled",
+            _source_gov.SCOPE,
+            _source_gov.BUNDLED,
+            _source_gov.refused_reason(_source_gov.BUNDLED),
+        )
+        return web.json_response(
+            {
+                "ok": False,
+                "error": _source_gov.refused_reason(_source_gov.BUNDLED),
+                "code": _source_gov.LOCKED_CODE,
+            },
+            status=409,
+        )
 
     # Allow retry — reset any previous error state
     if _embedding_setup_status["step"] == "error":
@@ -995,6 +1097,9 @@ async def api_memory_enable_embeddings(request: web.Request) -> web.Response:
                             {"error": "faiss-cpu install timed out."},
                             status=500,
                         )
+                    except asyncio.CancelledError:
+                        await kill_and_reap(proc)
+                        raise
                     if proc.returncode != 0:
                         # Same fall-through as the no-sandbox branch; the reason
                         # reaches the card via embedding-status's setup_warning.

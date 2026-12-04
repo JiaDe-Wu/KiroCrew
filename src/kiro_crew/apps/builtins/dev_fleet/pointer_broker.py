@@ -1,17 +1,23 @@
-"""The sandboxed Dev Fleet backend's client for the gateway's pointer-state broker.
+"""The sandboxed Dev Fleet backend's client for the gateway's live-target routes.
 
 The backend cannot read ``live_target.json`` — the file is bind-masked in its
-namespace, and that mask is deliberate (see ``gateway_routes.py``). What it needs
-from the pointer is three facts for the fleet view and the removal guards: which
-checkout is live, which is staged, and whether a staged cutover can be cancelled.
-The gateway answers those at ``GET /api/apps/dev-fleet/live-target``; this module
-is the client, installed as :func:`live.install_pointer_provider` by ``server.main``.
+namespace, and that mask is deliberate: the backend's build children share it, and
+the pointer decides which code the gateway runs. What it needs from the pointer is
+three facts for the fleet view and the removal guards: which checkout is live, which
+is staged, and whether a staged cutover can be cancelled. The gateway answers those
+at its core route ``GET /api/gateway/live-target``, and holds the removal leases at
+``POST``/``PUT``/``DELETE /api/gateway/live-target/removal-lease``; this module is
+the client of both, installed as :func:`live.install_pointer_provider` and
+:func:`live.install_removal_lease_client` by ``server.main``.
 
 Authentication is the App Kit exchange every app backend already has the material
 for: ``KIROCREW_PROXY_SECRET`` (the same ``.app_secret`` the gateway signs proxied
 requests with) is traded at ``POST /api/apps/dev-fleet/token`` for an app-scoped
-token, which the token middleware stamps as ``request["app"] == "dev-fleet"``. That
-principal is allowed to READ this one route and nothing that writes the pointer.
+token, which the token middleware stamps as ``request["app"] == "dev-fleet"``. The
+two routes answer that token only while the app holds their approved exact
+``permissions.api`` entries (``=/api/gateway/live-target``,
+``=/api/gateway/live-target/removal-lease``), which its manifest declares; nothing
+the token reaches writes the pointer.
 
 Failure is loud: :class:`live.PointerUnavailable`, never ``None``. ``None`` means
 "nothing is live", and a removal that believed that during a broker outage would
@@ -22,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from typing import Any
 
@@ -31,10 +38,17 @@ from kiro_crew.apps.builtins.dev_fleet import live
 
 logger = logging.getLogger("kirocrew.app.dev-fleet.broker")
 
+#: The gateway's core routes this client calls.
+POINTER_ROUTE = "/api/gateway/live-target"
+LEASE_ROUTE = f"{POINTER_ROUTE}/removal-lease"
 #: Same display TTL the gateway-local resolver uses, so the badge is never staler
 #: through the broker than it was when the backend read the file itself.
 _CACHE_TTL_SECS = live._LIVE_TTL
 _REQUEST_TIMEOUT_SECS = 5.0
+#: Re-exchange the secret this long before the token's ``expires_in`` runs out, so a
+#: read never presents a token that expires while the request is in flight. Several
+#: request timeouts, because the deadline is checked before the request is sent.
+_TOKEN_REFRESH_MARGIN_SECS = 30.0
 
 
 class GatewayPointerBroker:
@@ -52,6 +66,9 @@ class GatewayPointerBroker:
         self._secret = app_secret
         self._app = app_name
         self._token: str | None = None
+        #: Wall-clock instant the token must be re-exchanged by; ``inf`` when the
+        #: gateway gave no ``expires_in``, which leaves only the 401/403 re-exchange.
+        self._token_due = math.inf
         self._cached: live.PointerState | None = None
         self._cached_at = 0.0
         self._lock = asyncio.Lock()
@@ -108,8 +125,14 @@ class GatewayPointerBroker:
         return _parse_state(payload)
 
     async def _ensure_token(self) -> str:
-        if self._token:
+        # Wall-clock time, the clock the gateway on this same host judges ``exp`` by.
+        # Monotonic time stops while the host is suspended, so a token would look
+        # fresh after a resume the gateway already counts as expired.
+        if self._token and time.time() < self._token_due:
             return self._token
+        # Taken before the request, so the deadline can only be early: the gateway
+        # mints the token after this instant.
+        sent_at = time.time()
         async with self._client().post(
             f"{self._base}/api/apps/{self._app}/token",
             headers={"X-App-Secret": self._secret},
@@ -120,7 +143,15 @@ class GatewayPointerBroker:
         token = data.get("token") if isinstance(data, dict) else None
         if not isinstance(token, str) or not token:
             raise live.PointerUnavailable("app token exchange returned no token")
+        expires_in = data.get("expires_in")
+        usable = (
+            isinstance(expires_in, (int, float))
+            and not isinstance(expires_in, bool)
+            and math.isfinite(expires_in)
+            and expires_in > 0
+        )
         self._token = token
+        self._token_due = sent_at + expires_in - _TOKEN_REFRESH_MARGIN_SECS if usable else math.inf
         return token
 
     async def _get_state(self, token: str, fresh: bool) -> dict[str, Any] | None:
@@ -128,9 +159,7 @@ class GatewayPointerBroker:
         params = {"token": token}
         if fresh:
             params["fresh"] = "1"
-        async with self._client().get(
-            f"{self._base}/api/apps/{self._app}/live-target", params=params
-        ) as resp:
+        async with self._client().get(f"{self._base}{POINTER_ROUTE}", params=params) as resp:
             if resp.status in (401, 403):
                 return None
             if resp.status != 200:
@@ -171,7 +200,7 @@ class GatewayPointerBroker:
                 app_token = await self._ensure_token()
                 async with self._client().request(
                     method,
-                    f"{self._base}/api/apps/{self._app}/live-target/removal-lease",
+                    f"{self._base}{LEASE_ROUTE}",
                     params={"token": app_token},
                     json=body,
                 ) as resp:
@@ -248,4 +277,10 @@ def unconfigured_lease_client(reason: str) -> live.RemovalLeaseClient:
     return (_acquire, _renew, _release)
 
 
-__all__ = ("GatewayPointerBroker", "unconfigured_lease_client", "unconfigured_provider")
+__all__ = (
+    "LEASE_ROUTE",
+    "POINTER_ROUTE",
+    "GatewayPointerBroker",
+    "unconfigured_lease_client",
+    "unconfigured_provider",
+)

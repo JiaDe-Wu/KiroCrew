@@ -167,6 +167,76 @@ class TestAuthProbe:
         assert login._auth_probe("i-0abc", "dev") is False
 
 
+class TestSigninState:
+    """``signin_state`` keeps "could not tell" apart from "signed out".
+
+    The dashboard's crew row shows this answer, so a box it could not ask must
+    never read as "Needs sign-in". ``is_logged_in`` folds the two together
+    because it only gates whether to START a sign-in.
+    """
+
+    @staticmethod
+    def _box(monkeypatch, check: ssm.CommandResult, whoami: ssm.CommandResult | None = None):
+        def fake(_iid, command, *_a, **_k):
+            if "--format json" in command and whoami is not None:
+                return whoami
+            return check
+
+        monkeypatch.setattr(ssm, "run_command", fake)
+
+    def test_kas_bundle_box_signed_in(self, monkeypatch):
+        # On the bundle route the box runs `kirocrew kas whoami` (Crew's vault)
+        # instead of kiro-cli, and echoes the same sentinel.
+        self._box(
+            monkeypatch,
+            ssm.CommandResult("Success", "Builder ID\n" + login._TOKEN_PRESENT_SENTINEL, "", 0),
+        )
+        assert login.signin_state("i-1", "p", "r") is True
+
+    def test_kas_bundle_box_signed_out(self, monkeypatch):
+        self._box(
+            monkeypatch,
+            ssm.CommandResult("Failed", "Not signed in\n" + login._NOAUTH_SENTINEL, "", 1),
+        )
+        assert login.signin_state("i-1", "p", "r") is False
+
+    def test_kiro_cli_box_signed_in_as_the_target(self, monkeypatch):
+        self._box(
+            monkeypatch,
+            ssm.CommandResult(
+                "Success", "user@example.com\n" + login._TOKEN_PRESENT_SENTINEL, "", 0
+            ),
+            ssm.CommandResult(
+                "Success", '{"email": "user@example.com", "accountType": "BuilderId"}', "", 0
+            ),
+        )
+        assert login.signin_state("i-1", "p", "r", target=login.KiroLoginTarget()) is True
+
+    def test_unreachable_box_is_unknown(self, monkeypatch):
+        self._box(monkeypatch, ssm.CommandResult("TimedOut", "", "", -1))
+        assert login.signin_state("i-1", "p", "r") is None
+        assert login.is_logged_in("i-1", "p", "r") is False  # the start-a-sign-in gate is unchanged
+
+    def test_box_with_no_kiro_sign_in_program_is_unknown(self, monkeypatch):
+        # A crew on another harness (no kiro-cli, not the KAS bundle route): the
+        # box refuses before asking anything. Not "signed out".
+        self._box(
+            monkeypatch,
+            ssm.CommandResult(
+                "Failed", login.vault.NO_SIGNIN_PROGRAM_SENTINEL + "\nno kiro-cli", "", 1
+            ),
+        )
+        assert login.signin_state("i-1", "p", "r") is None
+
+    def test_identity_that_does_not_read_is_unknown(self, monkeypatch):
+        self._box(
+            monkeypatch,
+            ssm.CommandResult("Success", login._TOKEN_PRESENT_SENTINEL, "", 0),
+            ssm.CommandResult("TimedOut", "", "", -1),
+        )
+        assert login.signin_state("i-1", "p", "r", target=login.KiroLoginTarget()) is None
+
+
 class TestLogout:
     def test_reports_signed_out_when_session_gone(self, monkeypatch):
         commands: list[str] = []
@@ -246,6 +316,8 @@ class TestStartDeviceLogin:
         )
         opened = {}
         monkeypatch.setattr(login, "_browser_open_supported", lambda: True)
+        # A user's own lookup value keeps the faked opener in process on Windows too.
+        monkeypatch.setenv("NoDefaultCurrentDirectoryInExePath", "1")
         monkeypatch.setattr(login.webbrowser, "open", lambda u, **_k: opened.update(url=u))
         p = login.start_device_login("i-0abc", "dev", open_browser=True)
         assert p.code == "ABCD-9999"
@@ -426,18 +498,17 @@ class TestWaitUntilLoggedIn:
 
 
 class TestIdentityProviderFlags:
-    """The --identity-provider, --license, and --region flags must be forwarded
-    to the kiro-cli login command on the remote instance."""
+    """The --identity-provider and --region flags must be forwarded to the
+    kiro-cli login command on the remote instance, and --license never is."""
 
     def test_device_login_command_appends_all_flags(self):
         cmd = login._device_login_command(
             replace_existing=False,
             identity_provider="https://d-1234567890.awsapps.com/start",
-            license_="pro",
             idp_region="us-east-1",
         )
         assert "--identity-provider https://d-1234567890.awsapps.com/start" in cmd
-        assert "--license pro" in cmd
+        assert "--license" not in cmd
         assert "--region us-east-1" in cmd
         # Flags appear on BOTH the stdbuf and the non-stdbuf branches.
         lines_with_login = [ln for ln in cmd.splitlines() if "login --use-device-flow" in ln]
@@ -466,20 +537,16 @@ class TestIdentityProviderFlags:
         as a single quoted token — never as executable shell syntax."""
         evil = "$(touch /tmp/pwned)"
         spaced = "https://idp.example.com/start page"
-        quoted = "pro'; touch /tmp/pwned; echo '"
         cmd = login._device_login_command(
             replace_existing=False,
             identity_provider=evil,
-            license_=quoted,
             idp_region=spaced,
         )
         # The raw (unquoted) interpolations must NOT appear.
         assert f"--identity-provider {evil}" not in cmd
-        assert f"--license {quoted}" not in cmd
         assert f"--region {spaced}" not in cmd
         # The shell-quoted forms must appear instead.
         assert f"--identity-provider {shlex.quote(evil)}" in cmd
-        assert f"--license {shlex.quote(quoted)}" in cmd
         assert f"--region {shlex.quote(spaced)}" in cmd
         # Each value round-trips through shell tokenization as ONE token equal
         # to the original string, on every launch branch.
@@ -489,7 +556,6 @@ class TestIdentityProviderFlags:
             tokens = shlex.split(line.strip().rstrip("&").strip())
             for flag, value in (
                 ("--identity-provider", evil),
-                ("--license", quoted),
                 ("--region", spaced),
             ):
                 idx = tokens.index(flag)
@@ -506,11 +572,9 @@ class TestIdentityProviderFlags:
     def test_resume_login_command_forwards_flags(self):
         cmd = login._resume_login_command(
             identity_provider="https://d-1234567890.awsapps.com/start",
-            license_="free",
             idp_region="eu-west-1",
         )
         assert "--identity-provider https://d-1234567890.awsapps.com/start" in cmd
-        assert "--license free" in cmd
         assert "--region eu-west-1" in cmd
 
     def test_start_device_login_passes_flags_to_command(self, monkeypatch):
@@ -538,7 +602,7 @@ class TestIdentityProviderFlags:
             ),
         )
         assert "--identity-provider https://d-test.awsapps.com/start" in captured["command"]
-        assert "--license pro" in captured["command"]
+        assert "--license" not in captured["command"]
         assert "--region us-east-1" in captured["command"]
 
     def test_callback_login_command_does_not_get_identity_flags(self):

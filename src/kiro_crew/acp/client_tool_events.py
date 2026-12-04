@@ -25,16 +25,16 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from kiro_crew.acp import batch_guard
 from kiro_crew.acp._dispatch import (
     _dumps_degraded,
     _measure_tool_output,
     classify_tool_call,
+    claude_mcp_stamp,
     derive_edit_diff,
     extract_tool_purpose,
-    harness_tool_name,
     is_rendered_edit_diff,
     log_unrenderable_content,
     make_unified_diff,
@@ -42,6 +42,7 @@ from kiro_crew.acp._dispatch import (
 )
 from kiro_crew.acp._dispatch import select_tool_title as _select_tool_title
 from kiro_crew.acp._dispatch import (
+    stated_harness_tool_name,
     tool_call_content_text,
 )
 from kiro_crew.acp.client_timeouts import _SEL_AUDIT_TIMEOUT_SECONDS
@@ -52,9 +53,10 @@ from kiro_crew.acp.harness.copilot import (
     TOOL_CALL_CACHE_MAX_KEY_CHARS,
     note_copilot_identity_record,
 )
+from kiro_crew.acp.harness_tool_names import start_event_tool_id
 from kiro_crew.acp.native_child_stamp import parent_tool_use
+from kiro_crew.acp.read_path_arg import read_path_arg
 from kiro_crew.acp.types import (
-    ACP_BACKEND_DEEPSEEK,
     CC_PERMISSION_MODE_AUTO,
     EVENT_TOOL_CALL,
     EVENT_TOOL_CALL_UPDATE,
@@ -66,9 +68,13 @@ from kiro_crew.acp.types import (
     AcpEvent,
     JsonRpcMessage,
 )
-from kiro_crew.agent_sdk.backends import ACP_BACKENDS_PERMISSION_KIND_FROM_TOOL_CALL
+from kiro_crew.agent_sdk.backends import (
+    ACP_BACKEND_ANTIGRAVITY,
+    ACP_BACKENDS_PERMISSION_KIND_FROM_TOOL_CALL,
+)
 from kiro_crew.config.paths import kiro_sessions_dir
 from kiro_crew.executors import subprocess_executor
+from kiro_crew.hook_output import SPEC_HOOK_OUTPUT_CHAR_CAP
 from kiro_crew.hooks import HOOK_EVENT_POST_TOOL_USE, fire_tool_hooks, get_global_hook_store
 from kiro_crew.json_line import parse_json_object_line
 from kiro_crew.jsonl_util import bounded_raw_records_with_offsets
@@ -137,12 +143,16 @@ def _extract_text_chunk(self: AcpClient, msg: JsonRpcMessage) -> tuple[str | Non
         text = content.get("text")
         content_type = content.get("type", "text")
         is_thinking = content_type in ("thinking", "reasoning")
+        # Every reader of model text comes through here, so the batch guard's
+        # seen-token set is fed here once (``acp.batch_guard``).
+        batch_guard.note_text(getattr(self, "_batch_window", None), text)
         return text, is_thinking
     if kind == UPDATE_AGENT_THOUGHT_CHUNK:
         content = update.get("content", {})
         if not isinstance(content, dict):
             return None, True
         text = content.get("text")
+        batch_guard.note_text(getattr(self, "_batch_window", None), text)
         return text, True
     return None, False
 
@@ -150,7 +160,7 @@ def _extract_text_chunk(self: AcpClient, msg: JsonRpcMessage) -> tuple[str | Non
 async def _maybe_audit_tool_call(self: AcpClient, tool_event: "AcpEvent") -> None:
     """Emit a per-tool-call SEL audit for clients with no external audit loop.
 
-    App/worker-pool clients (code-review-sage, knowledge llm_pool) run tools
+    Worker-pool clients (the knowledge llm_pool) run tools
     through this AcpClient without going through chat_runner or SubagentManager,
     so their tool calls would otherwise never reach the security audit log.
     Gated on ``audit_source`` (None for chat / subagent clients, so they never
@@ -200,22 +210,124 @@ async def _maybe_audit_tool_call(self: AcpClient, tool_event: "AcpEvent") -> Non
         logger.warning("ACP-layer SEL audit failed", exc_info=True)
 
 
+def _unasked_tool_call_row(
+    client: AcpClient,
+    *,
+    call_id: str,
+    title: str,
+    kind: str,
+    outcome: str,
+    tool_status: str,
+) -> dict[str, Any]:
+    """The SEL row for one requested-``auto`` call, built from the client's state now.
+
+    Built without an await, so a caller that ends the process before writing the row
+    still records the session, agent and attribution the call ran under.
+    """
+    return {
+        "session_key": client._session_key or "",
+        "agent": client._agent,
+        "source": "acp",
+        "tool_name": redact_text(title or "unknown"),
+        "tool_kind": kind or "",
+        "outcome": outcome,
+        "request_id": call_id,
+        "metadata": {**client._unasked_call_attribution(kind), "tool_status": tool_status},
+    }
+
+
+def _log_unasked_tool_call_row(row: dict[str, Any]) -> None:
+    """Send one already-built requested-``auto`` call row to SEL."""
+    sel().log_tool_invocation(**row)
+
+
+async def _write_unasked_tool_call_row(row: dict[str, Any]) -> None:
+    """Write one requested-``auto`` call's row: bounded and best-effort."""
+    try:
+        await asyncio.wait_for(
+            asyncio.get_running_loop().run_in_executor(
+                subprocess_executor(), _log_unasked_tool_call_row, row
+            ),
+            timeout=_SEL_AUDIT_TIMEOUT_SECONDS,
+        )
+    except Exception:
+        logger.warning("ACP-layer SEL audit of an unasked claude call failed", exc_info=True)
+
+
+def _unasked_call_audit_enabled(client: AcpClient) -> bool:
+    """Whether this requested-``auto`` client owns after-the-fact call rows."""
+    return (
+        getattr(client, "_permission_mode", None) == CC_PERMISSION_MODE_AUTO
+        and not client._session_excludes_local_settings()
+        and not getattr(client, "_audit_source", None)
+        and getattr(client, "_sel_settled_tool_calls", None) is not None
+    )
+
+
+def _settle_unsettled_unasked_tool_calls(client: AcpClient) -> list[dict[str, Any]]:
+    """Settle every current unasked call and return its ``interrupted_by_policy`` row.
+
+    Awaits nothing, so a policy stop can end the process before any row is written
+    (:func:`_write_unasked_tool_call_rows`). Once settled, a terminal update that races
+    the stop writes no second row. Calls that asked already sit in the settled set and
+    remain owned by the consumer that answered them. A permission request can still be
+    unread when the stop lands, so every interrupted row is ``claude_unattributed``
+    while retaining the confirmed ``permission_mode``.
+    """
+    if not _unasked_call_audit_enabled(client):
+        return []
+    settled = client._sel_settled_tool_calls
+    rows = [
+        _unasked_tool_call_row(
+            client,
+            call_id=call_id,
+            title=title,
+            kind=kind,
+            outcome="interrupted_by_policy",
+            tool_status="interrupted_by_policy",
+        )
+        for call_id, (title, kind) in client._observed_tool_calls.items()
+        if call_id and call_id not in settled
+    ]
+    for row in rows:
+        # A request_permission frame may still be unread when the stop lands, so an
+        # interrupted call has no observed approver even in a confirmed auto session.
+        row["metadata"].update(reason="claude_unasked_call", decided_by="claude_unattributed")
+    settled.update(row["request_id"] for row in rows)
+    return rows
+
+
+async def _write_unasked_tool_call_rows(rows: list[dict[str, Any]]) -> None:
+    """Write the rows :func:`_settle_unsettled_unasked_tool_calls` built, side by side."""
+    await asyncio.gather(*(_write_unasked_tool_call_row(row) for row in rows))
+
+
 async def _maybe_audit_unasked_tool_call(self: AcpClient, tool_result_event: "AcpEvent") -> None:
-    """Write the SEL record for a claude ``auto`` call that never asked the host.
+    """Write the SEL record for a claude call of a requested-``auto`` session that never asked.
 
     In ``auto`` mode Claude's own classifier approves a call, so the call sends no
     ``session/request_permission``: no consumer gate runs and no consumer writes a
     decision row for it. This writes that row once the call reaches a terminal
-    status, so every tool call of an ``auto`` session has an SEL record. A call that
-    did ask is skipped, because the consumer that answered it owns its record.
+    status, so every unasked tool call of a requested-``auto`` session has an SEL
+    record. A call that did ask is skipped, because the consumer that answered it
+    owns its record.
 
-    Scope: only a session whose seeded mode is ``auto``, and never an
-    ``audit_source`` client (``_maybe_audit_tool_call`` already records each of its
-    calls). ``_sel_settled_tool_calls`` holds this turn's asked or recorded ids, so a
-    call gets one row. Best-effort and bounded like ``_maybe_audit_tool_call``: an
-    SEL failure or hang is logged and never breaks dispatch.
+    Scope: only a session that requested ``auto`` (seeded, then applied before the
+    first prompt by ``_apply_claude_requested_mode``) and that is not on the
+    exclusion path (pinned to ``default``), and never an ``audit_source`` client
+    (``_maybe_audit_tool_call`` already records each of its calls). The row names
+    what approved the call (``_unasked_call_attribution``): Claude's classifier on
+    ``AcpClient``, and on a claude session the mode it is confirmed in, which follows
+    its mode reports (``ClaudeAcpClient``, ``client_claude_mode``), with
+    ``permission_mode`` naming that mode. A session confirmed in a mode that asks
+    still gets a row, with ``decided_by`` ``claude_unattributed``.
+    ``_sel_settled_tool_calls`` holds this turn's asked or recorded ids, so a call
+    gets one row. Best-effort and bounded like ``_maybe_audit_tool_call``: an SEL
+    failure or hang is logged and never breaks dispatch.
     """
     if getattr(self, "_permission_mode", None) != CC_PERMISSION_MODE_AUTO:
+        return
+    if self._session_excludes_local_settings():
         return
     if getattr(self, "_audit_source", None):
         return
@@ -230,32 +342,16 @@ async def _maybe_audit_unasked_tool_call(self: AcpClient, tool_result_event: "Ac
         return
     settled.add(call_id)
     title, kind = self._observed_tool_calls.get(call_id, ("unknown", ""))
-    session_key = self._session_key or ""
-    agent = self._agent
-    tool_name = redact_text(title or "unknown")
-    try:
-        await asyncio.wait_for(
-            asyncio.get_running_loop().run_in_executor(
-                subprocess_executor(),
-                lambda: sel().log_tool_invocation(
-                    session_key=session_key,
-                    agent=agent,
-                    source="acp",
-                    tool_name=tool_name,
-                    tool_kind=kind or "",
-                    outcome="auto_approved" if status == "completed" else status,
-                    request_id=call_id,
-                    metadata={
-                        "reason": "claude_auto_mode",
-                        "decided_by": "claude_classifier",
-                        "tool_status": status,
-                    },
-                ),
-            ),
-            timeout=_SEL_AUDIT_TIMEOUT_SECONDS,
+    await _write_unasked_tool_call_row(
+        _unasked_tool_call_row(
+            self,
+            call_id=call_id,
+            title=title,
+            kind=kind,
+            outcome="auto_approved" if status == "completed" else status,
+            tool_status=status,
         )
-    except Exception:
-        logger.warning("ACP-layer SEL audit of an unasked claude call failed", exc_info=True)
+    )
 
 
 def _note_asked_tool_call(self: AcpClient, msg: JsonRpcMessage) -> None:
@@ -275,7 +371,7 @@ def _note_asked_tool_call(self: AcpClient, msg: JsonRpcMessage) -> None:
 async def _maybe_fire_pre_tool_hooks(self: AcpClient, tool_event: "AcpEvent") -> None:
     """Fire the PreToolUse HOOK ENGINE for a tool_call, for audit-source clients.
 
-    App/worker-pool clients (code-review-sage, knowledge llm_pool) run their
+    Worker-pool clients (the knowledge llm_pool) run their
     tools through this AcpClient without going through chat_runner or
     SubagentManager, so — until this method existed — the script-hook engine
     never fired for them. That silently dropped skill-usage telemetry (a
@@ -318,6 +414,9 @@ async def _maybe_fire_pre_tool_hooks(self: AcpClient, tool_event: "AcpEvent") ->
 
             _serialized = redact(_serialized)
             _redacted_input = _serialized
+        # The structured params, when the frame carried them, are what the
+        # payload's tool_input is built from (redacted value by value in
+        # hooks.hook_tool_input); the redacted string above is the fallback.
         await fire_tool_hooks(
             hook_store,
             # Fall back to 'unknown' when the event carries no title, matching
@@ -326,6 +425,7 @@ async def _maybe_fire_pre_tool_hooks(self: AcpClient, tool_event: "AcpEvent") ->
             tool_event.title or "unknown",
             _redacted_input,
             agent_role=self._agent or None,
+            raw_tool_params=getattr(tool_event, "raw_tool_params", None),
         )
     except Exception:
         logger.warning("ACP-layer PreToolUse hook failed", exc_info=True)
@@ -367,18 +467,16 @@ async def _maybe_fire_post_tool_hooks(self: AcpClient, tool_result_event: "AcpEv
         tool_name = tool_name[9:]
     try:
         # Redact before firing user hooks (parity with chat_runner PostToolUse); addresses security-controls review.
+        from kiro_crew.hook_output import bounded_hook_output
         from kiro_crew.security import redact
 
         _redacted_output = redact(tool_result_event.tool_output or "")
-        # Bound the payload handed to user hook scripts to the first 2000 chars
-        # (parity with chat_runner/subagent.py [:2000]). Redact-then-truncate is
-        # deliberate: redact the FULL output first so secrets anywhere are scrubbed,
-        # only THEN truncate — truncating first could leave a secret past char 2000.
-        _redacted_output = _redacted_output[:2000]
+        # Redact the FULL output, then cut it for the hook: cutting first can split a
+        # credential into a fragment the redactor does not match.
         await hook_store.fire(
             HOOK_EVENT_POST_TOOL_USE,
             tool_name=tool_name,
-            tool_response={"output": _redacted_output},
+            tool_response=bounded_hook_output(_redacted_output),
             agent_role=self._agent or None,
         )
     except Exception:
@@ -499,6 +597,7 @@ def _extract_tool_event(self: AcpClient, msg: JsonRpcMessage) -> AcpEvent | None
             # doubles (test_acp_tool_identity), and telemetry must not be
             # the reason such a double stops working.
             scope=getattr(self, "_session_id", "") or "",
+            tool_name=identity.tool_name,
         )
         input_str = ""
         if tool_call_id and raw_input:
@@ -608,13 +707,13 @@ def _extract_tool_event(self: AcpClient, msg: JsonRpcMessage) -> AcpEvent | None
             # getattr for the same reason as _tool_call_unclassified.
             _harness_names = getattr(self, "_tool_call_harness_tool_name", None)
             if _harness_names is not None:
-                _harness_name = harness_tool_name(update)
+                _harness_name = stated_harness_tool_name(self.backend, update)
                 # dsh forwards the provider's tool-call id verbatim, and its
                 # permission frame names only that id. Two calls under one id
                 # in a turn leave the name unknown, so neither is read as the
                 # read tool the other one is.
                 if (
-                    self.backend == ACP_BACKEND_DEEPSEEK
+                    self._tool_call_ids_repeat_in_turn
                     and _harness_names.get(tool_call_id, _harness_name) != _harness_name
                 ):
                     _harness_name = ""
@@ -626,6 +725,15 @@ def _extract_tool_event(self: AcpClient, msg: JsonRpcMessage) -> AcpEvent | None
                 and self.backend in ACP_BACKENDS_PERMISSION_KIND_FROM_TOOL_CALL
             ):
                 self._tool_call_identity_unreadable[tool_call_id] = True
+            # Antigravity's bounded ``_meta.mcp`` channel: the mark describes the
+            # frame the identity caches above were just written from, so a later
+            # frame under the same id sets or clears it with them, as the
+            # handle's store does. ``_build_permission_event`` refuses on it.
+            elif self.backend == ACP_BACKEND_ANTIGRAVITY:
+                if identity.identity_unreadable:
+                    self._tool_call_identity_unreadable[tool_call_id] = True
+                else:
+                    self._tool_call_identity_unreadable.pop(tool_call_id, None)
             # Copilot only (H13): it names an MCP call nowhere but its title.
             if self._is_copilot and not identity.mcp_server_name and not is_shell:
                 self._recover_copilot_mcp_identity(tool_call_id, update)
@@ -638,6 +746,18 @@ def _extract_tool_event(self: AcpClient, msg: JsonRpcMessage) -> AcpEvent | None
                     event_mcp_server = recovered_server
                     event_tool_name = self._tool_call_tool_name.get(tool_call_id, "")
                     event_tool_trusted = event_mcp_trusted = True
+        # A harness that runs calls without a permission request (codex,
+        # Antigravity's reads) names them on the event that starts the call, for
+        # its PostToolUse spec hooks. The other backends are named by their
+        # permission request alone.
+        _stated_tool_name = stated_harness_tool_name(self.backend, update)
+        _event_tool_id = start_event_tool_id(
+            self.backend,
+            _stated_tool_name,
+            tool_kind=kind if isinstance(kind, str) else "",
+            mcp_server=event_mcp_server,
+            mcp_tool=event_tool_name,
+        )
         title = _select_tool_title(title, raw_input, kind, is_shell=is_shell) or ""
         if title:
             from kiro_crew.security import redact
@@ -674,6 +794,11 @@ def _extract_tool_event(self: AcpClient, msg: JsonRpcMessage) -> AcpEvent | None
             tool_identity_trusted=event_tool_trusted,
             mcp_identity_trusted=event_mcp_trusted,
             diff_path=_diff_path,
+            harness_tool_id=_event_tool_id,
+            claude_mcp_tool_name=claude_mcp_stamp(update, backend=self.backend),
+            # Off the RAW kind: the argument naming the file this call reads, for the
+            # row's thumbnail strip (``acp.read_path_arg``).
+            read_path_arg=read_path_arg(self.backend, update.get("kind")),
         )
         # getattr: a client built without ``__init__`` keeps no window. A native
         # sub-agent's call is not in this turn's parallel batch: the parent's open
@@ -786,8 +911,16 @@ def _extract_tool_call_update(self: AcpClient, msg: JsonRpcMessage) -> AcpEvent 
         status=update.get("status"),
         scope=getattr(self, "_session_id", "") or "",
     )
+    # The result may come in an update before an outputless terminal one: it is
+    # learned from every update, and only a terminal status ends the call.
     if update.get("status") in TERMINAL_TOOL_STATUSES:
-        batch_guard.note_settled(getattr(self, "_batch_window", None), tool_use_id)
+        batch_guard.note_settled(
+            getattr(self, "_batch_window", None), tool_use_id, batch_guard.update_text(update)
+        )
+    else:
+        batch_guard.note_printed(
+            getattr(self, "_batch_window", None), tool_use_id, batch_guard.update_text(update)
+        )
 
     output_parts: list[str] = []
 
@@ -865,6 +998,10 @@ def _extract_tool_call_update(self: AcpClient, msg: JsonRpcMessage) -> AcpEvent 
         tool_output=final_output,
         tool_output_digest=tool_output_digest,
         tool_output_bytes=tool_output_bytes,
+        hook_tool_output=(
+            _redacted[:SPEC_HOOK_OUTPUT_CHAR_CAP] if final_output != _redacted else ""
+        ),
+        hook_tool_output_cut=len(_redacted) > SPEC_HOOK_OUTPUT_CHAR_CAP,
         # Same contract as `_dispatch._build_tool_result_event`: only a
         # result the redactor changed can hold a credential to trace.
         tool_output_credentials=(
@@ -1017,6 +1154,7 @@ def _extract_tool_call_refinement(self: AcpClient, msg: JsonRpcMessage) -> AcpEv
         raw_tool_params=raw_input if isinstance(raw_input, dict) else None,
         is_shell=is_shell,
         diff_path=_diff_path,
+        claude_mcp_tool_name=claude_mcp_stamp(update, backend=self.backend),
     )
     # The refined input may be the first to carry the shell command, so the
     # batch window classifies the call again (``acp.batch_guard``).
@@ -1026,10 +1164,16 @@ def _extract_tool_call_refinement(self: AcpClient, msg: JsonRpcMessage) -> AcpEv
 
 
 async def _read_new_tool_results(self: AcpClient) -> list[AcpEvent]:
-    results = await asyncio.to_thread(self._read_new_tool_results_sync)
+    # The session file is kiro-cli's own: the read offset is seeded for it alone
+    # (``client_start``), so no other harness has a file here to read.
+    results: list[AcpEvent] = []
+    if self._is_kiro:
+        results = await asyncio.to_thread(self._read_new_tool_results_sync)
     if results:
         for event in results:
-            batch_guard.note_settled(getattr(self, "_batch_window", None), event.tool_call_id or "")
+            batch_guard.note_settled(
+                getattr(self, "_batch_window", None), event.tool_call_id or "", event.tool_output
+            )
         self._active_tool_calls.difference_update(event.tool_call_id or "" for event in results)
         self._tool_dispatched = self._active_tool_calls.possibly_open
         self._stale_eligible = not self._active_tool_calls.possibly_open

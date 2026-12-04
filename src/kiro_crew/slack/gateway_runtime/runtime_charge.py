@@ -34,8 +34,10 @@ if TYPE_CHECKING:
         _GateTally,
         acp_error_after_tool_activity,
         acp_error_is_session_not_found,
+        acp_error_needs_sign_in,
         logger,
         note_turn_landed,
+        record_interaction_event,
         runtime_death,
         settle_turn,
         stop_reason_landed,
@@ -58,14 +60,21 @@ def _apply_gate_verdict(job: CronJob, tally: _GateTally) -> bool:
     failed would otherwise reach the auto-pause threshold in three runs rather
     than five — pausing on arithmetic instead of on evidence.
 
-    Three outcomes, not two. A run with every call refused is a failure and
-    is counted. A run with SOME call refused keeps ``last_status = "error"``
-    with the refusal as its reason but is counted in neither direction: the
-    approved calls prove the job can work, so it must not march toward
-    auto-pause, and the lost call means it did not succeed, so it must not
-    read as ``ok`` and must not reset a failure streak or the failure-alert
-    dedup the way a success does. Only a run with no refusal at all records a
-    success.
+    Five outcomes, not two. A run with every call security-blocked is a
+    failure and is counted. A run with SOME call security-blocked keeps
+    ``last_status = "error"`` with the refusal as its reason but is counted in
+    neither direction: the approved calls prove the job can work, so it must
+    not march toward auto-pause, and the lost call means it did not succeed, so
+    it must not read as ``ok`` and must not reset a failure streak or the
+    failure-alert dedup the way a success does. A run with no approved call and
+    no security block, but at least one call refused another way, is recorded
+    the same way: nothing ran, so it did not succeed, and a policy state or an
+    absent approver is not evidence the job is broken. A run with an approved
+    call and no security block, but at least one call blocked because a policy
+    refused to run a spec hook, is recorded the same way: that hook never ran,
+    so its calls are lost on every run however the model adapts. Only a run
+    with at least one approved call, no security block and no such call, or no
+    tool call at all, records a success.
     """
     if tally.all_blocked:
         # Nothing the model attempted was permitted, so the run accomplished
@@ -82,13 +91,16 @@ def _apply_gate_verdict(job: CronJob, tally: _GateTally) -> bool:
                 job.consecutive_failures,
             )
         return True
-    if tally.partially_blocked:
-        # The run did work AND lost work. "error" is the one non-ok status the
+    if tally.partially_blocked or tally.none_approved or tally.hook_refused_some:
+        # The run did work AND lost work, or every call it tried was refused
+        # by policy or left unapproved, or a policy refused to run a hook that
+        # guards some of its calls. "error" is the one non-ok status the
         # row, cron_list and the history record understand, and the reason
-        # names the refused call. Neither counter moves: not record_failure(),
-        # because the approved calls are evidence the job can work; not
-        # record_success(), because that would reset a failure streak and the
-        # failure-alert dedup on a run that did not fully succeed.
+        # names the refused calls. Neither counter moves: not record_failure(),
+        # because approved calls, a policy state or an absent approver are not
+        # evidence the job is broken; not record_success(), because that would
+        # reset a failure streak and the failure-alert dedup on a run that did
+        # not succeed.
         job.last_status = "error"
         job.last_error = tally.refusal_summary()
         return False
@@ -104,6 +116,20 @@ def _apply_gate_verdict(job: CronJob, tally: _GateTally) -> bool:
     # permanently tripped and the exemption silently stops applying.
     runtime_death.clear_shared_deaths(f"cron:{job.id}")
     return False
+
+
+def _cron_auth_expiry(job: CronJob, exc: BaseException) -> bool:
+    """Whether a failed cron run failed only because the harness needs a new sign-in.
+
+    Typed data only, never the error's text (``acp_error_needs_sign_in``): the
+    harness reported itself signed out (``AcpAuthRequired``), the ACP layer tagged a
+    session-expiry answer for the sign-in card (``auth_required``), or the error's
+    AWS code (``auth_error_code``) is an expired token. Agent jobs only: a command or script job never
+    runs the ACP turn those verdicts come from.
+    """
+    if job.command or job.script:
+        return False
+    return acp_error_needs_sign_in(exc)
 
 
 def _cron_failure_attribution(job: CronJob, _run_provider: object | None) -> tuple[bool, bool]:
@@ -189,7 +215,7 @@ def _cron_failure_attribution(job: CronJob, _run_provider: object | None) -> tup
     return _job_owns_failure, _hand_over_streak
 
 
-def _charge_failure(job: CronJob, _hand_over_streak: bool) -> None:
+def _charge_failure(job: CronJob, _hand_over_streak: bool, *, auth_expiry: bool = False) -> None:
     """Charge this run's failure, performing any pending hand-over first.
 
     The two are one indivisible move. The hand-over raises the
@@ -201,11 +227,16 @@ def _charge_failure(job: CronJob, _hand_over_streak: bool) -> None:
     charges nothing on its way out, so a torn move would leave the
     counter and the streak disagreeing with no writer left to
     reconcile them.
+
+    ``auth_expiry`` is forwarded to :meth:`CronJob.record_failure`: the failure
+    counts like any other, but never auto-pauses the job. The pause this
+    charge can land is announced at the store-side merge, not here: the
+    stored limit decides it (``pause_at_current_limit``).
     """
     if _hand_over_streak:
         job.consecutive_failures = max(job.consecutive_failures, _AUTO_PAUSE_THRESHOLD - 1)
         runtime_death.clear_shared_deaths(f"cron:{job.id}")
-    job.record_failure()
+    job.record_failure(auth_expiry=auth_expiry)
 
 
 def _streak_after_charge(job: CronJob, charges: bool, _hand_over_streak: bool) -> int:
@@ -238,8 +269,11 @@ async def _inject_with_retry(
     Cancels any orphaned prompt between attempts so the next
     retry doesn't hit 'Prompt already in progress'. A live backend
     that lost the parent's session is answered once by a reset and a
-    fresh claim, which re-loads the same backend id; the caller's
-    single ``release(parent_key)`` balances against that claim.
+    fresh claim, which re-loads the same backend id, claimed with the ended
+    session's ``allocation_identity`` minus its approval policy; the caller's
+    single ``release(parent_key)`` balances against that claim. A
+    ``cron:`` parent is given up on instead: its key is stateless, so
+    the fresh claim would start a session holding none of the run.
 
     *delivery* is the caller's record of this injection attempt, shared so its
     timeout handler sees the provider that holds the prompt. A reload replaces
@@ -247,7 +281,23 @@ async def _inject_with_retry(
     baseline there. When ``full_msg`` is set, *msg* is a note that leans on
     backend session ``sent_to_session`` already holding the full report; a
     reload onto any other session has never seen it and is sent ``full_msg``.
+
+    A completion's turn is not a person's, and no session applier reads its
+    stream, so a directive only a person's turn may issue (``set_project``, ...)
+    is refused and audited (``person_only_directive_refuser``, as on a cron
+    turn). Every refusal of the call, a retried attempt's included, leads the
+    reply. For the same reason every attempt sends *msg* as injected context, so a
+    picture its text names stays a path (:mod:`kiro_crew.prompt_segments`).
     """
+    from kiro_crew.agent_sdk.spec_hooks import live_session_entry
+    from kiro_crew.channel_spec_hooks import SessionSpecGate
+    from kiro_crew.dashboard.session_directive_apply import person_only_directive_refuser
+    from kiro_crew.prompt_segments import SOURCE_INJECTED, SegmentedPrompt
+    from kiro_crew.session_directive import strip_quoted_markers
+    from kiro_crew.session_lifecycle import allocation_identity
+
+    refusals: list[str] = []
+    _refuse_person_only = person_only_directive_refuser(parent_key, refusals)
     _snf_reloaded = False
     attempt = 0
     while True:
@@ -260,7 +310,14 @@ async def _inject_with_retry(
 
         try:
             response = await stream_and_collect(
-                client, msg, retry_transient=False, on_complete=_note_complete
+                client,
+                SegmentedPrompt([(SOURCE_INJECTED, msg)]),
+                retry_transient=False,
+                on_complete=_note_complete,
+                on_event=_refuse_person_only,
+                # The parent agent's own spec PreToolUse hooks, read from this
+                # attempt's session (a reload hands the next attempt a new one).
+                spec_hooks=SessionSpecGate(client, parent_key),
             )
             # The parent's turn consumed the report: the positive
             # acknowledgement an owed expiry report is cleared on.
@@ -271,7 +328,11 @@ async def _inject_with_retry(
             # stream with no completion, and none of those landed.
             if stop_reason_landed(stop["reason"]):
                 note_turn_landed(self.sessions, parent_key)
-            return response
+                # Per-interaction telemetry, as every landed-turn engine
+                # reports it: the parent ran a model turn on the report.
+                record_interaction_event(client, parent_key, "subagent_report")
+            # A directive tool result the reply quotes is protocol, not reply text.
+            return "\n\n".join([*refusals, strip_quoted_markers(response)])
         except PromptBusyExhaustedError:
             # Provider is dead after exhausting prompt-busy retries.
             # Reset session + notify, same as TimeoutError path.
@@ -348,7 +409,7 @@ async def _inject_with_retry(
             if acp_error_is_session_not_found(exc):
                 if acp_error_after_tool_activity(exc):
                     raise AcpError(f"{SESSION_NOT_FOUND_NOT_REPLAYED_TEXT} {exc}") from exc
-                if _snf_reloaded:
+                if _snf_reloaded or parent_key.startswith("cron:"):
                     raise AcpError(f"{SESSION_NOT_FOUND_GIVE_UP_TEXT} {exc}") from exc
                 _snf_reloaded = True
                 logger.warning(
@@ -363,8 +424,21 @@ async def _inject_with_retry(
                 # so it gets an attempt of its own: the first attempt ended
                 # without landing, and what it received inline is revoked now.
                 settle_turn(self.sessions, parent_key)
+                # Rebuilt as the session the reset ends, like the other
+                # successors: a later claim takes a live session as it is, so an
+                # agentless claim would answer the thread as the default agent.
+                # The approval policy is not passed, as a fresh claim passes
+                # none; a successor the reset starts for queued follow-ups
+                # keeps its own.
+                ended = live_session_entry(self.sessions, parent_key)
+                identity = (
+                    {} if ended is None else allocation_identity(self.sessions, parent_key, ended)
+                )
+                identity.pop("approval_policy", None)
                 await self.sessions.reset(parent_key)
-                client, _is_new, _resumed = await self.sessions.get_or_create(parent_key)
+                client, _is_new, _resumed = await self.sessions.get_or_create(
+                    parent_key, **identity
+                )
                 if delivery is not None:
                     full_msg = delivery.get("full_msg")
                     if isinstance(full_msg, str) and getattr(

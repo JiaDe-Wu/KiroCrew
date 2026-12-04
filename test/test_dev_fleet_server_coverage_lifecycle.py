@@ -25,13 +25,13 @@ from dev_fleet_server_coverage_helpers import (  # noqa: F401 -- the autouse fix
 
 import kiro_crew.apps.builtins.dev_fleet.server as mod
 from kiro_crew.apps.builtins.dev_fleet import (
-    gateway_service,
     http_api,
     live,
     repository,
     runtime,
     worktree_ops,
 )
+from kiro_crew.service import gateway_backends as gateway_service
 from kiro_crew.testing.ids import UNALLOCATABLE_PID
 from kiro_crew.testing.wait import await_until
 
@@ -39,7 +39,7 @@ from kiro_crew.testing.wait import await_until
 # gateway identity helpers
 def test_gateway_unit_name_defaults_to_live_unit(monkeypatch, tmp_path):
     monkeypatch.setattr("kiro_crew.config.loader.config_dir", lambda: tmp_path / "home")
-    assert live._gateway_unit_name() == live._LIVE_GATEWAY_UNIT
+    assert live._gateway_unit_name() == live._live_gateway_unit()
 
 
 def test_gateway_unit_name_uses_pod_instance(monkeypatch, tmp_path):
@@ -53,7 +53,7 @@ def test_gateway_unit_name_falls_back_when_home_unresolvable(monkeypatch):
         raise RuntimeError("no home")
 
     monkeypatch.setattr("kiro_crew.config.loader.config_dir", _boom)
-    assert live._gateway_unit_name() == live._LIVE_GATEWAY_UNIT
+    assert live._gateway_unit_name() == live._live_gateway_unit()
 
 
 def test_gateway_label_defaults_to_live_agent(monkeypatch, tmp_path):

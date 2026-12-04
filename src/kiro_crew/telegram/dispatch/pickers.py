@@ -18,6 +18,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from kiro_crew.agent_files import member_label
 from kiro_crew.agent_switch_command import switch_channel_agent
 
 if TYPE_CHECKING:
@@ -247,7 +248,9 @@ async def _apply_model(
     per-backend canonical translation can mangle it.
 
     The preference is stored so the NEXT session gets it even with nothing live
-    (common right after ``/new``). A live session switches in place via
+    (common right after ``/new``). A resumed conversation stores none, because
+    its next start passes no model, so a pick that cannot switch it live is
+    answered as not applied. A live session switches in place via
     ``session/set_model``, under the semaphore so the JSON-RPC cannot interleave
     with a turn on the same stdio channel.
 
@@ -270,6 +273,10 @@ async def _apply_model(
         f"✅ Model set to {label} — this conversation keeps its current "
         f"model; the switch applies to your next one (/new)."
     )
+    not_changed = (
+        f"⚠️ Couldn't switch this conversation to {label} — the resumed "
+        f"session was not changed."
+    )
     # Auto has no ACP id meaning "let the backend choose", so it can only be
     # recorded; the next session start resolves it from config. Claiming a
     # live switch here would be a lie.
@@ -281,8 +288,22 @@ async def _apply_model(
             )
         return next_new if live else deferred
     if not live:
-        return deferred
+        return deferred if store_route_preference else not_changed
     if not await self.sessions.try_acquire(target_key):
+        # The acquire's Kiro account check retires a session that holds another
+        # account, and then nothing is live: the next message starts a fresh one,
+        # which takes the stored route preference. A session the check only
+        # flagged (an idle parent it spared for its running sub-agents) stays
+        # registered but is refused the same way, and the next message's claim
+        # retires it. A resumed session stores none and restarts on its own
+        # model, so for it the pick changes nothing.
+        if not self.sessions.has_session(target_key) or self.sessions.is_retiring(target_key):
+            return deferred if store_route_preference else not_changed
+        if not store_route_preference:
+            return (
+                f"⚠️ Couldn't switch this conversation to {label} while a reply is "
+                f"still running — the resumed session was not changed."
+            )
         return (
             f"✅ Model set to {label}, but a reply is still running — this "
             f"conversation keeps its current model; the switch applies to "
@@ -292,7 +313,7 @@ async def _apply_model(
         provider = self.sessions.get_provider(target_key)
         set_model = getattr(getattr(provider, "client", None), "set_model", None)
         if set_model is None:
-            return next_new
+            return next_new if store_route_preference else not_changed
         await set_model(model_id)
     except Exception as exc:
         logger.warning(
@@ -348,10 +369,11 @@ def _agent_labels() -> dict[str, str]:
     (``agent_capabilities``), a name that tells the user nothing. When the
     crew named by the copy's ``private_to`` is still BOUND to it in
     ``config.json`` (the same corroboration ``fork_refresh`` requires), the
-    label is that crew's display name, else its name. Any other spec keeps its
-    own name: a shared template can serve many crews, and an orphaned copy no
-    longer belongs to the crew it records. Labels only; the button still
-    resolves to the exact spec name.
+    label is the one the dashboard shows that crew by (``agent_files.member_label``:
+    its display name, else "Bot" for the first crewmate, else its name). Any other
+    spec keeps its own name: a shared template can serve many crews, and an
+    orphaned copy is no crew's, whatever crew it records. Labels only; the
+    button still resolves to the exact spec name.
     """
     from kiro_crew.telegram import transport_dispatch as facade
 
@@ -367,7 +389,7 @@ def _agent_labels() -> dict[str, str]:
     for info in facade.list_agents():
         crew = crews.get(info.private_to) if info.private_to else None
         if crew is not None and crew.kiro_agent == info.name:
-            label = (crew.display_name or "").strip() or info.private_to
+            label = member_label(info.private_to, crew)
         elif _is_crewless_copy(info.name, info.private_to, bound):
             label = f"No crew ({_short_id(info.name)})"
         else:
@@ -451,12 +473,18 @@ async def _handle_agent(
         await self._reply(chat_id, "No agent list available on this machine.", thread=thread)
         return
     current = self._agent_picks.get(route)
-    current_label = next((label for aid, label in choices if aid == current), current or "Default")
+    # With no pick the conversation runs the default it pinned, and the Default
+    # row names the live default; while the two differ no row is marked.
+    running = self._configured_agent(route)
+    marked = current if current or running == self._configured_agent() else None
+    current_label = next(
+        (label for aid, label in choices if aid == marked), current or f"Default ({running})"
+    )
     header = f"Current agent: {current_label}\nPick one:"
     if arg.strip():
         header = f"/agent takes no argument — pick from the list.\n\n{header}"
     keyboard = [
-        [{"text": f"{'• ' if aid == current else ''}{label}", "callback_data": f"g:{index}"}]
+        [{"text": f"{'• ' if aid == marked else ''}{label}", "callback_data": f"g:{index}"}]
         for index, (aid, label) in enumerate(choices)
     ]
     # Make truncation VISIBLE instead of silent (the reported harm). More
@@ -493,7 +521,10 @@ async def _apply_agent(
     conversation (switching back returns to it); it lands on the new agent's
     latest saved conversation or a fresh one, so the reply promises neither.
     """
+    # A reset goes to the live default; the comparison is with what the route's
+    # current conversation runs, its pinned default included.
     configured = self._configured_agent()
+    running = self._configured_agent(route)
     # *label* is the pressed button's text, so the reply names what the user
     # chose rather than a ``crew-<hex>`` spec id.
     label = label or agent_id or f"Default ({configured})"
@@ -502,7 +533,16 @@ async def _apply_agent(
     # and must not reseed — the in-memory generation can be ahead of disk after
     # a rotation or a /new whose save failed, and a reseed would hand the next
     # message back to the conversation the user already left.
-    if (agent_id or configured) == (self._agent_picks.get(route) or configured):
+    if (agent_id or configured) == (self._agent_picks.get(route) or running):
+        # A reset still drops the pick, with no reseed, so a pick equal to the
+        # default never stays pinned.
+        if not agent_id:
+            self._agent_picks.set(route, "")
+            self._conv.repin(route, configured)
+        elif agent_id != configured:
+            # Picked explicitly while only the pinned default runs it: kept past the
+            # next rotation, with the key unchanged.
+            self._agent_picks.set(route, agent_id)
         return f"ℹ️ Already using {label}."
     outcome = switch_channel_agent(
         self._agent_picks,

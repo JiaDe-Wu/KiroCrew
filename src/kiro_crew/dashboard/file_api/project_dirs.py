@@ -19,7 +19,7 @@ if TYPE_CHECKING:
         _sel,
         app_owns_slot_session,
         config_dir,
-        is_sensitive_path,
+        is_sensitive_canonical_path,
         platform_compat,
         redact,
         safe_read_prefix,
@@ -128,7 +128,10 @@ def _match_known_project(raw: str, known: list[str]) -> str | None:
     on the untrusted value — deliberately not realpath, which would stat a
     caller-controlled path and reintroduce the probe this guard removes.
     """
-    want = os.path.normpath(os.path.expanduser(raw))
+    try:
+        want = os.path.normpath(os.path.expanduser(raw))
+    except ValueError:  # a NUL byte or a lone surrogate in the path
+        return None
     for cand in known:
         if os.path.normpath(os.path.expanduser(cand)) == want:
             return cand
@@ -294,7 +297,7 @@ def _resolve_project_git(project: str) -> tuple[str, str, dict]:
     """Vet *project* and read its branch. Runs entirely in a worker thread.
 
     Every filesystem touch for the request lives here: ``realpath``,
-    the directory check, and ``is_sensitive_path`` all stat, so a project on a
+    the directory check, and the sensitive-path check all stat, so a project on a
     stalled network mount would block the event loop for the whole probe if any
     of them ran inline.
 
@@ -304,7 +307,7 @@ def _resolve_project_git(project: str) -> tuple[str, str, dict]:
     base = os.path.realpath(os.path.expanduser(project))
     if not os.path.isdir(base):
         return "not_a_dir", base, {}
-    if is_sensitive_path(base):
+    if is_sensitive_canonical_path(base):
         return "sensitive", base, {}
     return "ok", base, _project_git_branch(base)
 

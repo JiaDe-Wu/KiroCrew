@@ -25,8 +25,9 @@ _FRAMES = pathlib.Path(__file__).parent / "fixtures" / "acp_frames"
 
 
 def _png_bytes() -> bytes:
-    pil = pytest.importorskip("PIL.Image")
     import io
+
+    import PIL.Image as pil
 
     buf = io.BytesIO()
     pil.new("RGB", (2, 2), (127, 127, 127)).save(buf, format="PNG")
@@ -109,7 +110,7 @@ async def test_a_harness_that_advertises_image_still_gets_the_block(tmp_path) ->
     prompt = await _handshake_then_prompt(_client(tmp_path), init, f"look at {p}")
 
     assert [b["type"] for b in prompt] == ["text", "image"]
-    assert prompt[0]["text"] == "look at [image: shot.png]"
+    assert prompt[0]["text"] == f"look at [image: shot.png] {p}"
     assert base64.b64decode(prompt[1]["data"])
 
 

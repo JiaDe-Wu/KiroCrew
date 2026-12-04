@@ -219,6 +219,13 @@ class TestCompositeProbePicksTheBindingCeiling:
         assert sa._cgroup_available_gb() == want
 
 
+def _ample_host_clamped_by_the_cgroup(min_gb: float = 0.0) -> tuple[bool, float]:
+    """``check_memory_available`` on a host with 19 GB free: it folds the cgroup headroom in."""
+    cgroup_gb = sa._cgroup_available_gb()
+    available = 19.0 if cgroup_gb < 0 else min(19.0, cgroup_gb)
+    return available >= min_gb, available
+
+
 class TestAdmissionSeesTheSlice:
     """The incident, end to end: host memory ample, slice exhausted."""
 
@@ -228,7 +235,7 @@ class TestAdmissionSeesTheSlice:
         mp.setattr(sa.platform_compat, "IS_LINUX", True, raising=False)
         mp.setattr(sa.platform_compat, "IS_MACOS", False, raising=False)
         mp.setattr(sa.platform_compat, "IS_WINDOWS", False, raising=False)
-        mp.setattr(sa, "check_memory_available", lambda min_gb=0.0: (True, 19.0))
+        mp.setattr(sa, "check_memory_available", _ample_host_clamped_by_the_cgroup)
         mp.setattr(sa, "_container_cgroup_available_gb", lambda: -1.0)
         # A pressured probe reads the slice's ceiling files; keep it off the
         # machine's own slice.
@@ -442,6 +449,10 @@ class TestInitializeHandshakeUnderThrottle:
         assert seen["method"] == "initialize"
         assert seen["timeout"] == _INITIALIZE_TIMEOUT
         assert _INITIALIZE_TIMEOUT > _REQUEST_TIMEOUT
+        # The spawn passes what scope admission left of the window, and that is
+        # the budget ``initialize`` is sent with.
+        await rt._initialize_handshake({}, 34.0)
+        assert seen["timeout"] == 34.0
 
     def test_cold_start_budget_expires_before_the_startup_watchdog_reaps(self):
         """A subagent's ``info._pid`` is recorded only after ``provider.start()``
@@ -585,12 +596,20 @@ class TestInitializeHandshakeUnderThrottle:
 
     def test_the_spawn_path_still_kills_on_a_failed_handshake(self):
         """Placement: the helper is what spawn awaits, inside the guard that reaps
-        the process -- an overload verdict must never leave a live kiro-cli behind."""
+        the process -- an overload verdict must never leave a live kiro-cli behind.
+        Scope admission runs inside the same guard, after the stderr drain, reader
+        and exit watcher start and before the handshake, and the handshake takes the
+        budget that admission returns."""
         import inspect
 
         src = inspect.getsource(AcpRuntime._spawn_admitted)
-        assert "_initialize_handshake(client_capabilities)" in src
-        before, after = src.split("_initialize_handshake(client_capabilities)", 1)
+        assert "self._initialize_handshake(client_capabilities, budget)" in src
+        before, after = src.split("self._initialize_handshake(", 1)
+        guarded = before.rsplit("try:", 1)[1]
+        assert "budget = await _admit_scope(self)" in guarded
+        admission_at = guarded.index("_admit_scope(self)")
+        for started in ("_drain_stderr()", "_reader_loop()", "_exit_watch_loop()"):
+            assert guarded.index(started) < admission_at
         assert "require_unchanged_derived_spec" in after
         # The guard runs its teardown as one shielded task; the kill lives there.
         assert "self._failed_start_cleanup()" in after

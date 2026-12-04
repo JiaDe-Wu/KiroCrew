@@ -16,7 +16,7 @@ import { createTestStore } from '../../test/helpers'
  *   - each pick writes the crew record AND the live DM slot, so the open thread
  *     follows at once; the picker page stays open, check mark moved;
  *   - "Inherited" goes over the wire as '' (the record's inherit spelling);
- *   - the lock stays a switch in the group, with its help as the group's caption.
+ *   - the group has no dashboard lock switch.
  * The card is stood in for by a fake push with two hosts (depth 0: the group,
  * depth 1: the picker); the pages are portalled into them, so the test reads
  * them like the card would show them. */
@@ -26,10 +26,11 @@ const mockApi = vi.hoisted(() => ({
   chatMode: vi.fn(),
   chatSlotModel: vi.fn(),
   chatSlotReasoningEffort: vi.fn(),
+  chatSlotAutocompact: vi.fn(),
+  setChatSlotAutocompact: vi.fn(),
   agentResolvedModel: vi.fn(),
   harnessModels: vi.fn(),
   memberDashboard: vi.fn(),
-  memberDashboardLock: vi.fn(),
   kirocrewConfig: vi.fn(),
 }))
 vi.mock('../../api/client', () => ({ api: mockApi }))
@@ -46,7 +47,6 @@ import { ProfilePagePushContext, type ProfilePagePush } from './CrewProfilePanel
 import { isTrustRootTarget } from '../../guide/findTargetPolicy'
 import { ApiError } from '../../api/apiError'
 import { MEMBERS_ROSTER_QUERY_KEY } from '../../api/membersQuery'
-import { MEMBER_DASHBOARD_QUERY_PREFIX } from '../../hooks/useWebSocket'
 
 let lastQc: QueryClient
 let hosts: [HTMLDivElement, HTMLDivElement]
@@ -93,18 +93,18 @@ const rowValue = (key: string) => within(group()).getByTestId(`crew-profile-sett
 const page = (key: string) => within(hosts[1]).getByTestId(`crew-profile-setting-page-${key}`)
 const open = (key: string) => { fireEvent.click(row(key)); return page(key) }
 /** Open the setting's page and pick one option by its label. */
-const pick = (key: string, option: string) => fireEvent.click(within(open(key)).getByRole('radio', { name: option }))
+const pick = (key: string, option: string | RegExp) => fireEvent.click(within(open(key)).getByRole('radio', { name: option }))
 const checked = (key: string) => within(page(key)).getByRole('radio', { checked: true })
 
 beforeEach(() => {
   vi.clearAllMocks()
   modelsState.isDegraded = false
-  mockApi.memberDashboard.mockResolvedValue({ structure_locked: false })
-  mockApi.memberDashboardLock.mockResolvedValue({ ok: true, structure_locked: true })
+  mockApi.memberDashboard.mockResolvedValue({})
   mockApi.updateKirocrewAgent.mockResolvedValue({ ok: true })
   mockApi.chatMode.mockResolvedValue({ ok: true })
   mockApi.chatSlotModel.mockResolvedValue({ ok: true })
   mockApi.chatSlotReasoningEffort.mockResolvedValue({ ok: true })
+  mockApi.chatSlotAutocompact.mockResolvedValue({ pct: null, global_pct: 70, min: 5, max: 90 })
   mockApi.agentResolvedModel.mockResolvedValue({ model: 'claude-opus-5' })
   mockApi.kirocrewConfig.mockResolvedValue({ dashboard: {} })
   mockApi.harnessModels.mockResolvedValue([{ model_name: 'auto' }, { model_name: 'sonnet-cc' }])
@@ -209,6 +209,103 @@ describe('CrewProfileSettings row and group', () => {
     modelsState.isDegraded = true
     setup(member())
     expect(within(group()).getByTestId('crew-profile-settings-models-error')).not.toBeEmptyDOMElement()
+  })
+})
+
+describe('CrewProfileSettings auto-compact', () => {
+  it('reads Inherited when the record holds 0, and says which threshold that is', async () => {
+    setup(member({ autocompact_pct: 0 }))
+    expect(rowValue('autocompact_pct')).toHaveTextContent('Inherited')
+    const p = open('autocompact_pct')
+    await waitFor(() => expect(p).toHaveTextContent('Follows the default in Settings → Chat, now 70%'))
+  })
+
+  it('writes the picked percent as a number to the record and leaves the thread alone', async () => {
+    setup(member())
+    pick('autocompact_pct', '30%')
+    await waitFor(() => expect(mockApi.updateKirocrewAgent).toHaveBeenCalledWith('oncall', { autocompact_pct: 30 }))
+    expect(rowValue('autocompact_pct')).toHaveTextContent('30%')
+    expect(lastQc.getQueryData<MemberRosterRow[]>(MEMBERS_ROSTER_QUERY_KEY)?.[0].autocompact_pct).toBe(30)
+    expect(mockApi.chatSlotModel).not.toHaveBeenCalled()
+  })
+
+  it('sends Inherited as 0', async () => {
+    setup(member({ autocompact_pct: 40 }))
+    expect(rowValue('autocompact_pct')).toHaveTextContent('40%')
+    // The option's name carries its hint, so match its label at the start.
+    pick('autocompact_pct', /^Inherited/)
+    await waitFor(() => expect(mockApi.updateKirocrewAgent).toHaveBeenCalledWith('oncall', { autocompact_pct: 0 }))
+  })
+
+  it('names the harness, not the global, when the thread runs on one that compacts on its own', async () => {
+    mockApi.chatSlotAutocompact.mockResolvedValue({ pct: null, agent_pct: 40, global_pct: 70, harness_managed: 'kas', min: 5, max: 90 })
+    setup(member({ autocompact_pct: 40 }))
+    const p = open('autocompact_pct')
+    await waitFor(() => expect(p).toHaveTextContent('Kiro Agent summarizes these chats on its own schedule'))
+    expect(p).not.toHaveTextContent('Follows the default')
+  })
+
+  it('re-reads the global when the picker opens, so a changed chat setting shows', async () => {
+    setup(member())
+    await waitFor(() => expect(mockApi.chatSlotAutocompact).toHaveBeenCalledTimes(1))
+    mockApi.chatSlotAutocompact.mockResolvedValue({ pct: null, global_pct: 90, min: 5, max: 90 })
+    const p = open('autocompact_pct')
+    await waitFor(() => expect(p).toHaveTextContent('Follows the default in Settings → Chat, now 90%'))
+  })
+
+  it('says so on the picker when the threshold cannot be read', async () => {
+    mockApi.chatSlotAutocompact.mockRejectedValue(new Error('gateway down'))
+    setup(member())
+    open('autocompact_pct')
+    const notice = await within(hosts[1]).findByTestId('crew-profile-settings-autocompact-error')
+    // Plain words, not the transport's own message, and a way to try again.
+    expect(notice).toHaveTextContent("Couldn't read the current default for this chat.")
+    expect(notice).not.toHaveTextContent('gateway down')
+    // Inherited still says where its value comes from, without a number.
+    expect(hosts[1]).toHaveTextContent('Follows the default in Settings → Chat')
+    mockApi.chatSlotAutocompact.mockResolvedValue({ pct: null, global_pct: 70, min: 5, max: 90 })
+    const calls = mockApi.chatSlotAutocompact.mock.calls.length
+    fireEvent.click(within(notice).getByTestId('crew-profile-settings-autocompact-retry'))
+    await waitFor(() => expect(mockApi.chatSlotAutocompact.mock.calls.length).toBeGreaterThan(calls))
+    await waitFor(() => expect(hosts[1]).toHaveTextContent('Follows the default in Settings → Chat, now 70%'))
+  })
+
+  it('says when the thread has its own threshold, which this record does not move', async () => {
+    mockApi.chatSlotAutocompact.mockResolvedValue({ pct: 55, global_pct: 70, min: 5, max: 90 })
+    setup(member())
+    const p = open('autocompact_pct')
+    await waitFor(() => expect(p).toHaveTextContent('This chat has its own threshold, 55%'))
+  })
+
+  it('clears the thread\'s own threshold from the page, since no pick here moves it', async () => {
+    mockApi.chatSlotAutocompact.mockResolvedValue({ pct: 55, global_pct: 70, min: 5, max: 90 })
+    mockApi.setChatSlotAutocompact.mockResolvedValue({ ok: true, pct: null, global_pct: 70 })
+    setup(member())
+    const p = open('autocompact_pct')
+    const clear = await within(p).findByTestId('crew-profile-settings-autocompact-clear-thread')
+    mockApi.chatSlotAutocompact.mockResolvedValue({ pct: null, global_pct: 70, min: 5, max: 90 })
+    fireEvent.click(clear)
+    await waitFor(() => expect(mockApi.setChatSlotAutocompact).toHaveBeenCalledWith('member-oncall', null))
+    // The record is left alone: only the thread's override goes.
+    expect(mockApi.updateKirocrewAgent).not.toHaveBeenCalled()
+    await waitFor(() => expect(within(p).queryByTestId('crew-profile-settings-autocompact-clear-thread')).toBeNull())
+    expect(p).not.toHaveTextContent('This chat has its own threshold')
+  })
+
+  it('says so when the thread\'s own threshold cannot be cleared', async () => {
+    mockApi.chatSlotAutocompact.mockResolvedValue({ pct: 55, global_pct: 70, min: 5, max: 90 })
+    mockApi.setChatSlotAutocompact.mockRejectedValue(new Error('down'))
+    setup(member())
+    const p = open('autocompact_pct')
+    fireEvent.click(await within(p).findByTestId('crew-profile-settings-autocompact-clear-thread'))
+    expect(await within(p).findByTestId('crew-profile-settings-autocompact-clear-error')).toHaveTextContent("Couldn't clear this chat's own threshold.")
+  })
+
+  it('offers no clear when the thread has no threshold of its own', async () => {
+    setup(member())
+    const p = open('autocompact_pct')
+    await waitFor(() => expect(p).toHaveTextContent('Follows the default in Settings → Chat, now 70%'))
+    expect(within(p).queryByTestId('crew-profile-settings-autocompact-clear-thread')).toBeNull()
   })
 })
 
@@ -319,7 +416,7 @@ describe('CrewProfileSettings permission', () => {
 
   it('saves nothing while the thread is still being confirmed', async () => {
     setup(member(), null, true)
-    expect(within(group()).getByTestId('crew-profile-settings-waiting')).toHaveTextContent('These unlock once the chat with this Bot is open.')
+    expect(within(group()).getByTestId('crew-profile-settings-waiting')).toHaveTextContent('These unlock once the chat with this bot is open.')
     const p = open('approval_mode')
     expect(p).toHaveAttribute('aria-busy', 'true')
     expect(within(p).getByRole('radio', { name: /Normal/ })).toHaveAttribute('aria-disabled', 'true')
@@ -393,6 +490,15 @@ describe('CrewProfileSettings model and effort', () => {
     await waitFor(() => expect(mockApi.chatSlotReasoningEffort).toHaveBeenCalledWith('member-oncall', 'high'))
     expect(mockApi.updateKirocrewAgent).toHaveBeenCalledWith('oncall', { reasoning_effort: 'high' })
     expect(rowValue('reasoning_effort')).toHaveTextContent('High')
+  })
+
+  it('asks every session for its effort answer again after an effort save', async () => {
+    setup(member({ model: 'claude-opus-5' }))
+    lastQc.setQueryData(['slot-selection-capabilities', 'member-oncall'], { known: true, effort_supported: true })
+    lastQc.setQueryData(['slot-selection-capabilities', 'other-thread'], { known: true, effort_supported: true })
+    pick('reasoning_effort', 'High')
+    await waitFor(() => expect(lastQc.getQueryState(['slot-selection-capabilities', 'member-oncall'])?.isInvalidated).toBe(true))
+    expect(lastQc.getQueryState(['slot-selection-capabilities', 'other-thread'])?.isInvalidated).toBe(true)
   })
 
   it('names the model an inherited pin resolves to, on the Inherited option itself', async () => {
@@ -554,79 +660,16 @@ describe('CrewProfileSettings worker model and effort', () => {
   })
 })
 
-/* The person's lock on the mate's dynamic dashboard lives HERE, on the
- * mate's card, as one labelled switch in the group with a line of help as
- * the group's caption. The Dashboard tab only shows a badge
- * (CrewDynamicDashboard.test.tsx pins that it has no control). */
-describe('CrewProfileSettings dashboard lock', () => {
-  const SWITCH = 'Lock dashboard layout'
-
-  it('offers the switch and reads lock state', async () => {
+/* The card has no dashboard lock switch and does not read the dashboard: a crewmate
+ * changes its page only through its own tools, and rollback undoes a change. */
+describe('CrewProfileSettings without a dashboard lock', () => {
+  it('offers no lock switch and does not read the dashboard', async () => {
     setup(member())
-    const sw = await screen.findByRole('switch', { name: SWITCH })
-    await waitFor(() => expect(sw).toHaveAttribute('aria-checked', 'false'))
-    expect(screen.getByTestId('crew-profile-dashboard-lock')).toHaveTextContent(SWITCH)
-    expect(group()).toHaveTextContent(
-      "While locked, oncall can't replace its dashboard with a different layout or restore an older one.",
-    )
-  })
-
-  it('reads the lock off the dashboard body, so it shows what the gateway holds', async () => {
-    mockApi.memberDashboard.mockResolvedValue({ structure_locked: true })
-    setup(member())
-    const sw = await screen.findByRole('switch', { name: SWITCH })
-    await waitFor(() => expect(sw).toHaveAttribute('aria-checked', 'true'))
-    expect(mockApi.memberDashboard).toHaveBeenCalledWith('oncall', 'oncall')
-  })
-
-  it('is held until the read answers: a switch that moves first shows a state nothing holds', async () => {
-    let answer: (v: { structure_locked: boolean }) => void = () => {}
-    mockApi.memberDashboard.mockReturnValue(new Promise((r) => { answer = r }))
-    setup(member())
-    const sw = await screen.findByRole('switch', { name: SWITCH })
-    expect(sw).toHaveAttribute('aria-disabled', 'true')
-    fireEvent.click(sw)
-    expect(mockApi.memberDashboardLock).not.toHaveBeenCalled()
-    answer({ structure_locked: false })
-    await waitFor(() => expect(sw).not.toHaveAttribute('aria-disabled'))
-  })
-
-  it('flips the lock through the owner route, then re-reads every dashboard query for the mate', async () => {
-    setup(member())
-    const sw = await screen.findByRole('switch', { name: SWITCH })
-    await waitFor(() => expect(sw).not.toHaveAttribute('aria-disabled'))
-    const spy = vi.spyOn(lastQc, 'invalidateQueries')
-    fireEvent.click(sw)
-    await waitFor(() => expect(mockApi.memberDashboardLock).toHaveBeenCalledWith('oncall', 'oncall', true))
-    await waitFor(() => expect(spy).toHaveBeenCalledWith({ queryKey: [MEMBER_DASHBOARD_QUERY_PREFIX, 'oncall'] }))
-    // The tab's frame reads under the same prefix, so it is refreshed by that one call.
-    expect(spy.mock.calls.some(([arg]) => (arg as { queryKey: string[] }).queryKey[0] === MEMBER_DASHBOARD_QUERY_PREFIX)).toBe(true)
-  })
-
-  it('says which change failed and what stayed the same', async () => {
-    mockApi.memberDashboard.mockResolvedValue({ structure_locked: true })
-    mockApi.memberDashboardLock.mockRejectedValue(new Error('403'))
-    setup(member())
-    const sw = await screen.findByRole('switch', { name: SWITCH })
-    await waitFor(() => expect(sw).not.toHaveAttribute('aria-disabled'))
-    fireEvent.click(sw)
-    await waitFor(() => expect(mockApi.memberDashboardLock).toHaveBeenCalledWith('oncall', 'oncall', false))
-    expect(await screen.findByTestId('crew-profile-dashboard-lock-error')).toHaveTextContent(
-      "Couldn't unlock the dashboard. It's still locked. Try again.",
-    )
-  })
-
-  it('hides the switch and shows error + hint when the lock cannot be read', async () => {
-    mockApi.memberDashboard.mockRejectedValue(new Error('500'))
-    setup(member())
-    expect(await screen.findByTestId('crew-profile-dashboard-lock-error')).toHaveTextContent(
-      "Couldn't read whether the dashboard is locked.",
-    )
-    // Switch is hidden when the state is unknown (showing a dim off switch
-    // for an unknown state would look identical to "unlocked" and mislead),
-    // but the caption is still shown so the row is not context-free.
-    expect(screen.queryByRole('switch', { name: SWITCH })).toBeNull()
-    expect(group()).toHaveTextContent("can't replace")
+    await screen.findByTestId('crew-profile-dynamic-capabilities')
+    expect(screen.queryByRole('switch', { name: 'Lock dashboard layout' })).toBeNull()
+    expect(screen.queryByTestId('crew-profile-dashboard-lock')).toBeNull()
+    expect(group()).not.toHaveTextContent("can't replace its dashboard")
+    expect(mockApi.memberDashboard).not.toHaveBeenCalled()
   })
 })
 
@@ -700,6 +743,109 @@ describe('CrewProfileSettings Dynamic capabilities preview', () => {
     setup(member({ dynamic_capabilities: true }))
     await screen.findByTestId('crew-profile-dynamic-capabilities')
     expect(sw().getAttribute('aria-checked')).toBe('true')
+  })
+})
+
+/* The owner's Workers can conduct switch (`agents.<name>.worker_conducts`), off by
+ * default: an older gateway sends no field, and a Bot never switched on has false.
+ * Only this card writes it; the server reloads the Bot's workers after a change. */
+describe('CrewProfileSettings Workers can conduct', () => {
+  const SWITCH = "Let oncall's workers hand parts of a task to further workers"
+  const sw = () => within(screen.getByTestId('crew-profile-worker-conducts')).getByRole('switch', { name: SWITCH })
+
+  it.each([
+    ['says nothing', {}],
+    ['says false', { worker_conducts: false }],
+  ])('is off when the roster row %s', async (_label, over) => {
+    setup(member(over))
+    const row = await screen.findByTestId('crew-profile-worker-conducts')
+    expect(row).toHaveTextContent('Workers can conduct')
+    expect(sw()).toHaveAttribute('aria-checked', 'false')
+    // The line under the label says what the switch does: it wraps, never cut off.
+    expect(within(row).getByText(SWITCH)).not.toHaveClass('truncate')
+  })
+
+  it('names the limit of 4 that applies while Workers at once has no limit', async () => {
+    setup(member())
+    await screen.findByTestId('crew-profile-worker-conducts')
+    expect(screen.getByText(
+      "On: each worker oncall opens can split its task into tracked items, open further workers of oncall for them, follow them and check their results. " +
+      "Those workers keep oncall's identity, memory, permissions and limits and count toward Workers at once. " +
+      "While this is on and Workers at once has no limit, at most 4 of oncall's workers are open at once. " +
+      'Off (the default): a worker does its task itself.',
+    )).toBeInTheDocument()
+  })
+
+  it('turns it on for this Bot alone, and keeps it on once saved', async () => {
+    setupRosterBacked(member())
+    await screen.findByTestId('crew-profile-worker-conducts')
+    // A second Bot on the roster, whose row the save must leave alone.
+    act(() => {
+      lastQc.setQueryData<MemberRosterRow[]>(MEMBERS_ROSTER_QUERY_KEY, (rows) =>
+        [...(rows ?? []), member({ name: 'scout', slug: 'scout', slot_key: 'member-scout' })])
+    })
+    fireEvent.click(sw())
+    await waitFor(() => expect(mockApi.updateKirocrewAgent).toHaveBeenCalledWith('oncall', { worker_conducts: true }))
+    expect(mockApi.updateKirocrewAgent).toHaveBeenCalledTimes(1)
+    await waitFor(() => expect(sw()).toHaveAttribute('aria-checked', 'true'))
+    const rows = lastQc.getQueryData<MemberRosterRow[]>(MEMBERS_ROSTER_QUERY_KEY)
+    expect(rows?.find((r) => r.name === 'oncall')?.worker_conducts).toBe(true)
+    expect(rows?.find((r) => r.name === 'scout')?.worker_conducts).toBeUndefined()
+  })
+
+  it('turns an on Bot back off', async () => {
+    setupRosterBacked(member({ worker_conducts: true }))
+    await screen.findByTestId('crew-profile-worker-conducts')
+    expect(sw()).toHaveAttribute('aria-checked', 'true')
+    fireEvent.click(sw())
+    await waitFor(() => expect(mockApi.updateKirocrewAgent).toHaveBeenCalledWith('oncall', { worker_conducts: false }))
+    await waitFor(() => expect(sw()).toHaveAttribute('aria-checked', 'false'))
+  })
+
+  it('follows a later change to the stored flag after its own save', async () => {
+    setupRosterBacked(member())
+    await screen.findByTestId('crew-profile-worker-conducts')
+    fireEvent.click(sw())
+    await waitFor(() => expect(sw()).toHaveAttribute('aria-checked', 'true'))
+    // A save from another tab writes the roster row back to off.
+    act(() => {
+      lastQc.setQueryData<MemberRosterRow[]>(MEMBERS_ROSTER_QUERY_KEY, (rows) =>
+        rows?.map((r) => ({ ...r, worker_conducts: false })))
+    })
+    await waitFor(() => expect(sw()).toHaveAttribute('aria-checked', 'false'))
+  })
+
+  it('holds the switch in the tab order while its write runs, so a second press sends nothing', async () => {
+    let finish: (v: unknown) => void = () => {}
+    setup(member())
+    await screen.findByTestId('crew-profile-worker-conducts')
+    // Queued only once the row is there: `vi.clearAllMocks` keeps a once-answer
+    // nobody took, and the next test's first write would get it.
+    mockApi.updateKirocrewAgent.mockReturnValueOnce(new Promise((r) => { finish = r }))
+    fireEvent.click(sw())
+    // The requested state shows while the write runs, and the switch takes no
+    // press but keeps its tab stop, so a keyboard user stays on it.
+    await waitFor(() => expect(sw()).toHaveAttribute('aria-disabled', 'true'))
+    expect(sw()).toHaveAttribute('aria-busy', 'true')
+    expect(sw()).toHaveAttribute('tabindex', '0')
+    expect(sw()).toHaveAttribute('aria-checked', 'true')
+    fireEvent.click(sw())
+    expect(mockApi.updateKirocrewAgent).toHaveBeenCalledTimes(1)
+    act(() => finish({ ok: true }))
+    await waitFor(() => expect(sw()).not.toHaveAttribute('aria-disabled'))
+  })
+
+  it('says the save failed and shows the stored value when the server refuses', async () => {
+    // A refusal the server sends to anyone who may not change the record.
+    mockApi.updateKirocrewAgent.mockRejectedValue(
+      new ApiError(403, 'owner only', JSON.stringify({ error: 'owner only', code: 'owner_only' })),
+    )
+    setup(member())
+    await screen.findByTestId('crew-profile-worker-conducts')
+    fireEvent.click(sw())
+    expect(await screen.findByTestId('crew-profile-worker-conducts-error')).toHaveTextContent('Could not save this setting. Try again.')
+    expect(sw()).toHaveAttribute('aria-checked', 'false')
+    expect(lastQc.getQueryData<MemberRosterRow[]>(MEMBERS_ROSTER_QUERY_KEY)?.[0].worker_conducts).toBeUndefined()
   })
 })
 
@@ -780,6 +926,35 @@ describe('CrewProfileSettings harness', () => {
     expect(within(options).getByRole('radio', { name: /Inherited/ })).toHaveTextContent('Follows the crew default (now Kiro Agent).')
   })
 
+  it.each([
+    ['settings', 'Set in Settings → Agent Harness.'],
+    ['legacy', 'Set by agent.member_acp_backend in config.json.'],
+    ['fallback', "Settings → Agent Harness is Claude Code, which bots can't run on, so this is Kiro Agent."],
+    ['worker_spec', "This bot's workers use settings Claude Code can't carry, so this is Kiro Agent."],
+  ])('says where Inherited comes from (%s)', async (source, text) => {
+    readout({ inherited_source: source, settings_harness: 'claude' })
+    setup(member())
+    await waitFor(() => expect(rowValue('acp_backend')).toHaveTextContent(/^Inherited \(Kiro Agent\)$/))
+    const options = open('acp_backend')
+    expect(within(options).getByRole('radio', { name: /Inherited/ })).toHaveTextContent(
+      `Follows the crew default (now Kiro Agent). ${text}`,
+    )
+  })
+
+  it('lists KAS models for a pin that runs on KAS', async () => {
+    readout({ acp_backend: 'deepseek', harness: 'kas', kas_pin_harnesses: ['deepseek', 'goose'] })
+    setup(member())
+    await waitFor(() => expect(mockApi.harnessModels).toHaveBeenCalledWith('kas'))
+    expect(mockApi.harnessModels).not.toHaveBeenCalledWith('deepseek')
+  })
+
+  it('lists the floor models when policy sends the pin to the floor', async () => {
+    readout({ acp_backend: 'deepseek', harness: 'kiro', kas_pin_harnesses: ['deepseek'], kas_pin_landing: 'kiro' })
+    setup(member())
+    await waitFor(() => expect(mockApi.harnessModels).toHaveBeenCalledWith('kiro'))
+    expect(mockApi.harnessModels).not.toHaveBeenCalledWith('kas')
+  })
+
   it('lists the pinned harness models, not the install list', async () => {
     readout({ acp_backend: 'claude', harness: 'claude' })
     setup(member())
@@ -843,7 +1018,7 @@ describe('CrewProfileSettings harness', () => {
     readout({ acp_backend: 'kiro', harness: 'kiro' })
     setup(member())
     await waitFor(() => expect(rowValue('acp_backend')).toHaveTextContent('Kiro CLI (unavailable)'))
-    expect(screen.getByTestId('crew-profile-settings-harness-error')).toHaveTextContent("oncall is set to Kiro CLI, which Bots can't run on here.")
+    expect(screen.getByTestId('crew-profile-settings-harness-error')).toHaveTextContent("oncall is set to Kiro CLI, which bots can't run on here.")
     const options = open('acp_backend')
     expect(within(options).queryByRole('radio', { name: /Kiro CLI/ })).toBeNull()
     expect(within(options).getAllByRole('radio').map((r) => r.getAttribute('aria-checked'))).not.toContain('true')
@@ -950,5 +1125,88 @@ describe('CrewProfileSettings harness', () => {
     const radios = within(open('acp_backend')).getAllByRole('radio')
     expect(radios.filter((r) => r.getAttribute('tabindex') === '0')).toHaveLength(1)
     expect(radios[0]).toHaveAttribute('tabindex', '0')
+  })
+})
+
+/* The per-crewmate switch for one-click Dashboard card replies. A preview, OFF by
+ * default: an older gateway sends no field, and a crewmate that never opted in has
+ * none, both of which read as off. The gateway enforces it; this only writes the
+ * crewmate's record. */
+describe('CrewProfileSettings dashboard card send', () => {
+  const SWITCH = 'Send replies in one click'
+
+  it('is off when the roster row says nothing, and off when it says false', async () => {
+    setup(member())
+    expect(await screen.findByRole('switch', { name: SWITCH })).toHaveAttribute('aria-checked', 'false')
+  })
+
+  it('is on only when the record says true', async () => {
+    setup(member({ dashboard_card_send: true }))
+    expect(await screen.findByRole('switch', { name: SWITCH })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByTestId('crew-profile-settings')).toHaveTextContent("a reply button on oncall's Dashboard tab")
+  })
+
+  it('writes the crewmate record and updates the roster row', async () => {
+    mockApi.updateKirocrewAgent.mockResolvedValue({ ok: true })
+    setup(member())
+    fireEvent.click(await screen.findByRole('switch', { name: SWITCH }))
+    await waitFor(() => expect(mockApi.updateKirocrewAgent).toHaveBeenCalledWith('oncall', { dashboard_card_send: true }))
+    await waitFor(() => {
+      const rows = lastQc.getQueryData<MemberRosterRow[]>(MEMBERS_ROSTER_QUERY_KEY)
+      expect(rows?.[0].dashboard_card_send).toBe(true)
+    })
+  })
+
+  it('says the setting did not change when the write fails, and leaves the row alone', async () => {
+    mockApi.updateKirocrewAgent.mockRejectedValue(new Error('500'))
+    setup(member())
+    fireEvent.click(await screen.findByRole('switch', { name: SWITCH }))
+    expect(await screen.findByTestId('crew-profile-dashboard-card-send-error')).toHaveTextContent(
+      "Couldn't turn on one-click send. It's still off.",
+    )
+    expect(lastQc.getQueryData<MemberRosterRow[]>(MEMBERS_ROSTER_QUERY_KEY)?.[0].dashboard_card_send).toBeUndefined()
+  })
+})
+
+describe('CrewProfileSettings sessions list', () => {
+  it('offers no Sessions list switch: those sit in the Bot\'s Sessions list and Settings > Chat', async () => {
+    setup(member({ show_sessions_in_list: true } as Partial<MemberRosterRow>))
+    await screen.findByTestId('crew-profile-settings')
+    expect(within(group()).queryByTestId('bot-session-list-switches')).toBeNull()
+  })
+})
+
+describe('CrewProfileSettings workers at once', () => {
+  it('reads No limit when the record sets none, and says what it counts and that only the owner changes it', () => {
+    setup(member())
+    expect(rowValue('max_workers')).toHaveTextContent('No limit')
+    expect(open('max_workers')).toHaveTextContent(
+      'How many sessions oncall can keep open at once: its workers and every session opened under them. ' +
+      'A session counts until it is closed, even when its work is done, and at the limit a new one is refused until one closes. ' +
+      "Your own chats with oncall and sub-agent runs don't count. Only you can change this, not oncall.",
+    )
+    expect(checked('max_workers')).toHaveAccessibleName('No limit')
+  })
+
+  it('sends No limit back as 0', async () => {
+    setup(member({ max_workers: 3 }))
+    pick('max_workers', 'No limit')
+    await waitFor(() => expect(mockApi.updateKirocrewAgent).toHaveBeenCalledWith('oncall', { max_workers: 0 }))
+  })
+
+  it('writes the pick to the record as a number, and touches no thread', async () => {
+    setup(member({ max_workers: 8 }))
+    pick('max_workers', '3')
+    await waitFor(() => expect(mockApi.updateKirocrewAgent).toHaveBeenCalledWith('oncall', { max_workers: 3 }))
+    expect(mockApi.chatSlotModel).not.toHaveBeenCalled()
+    expect(mockApi.chatSlotReasoningEffort).not.toHaveBeenCalled()
+    await waitFor(() => expect(lastQc.getQueryData<MemberRosterRow[]>(MEMBERS_ROSTER_QUERY_KEY)?.[0].max_workers).toBe(3))
+  })
+
+  it('offers a stored limit the steps do not list, checked', () => {
+    setup(member({ max_workers: 5 }))
+    expect(rowValue('max_workers')).toHaveTextContent('5')
+    open('max_workers')
+    expect(checked('max_workers')).toHaveAccessibleName('5')
   })
 })

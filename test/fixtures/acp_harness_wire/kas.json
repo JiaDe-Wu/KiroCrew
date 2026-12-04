@@ -8,10 +8,18 @@
           "kiro": {
             "customAgents": [
               {
+                "id": "pinned-agent",
                 "name": "pinned-agent",
                 "prompt": "pinned"
               }
-            ]
+            ],
+            "modeId": "pinned-agent",
+            "settings": {
+              "memory": {
+                "mode": "disabled",
+                "reflection": false
+              }
+            }
           }
         },
         "cwd": "/pinned/work/dir",
@@ -19,6 +27,7 @@
           {
             "_meta": {
               "kiro": {
+                "timeout": 120000,
                 "versionNegotiation": "legacy"
               }
             },
@@ -28,6 +37,7 @@
           {
             "_meta": {
               "kiro": {
+                "timeout": 120000,
                 "versionNegotiation": "legacy"
               }
             },
@@ -58,10 +68,17 @@
           "kiro": {
             "customAgents": [
               {
+                "id": "pinned-agent",
                 "name": "pinned-agent",
                 "prompt": "pinned"
               }
-            ]
+            ],
+            "settings": {
+              "memory": {
+                "mode": "disabled",
+                "reflection": false
+              }
+            }
           }
         },
         "cwd": "/pinned/work/dir",
@@ -69,6 +86,7 @@
           {
             "_meta": {
               "kiro": {
+                "timeout": 120000,
                 "versionNegotiation": "legacy"
               }
             },
@@ -84,6 +102,7 @@
           {
             "_meta": {
               "kiro": {
+                "timeout": 120000,
                 "versionNegotiation": "legacy"
               }
             },

@@ -17,6 +17,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from kiro_crew.messaging.commands import (
+    COMPACT_ACCOUNT_CHANGED_TEXT,
     YOLO_PHRASING_PLAIN,
     compact_unsupported_backend,
     compact_unsupported_reply,
@@ -69,6 +70,7 @@ async def _handle_dashboard(
     from kiro_crew.dashboard.token_auth import (
         MAX_SESSION_TTL_SECS,
         generate_token,
+        owner_mint_extra,
         parse_duration,
     )
     from kiro_crew.dashboard.urls import dashboard_origin, parse_dashboard_url
@@ -87,7 +89,24 @@ async def _handle_dashboard(
         MAX_SESSION_TTL_SECS,
     )
     try:
-        token = generate_token(str(user_id), ttl_seconds=ttl_secs)
+        # The owner's own link carries the owner's dashboard session, as the
+        # owner's Slack link does: the sender must be the id the owner named as
+        # theirs (``telegram.owner_user_id``, the KIROCREW_OWNER_ID of this
+        # channel), read live so a removed owner stops at once. Being the only
+        # allow-listed id is NOT that proof: an operator may allow-list one
+        # other person. The subject is the one the dashboard's owner gate admits
+        # (its owner id, else ``local-app``), so the link needs the dashboard
+        # attached. Every other link stays under the sender's own id, which the
+        # owner's chat refuses.
+        owner_id = self._live_cfg().telegram.owner_user_id
+        state = getattr(self, "dashboard_state", None)
+        if state is not None and type(owner_id) is int and owner_id > 0 and user_id == owner_id:
+            from kiro_crew.shared_crew.owner import DEFAULT_OWNER_SUBJECT
+
+            subject = str(getattr(state, "owner_id", "") or "") or DEFAULT_OWNER_SUBJECT
+            token = generate_token(subject, ttl_seconds=ttl_secs, extra=owner_mint_extra())
+        else:
+            token = generate_token(str(user_id), ttl_seconds=ttl_secs)
         origin = dashboard_origin(self.cfg.dashboard.url)
         if not origin:
             # No configured dashboard.url: fall back to the local port
@@ -139,13 +158,14 @@ async def _handle_yolo(
     The ladder, its replies, the off-loop mutators and the SEL row live in
     :func:`~kiro_crew.messaging.commands.run_yolo_command`. Reachable only by
     an allow-listed Telegram user, because ``transport.receive`` is
-    deny-by-default and owner-only before dispatch ever runs, which is why
-    the user id is trustworthy as the audited caller.
+    deny-by-default before dispatch ever runs, which is why the user id is
+    trustworthy as the audited caller; only the owner (``_is_owner``) changes it.
     """
     reply = await run_yolo_command(
         arg,
         source="telegram",
         caller=str(user_id),
+        caller_is_owner=self._is_owner(user_id),
         phrasing=YOLO_PHRASING_PLAIN,
     )
     await self._reply(chat_id, reply, thread=thread)
@@ -443,8 +463,12 @@ async def _handle_compact(
     chat_id: int,
     *,
     session_key: str | None = None,
+    focus: str = "",
 ) -> None:
     """In-place ACP ``/compact`` on the user's session (mirrors Slack).
+
+    *focus* is the cleaned text a person typed after ``/compact``; empty (a bare
+    ``/compact``) calls ``provider.compact()`` with no argument, as before.
 
     Holds the per-session semaphore for the WHOLE compaction. Each Telegram
     update is dispatched as its own task, so a bare ``locked()`` check
@@ -460,7 +484,9 @@ async def _handle_compact(
     # Atomically take the turn semaphore, or refuse. Distinguish "busy" (a
     # turn is streaming) from "no session yet" for the user-facing note.
     if not await self.sessions.try_acquire(target_key):
-        if self.sessions.has_session(target_key):
+        if self.sessions.is_retiring(target_key):
+            await self._reply(chat_id, COMPACT_ACCOUNT_CHANGED_TEXT, thread=thread)
+        elif self.sessions.has_session(target_key):
             await self._reply(
                 chat_id,
                 "⏳ Still working on your last message — try /compact once it finishes.",
@@ -497,7 +523,9 @@ async def _handle_compact(
             # nested inside another timeout, or the graceful "timed out"
             # branch is unreachable and a slow-but-healthy session gets
             # destroyed by the outer TimeoutError.
-            await asyncio.wait_for(provider.compact(), timeout=120)
+            await asyncio.wait_for(
+                provider.compact(focus) if focus else provider.compact(), timeout=120
+            )
             cr = await provider.wait_for_compaction(
                 timeout=self.sessions.compact_wait_budget_secs()
             )
@@ -524,9 +552,9 @@ async def _handle_compact(
                 logger.debug("Telegram: discard after compact failure failed", exc_info=True)
 
         final = result_text or "✅ Context compacted."
-        if status_id:
-            await self.client.edit_message(chat_id, status_id, final)
-        else:
+        # The status line is only a placeholder: when it cannot be edited (deleted
+        # during the wait, or the edit failed) the result goes out as a new message.
+        if not (status_id and await self.client.edit_message(chat_id, status_id, final)):
             await self._reply(chat_id, final, thread=thread)
     finally:
         # Always release the semaphore we took. No-op if the except path

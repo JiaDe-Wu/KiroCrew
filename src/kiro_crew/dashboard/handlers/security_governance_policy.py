@@ -263,7 +263,7 @@ def build_governance_policy_snapshot() -> dict:
             # would be a permanently-ungoverned duplicate row.
             if scope in _SCOPE_ALIASES:
                 continue
-            # The policy level as ``resolve`` enforces it: in an enterprise build an
+            # The policy level as ``resolve`` enforces it: in an LTS build an
             # unnamed scope reports the built-in baseline, not "ungoverned".
             policy_control = policy_level_control(ceiling, scope)
             profile_control = profile.get(scope) if profile is not None else None
@@ -391,4 +391,9 @@ async def build_governance_policy_snapshot_async() -> dict:
 
 async def api_governance_policy(request: web.Request) -> web.Response:
     """GET /api/governance/policy — effective ceiling across all scopes (read)."""
+    from kiro_crew.dashboard.handlers._shared import require_owner_for_dashboard_caller
+
+    denied = await require_owner_for_dashboard_caller(request, "governance.policy")
+    if denied is not None:
+        return denied
     return web.json_response(await build_governance_policy_snapshot_async())

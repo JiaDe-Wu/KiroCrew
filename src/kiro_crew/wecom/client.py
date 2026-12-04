@@ -24,7 +24,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import time
 import uuid
 from collections import OrderedDict
@@ -33,6 +32,7 @@ from typing import Any, Awaitable, Callable
 
 import aiohttp
 
+from kiro_crew.http_proxy import env_or_system_proxy, proxy_for_url
 from kiro_crew.messaging.split import truncate_utf8
 from kiro_crew.wecom.attachments import to_attachments
 from kiro_crew.wecom.media import WECOM_MAX_PLAINTEXT_BYTES, mixed_text
@@ -105,7 +105,7 @@ _PUSH_ACK_TIMEOUT_SECS = 10.0
 _UPLOAD_REQ_PREFIX = "aibot_upload_media-"
 
 # Per-frame ACK wait for one init/chunk/finish round trip. The whole UPLOAD
-# HANDSHAKE is separately bounded by _UPLOAD_TOTAL_TIMEOUT_SECS below — the
+# HANDSHAKE is separately bounded by _upload_total_timeout_secs() below — the
 # per-frame wait times the chunk count is NOT a safe bound (a 20 MB / 40-chunk
 # body could otherwise run ~20 min instead of seconds).
 _UPLOAD_ACK_TIMEOUT_SECS = 30.0
@@ -189,7 +189,8 @@ class WeComClient:
         self._secret = secret
         self._ws_url = ws_url
         self._on_message: Callable[[WeComInbound], Awaitable[None]] | None = on_message
-        self._proxy = proxy or _resolve_proxy()
+        # ``""`` is a proxy the caller resolved off the loop as "connect directly".
+        self._proxy = _resolve_proxy() if proxy is None else proxy or None
         self._ws: aiohttp.ClientWebSocketResponse[Any] | None = None
         # Serializes all WS sends: aiohttp's WebSocketResponse is not safe for
         # concurrent send_json from multiple tasks (per-turn dispatch tasks + the
@@ -385,8 +386,6 @@ class WeComClient:
             self._seen_msgids.popitem(last=False)
         return False
 
-    # -- stream liveness ---------------------------------------------------
-
     def forget_msgid(self, msgid: str) -> None:
         """Drop *msgid* from the dedupe window so a redelivery is handled.
 
@@ -396,6 +395,8 @@ class WeComClient:
         """
         if msgid:
             self._seen_msgids.pop(msgid, None)
+
+    # -- stream liveness ---------------------------------------------------
 
     def stream_is_dead(self, stream_id: str) -> bool:
         """True once the server has terminally refused writes to *stream_id*.
@@ -597,6 +598,10 @@ class WeComClient:
                 raise WeComUploadError("upload command was not acknowledged in time") from exc
         finally:
             self._pending_responses.pop(req_id, None)
+            if waiter.done() and not waiter.cancelled():
+                # close() fails every waiter, even one whose frame is still being sent;
+                # read that failure, or asyncio logs it as never retrieved.
+                waiter.exception()
         errcode = data.get("errcode")
         if errcode not in (0, None):
             # errcode/errmsg are externally-derived; log the classification only,
@@ -638,7 +643,7 @@ class WeComClient:
                     await self._upload_command(CMD_CHUNK, body)
                 finish = await self._upload_command(CMD_FINISH, upload.finish_body(upload_id))
         except TimeoutError as exc:
-            # The whole handshake outran _UPLOAD_TOTAL_TIMEOUT_SECS. Fail closed so
+            # The whole handshake outran _upload_total_timeout_secs(). Fail closed so
             # the caller does not send a frame referencing an id that never issued,
             # and so a late-landing frame cannot duplicate a delivery the caller
             # already treated as failed.
@@ -756,7 +761,7 @@ class WeComClient:
             async with session.post(
                 response_url,
                 json=payload,
-                proxy=self._proxy,
+                proxy=proxy_for_url(self._proxy, response_url),
                 timeout=aiohttp.ClientTimeout(total=15),
             ) as resp:
                 data = await resp.json(content_type=None)
@@ -803,8 +808,8 @@ class WeComClient:
                 # the channel. Letting it escape kills this task while
                 # ``_closed`` stays False, so the badge keeps whatever state it
                 # last had — typically green — and WeCom is silently dead until
-                # the gateway restarts. Cancellation is re-raised above so a real
-                # shutdown is never mistaken for a fault.
+                # the gateway restarts. Cancellation ends the loop in its own arm
+                # above, so a real shutdown is never mistaken for a fault.
                 logger.exception("WeCom WS: unexpected error in connect/serve")
                 reason = f"{type(exc).__name__}"
 
@@ -842,7 +847,9 @@ class WeComClient:
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession()
 
-        async with self._session.ws_connect(self._ws_url, proxy=self._proxy) as ws:
+        async with self._session.ws_connect(
+            self._ws_url, proxy=proxy_for_url(self._proxy, self._ws_url)
+        ) as ws:
             self._ws = ws
             self._pending_pongs = 0
             self._ping_reqs.clear()
@@ -914,7 +921,9 @@ class WeComClient:
 
         cmd = data.get("cmd", "")
 
-        # Cmd-less frame carrying errcode: either a pong ACK or a stream-reply ACK.
+        # Cmd-less frame carrying errcode. Told apart by req_id, in this order: a
+        # pong, an upload-command response, a proactive-push ACK, the subscribe
+        # ACK, and otherwise a stream-reply ACK.
         if "errcode" in data and not cmd:
             headers = data.get("headers", {})
             if not isinstance(headers, dict):
@@ -943,11 +952,8 @@ class WeComClient:
                 return
             waiter = self._pending_acks.get(rid) if isinstance(rid, str) else None
             if waiter is not None:
-                # Still mark the bubble: a caller recovering by rolling needs
-                # ``stream_is_dead`` to be true, and resolving the waiter alone
-                # would leave the sealed bubble looking writable.
-                if isinstance(ec, int) and ec in _STREAM_DEAD_ERRCODES:
-                    self._mark_stream_dead(self._stream_of_req.get(rid, ""))
+                # A push's req_id is minted for that push alone and never carries a
+                # stream bubble, so a refusal here marks no bubble.
                 if not waiter.done():
                     # A non-integer errcode is UNKNOWN, not zero. Mapping it to 0
                     # would report a refused mirror send as delivered -- the
@@ -1203,9 +1209,5 @@ def new_stream_id() -> str:
 
 
 def _resolve_proxy() -> str | None:
-    """Resolve an outbound proxy from the environment, if set."""
-    for var in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"):
-        val = os.environ.get(var)
-        if val:
-            return val
-    return None
+    """Resolve an outbound proxy from the environment, then the OS proxy settings."""
+    return env_or_system_proxy()

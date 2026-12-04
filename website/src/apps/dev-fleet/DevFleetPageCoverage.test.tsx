@@ -1106,7 +1106,7 @@ describe('DevFleetPage make live', () => {
         undo_target: { name: 'main', path: '/w/main' },
       },
       (u, opts) => {
-        if (u.includes('/make-live') && isPost(opts)) {
+        if (u.includes('/api/gateway/live-target/cutover') && isPost(opts)) {
           bodies.push(String(opts?.body))
           return res({ ok: true, staged_only: true, notice: 'Undo staged.' })
         }
@@ -1116,7 +1116,11 @@ describe('DevFleetPage make live', () => {
     renderPage()
     const banner = await screen.findByTestId('make-live-undo-banner')
     expect(banner).toHaveTextContent('The dashboard is now using “wt-live”.')
-    fireEvent.click(within(banner).getByRole('button', { name: 'Switch back to main' }))
+    const undo = within(banner).getByRole('button', { name: 'Switch back to main' })
+    // At rest it must not be the stock transparent Btn, which disappears on the ok tint.
+    expect(undo).toHaveClass('bg-bg-elevated', 'border-border-strong')
+    expect(undo).not.toHaveClass('bg-transparent')
+    fireEvent.click(undo)
     const dialog = await screen.findByRole('dialog')
     expect(within(dialog).getByText(/The dashboard will keep using its current version/)).toBeInTheDocument()
     fireEvent.click(within(dialog).getByRole('button', { name: 'Switch back to main' }))
@@ -1195,7 +1199,7 @@ describe('DevFleetPage make live', () => {
         manual_restart: 'kirocrew restart',
       },
       (u, opts) => {
-        if (u.includes('/make-live') && isPost(opts)) {
+        if (u.includes('/api/gateway/live-target/cutover') && isPost(opts)) {
           bodies.push(String(opts?.body))
           return res({ ok: true, cancelled: true, target: '/w/main', notice: 'Staged cutover cancelled. main stays the live target and no restart is needed.' })
         }
@@ -1253,7 +1257,7 @@ describe('DevFleetPage make live', () => {
 
   it('hides the cancel control when the backend would refuse the pointer-only cancel', async () => {
     // A stage can outlive the host state it was created in: if the service
-    // manager becomes drivable after staging, /make-live refuses the
+    // manager becomes drivable after staging, the cutover refuses the
     // pointer-only cancel (staged_cutover_pending) because the stage also
     // carries a service definition. The backend reports that predicate as
     // staged_cancel_available; when it is false (or absent — older backend),
@@ -1316,7 +1320,7 @@ describe('DevFleetPage make live', () => {
         staged_cancel_available: true,
       },
       (u, opts) => {
-        if (u.includes('/make-live') && isPost(opts)) {
+        if (u.includes('/api/gateway/live-target/cutover') && isPost(opts)) {
           bodies.push(String(opts?.body))
           return res({ ok: true, cancelled: true, target: '/w/main', notice: 'Staged cutover cancelled.' })
         }
@@ -1361,7 +1365,7 @@ describe('DevFleetPage make live', () => {
   it('refuses a cutover to a worktree whose path the backend did not report', async () => {
     let posts = 0
     installFetch(fleetOf(MAIN_ROW, readyRow({ path: undefined })), (u, opts) => {
-      if (u.includes('/make-live') && isPost(opts)) { posts++; return res({ ok: true }) }
+      if (u.includes('/api/gateway/live-target/cutover') && isPost(opts)) { posts++; return res({ ok: true }) }
       return null
     })
     renderPage()
@@ -1376,7 +1380,7 @@ describe('DevFleetPage make live', () => {
 
   it('keeps a refused cutover on the page in a persistent banner', async () => {
     installFetch(fleetOf(MAIN_ROW, readyRow()), (u, opts) => {
-      if (u.includes('/make-live') && isPost(opts)) return res({ ok: false, error: 'worktree is not built — run Provision first' })
+      if (u.includes('/api/gateway/live-target/cutover') && isPost(opts)) return res({ ok: false, error: 'worktree is not built — run Provision first' })
       return null
     })
     renderPage()
@@ -1388,7 +1392,7 @@ describe('DevFleetPage make live', () => {
 
   it('names the failed operation when the cutover POST cannot be sent', async () => {
     installFetch(fleetOf(MAIN_ROW, readyRow()), (u, opts) => {
-      if (u.includes('/make-live') && isPost(opts)) return Promise.reject(new Error('Failed to fetch'))
+      if (u.includes('/api/gateway/live-target/cutover') && isPost(opts)) return Promise.reject(new Error('Failed to fetch'))
       return null
     })
     renderPage()
@@ -1403,7 +1407,7 @@ describe('DevFleetPage make live', () => {
   it('stages nothing when the cutover confirm is cancelled', async () => {
     let posts = 0
     installFetch(fleetOf(MAIN_ROW, readyRow()), (u, opts) => {
-      if (u.includes('/make-live') && isPost(opts)) { posts++; return res({ ok: true }) }
+      if (u.includes('/api/gateway/live-target/cutover') && isPost(opts)) { posts++; return res({ ok: true }) }
       return null
     })
     renderPage()
@@ -1429,7 +1433,7 @@ describe('DevFleetPage gateway restart handshake', () => {
     const reloadSpy = vi.fn()
     Object.defineProperty(window.location, 'reload', { configurable: true, value: reloadSpy })
     installFetch({ ...fleetOf(MAIN_ROW), gateway_service_active: true }, (u, opts) => {
-      if (u.includes('/restart-gateway') && isPost(opts)) return res({ ok: true })
+      if (u.includes('/api/restart') && isPost(opts)) return res({ ok: true })
       return null
     })
     renderPage()
@@ -1443,7 +1447,7 @@ describe('DevFleetPage gateway restart handshake', () => {
 
   it('reports a refused restart in the persistent banner', async () => {
     installFetch({ ...fleetOf(MAIN_ROW), gateway_service_active: true }, (u, opts) => {
-      if (u.includes('/restart-gateway') && isPost(opts)) return res({ ok: false, error: 'systemctl: unit not loaded' })
+      if (u.includes('/api/restart') && isPost(opts)) return res({ ok: false, error: 'systemctl: unit not loaded' })
       return null
     })
     renderPage()
@@ -1458,9 +1462,29 @@ describe('DevFleetPage gateway restart handshake', () => {
     await waitFor(() => expect(screen.queryByTestId('gateway-restart-error')).toBeNull())
   }, 15000)
 
+  it('says in its own words that the gateway waits out a worktree removal', async () => {
+    let posts = 0
+    installFetch({ ...fleetOf(MAIN_ROW), gateway_service_active: true }, (u, opts) => {
+      if (u.includes('/api/restart') && isPost(opts)) {
+        posts++
+        return res({ ok: false, code: 'removal_in_progress', error: 'Cannot restart: a worktree removal is in progress.' }, 409)
+      }
+      return null
+    })
+    renderPage()
+    await waitFor(() => expect(screen.getByLabelText('Restart gateway')).toBeInTheDocument(), { timeout: 4000 })
+    fireEvent.click(screen.getByLabelText('Restart gateway'))
+    const dialog = await screen.findByRole('dialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Restart' }))
+    const banner = await waitFor(() => screen.getByTestId('gateway-restart-error'))
+    expect(banner).toHaveTextContent('Restart waits for a worktree removal. Try again once it finishes.')
+    expect(banner).not.toHaveTextContent('Cannot restart')
+    expect(posts).toBe(1)
+  }, 15000)
+
   it('names the failed operation when the restart POST cannot be sent', async () => {
     installFetch({ ...fleetOf(MAIN_ROW), gateway_service_active: true }, (u, opts) => {
-      if (u.includes('/restart-gateway') && isPost(opts)) return Promise.reject(new Error('Failed to fetch'))
+      if (u.includes('/api/restart') && isPost(opts)) return Promise.reject(new Error('Failed to fetch'))
       return null
     })
     renderPage()
@@ -1475,7 +1499,7 @@ describe('DevFleetPage gateway restart handshake', () => {
   it('does not bounce the gateway when the restart confirm is cancelled', async () => {
     let posts = 0
     installFetch({ ...fleetOf(MAIN_ROW), gateway_service_active: true }, (u, opts) => {
-      if (u.includes('/restart-gateway') && isPost(opts)) { posts++; return res({ ok: true }) }
+      if (u.includes('/api/restart') && isPost(opts)) { posts++; return res({ ok: true }) }
       return null
     })
     renderPage()
@@ -1504,7 +1528,9 @@ describe('DevFleetPage post-action refresh', () => {
     renderPage()
     await waitForRow('wt-a')
     const before = urls.length
-    fireEvent.click(screen.getByLabelText('Refresh fleet'))
+    // Refresh is an item in the toolbar's More actions menu; Radix opens on pointerdown.
+    fireEvent.pointerDown(screen.getByTestId('fleet-toolbar-more'), { button: 0, ctrlKey: false, pointerType: 'mouse' })
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Refresh' }))
     await waitFor(() => expect(urls.some((u) => u.includes('fresh=1'))).toBe(true))
     // The empty forced answer must not become the rendered state: a plain
     // refetch follows and the rows survive.
@@ -1526,7 +1552,9 @@ describe('DevFleetPage post-action refresh', () => {
     renderPage()
     await waitForRow('wt-a')
     const before = urls.length
-    fireEvent.click(screen.getByLabelText('Refresh fleet'))
+    // Refresh is an item in the toolbar's More actions menu; Radix opens on pointerdown.
+    fireEvent.pointerDown(screen.getByTestId('fleet-toolbar-more'), { button: 0, ctrlKey: false, pointerType: 'mouse' })
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Refresh' }))
     await waitFor(() => expect(urls.some((u) => u.includes('fresh=1'))).toBe(true))
     await waitFor(() => expect(urls.length).toBeGreaterThan(before + 1))
     expect(screen.getByText('wt-a')).toBeInTheDocument()

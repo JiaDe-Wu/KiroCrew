@@ -12,14 +12,21 @@ import json
 import os
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from dev_fleet_app_helpers import _cutover_targets_the_fleet  # noqa: F401 - fixture
 from dev_fleet_app_helpers import _reset_make_live_committed_latch  # noqa: F401 - fixture
 from dev_fleet_app_helpers import _reset_shutdown_admission_state  # noqa: F401 - fixture
 from dev_fleet_app_helpers import _sweep_staged_sync_tempdirs  # noqa: F401 - fixture
 from dev_fleet_app_helpers import _venv_maps_to_the_synced_checkout  # noqa: F401 - fixture
-from dev_fleet_app_helpers import _POSIX_ONLY, _mk_make_live_wt, _stub_make_live
+from dev_fleet_app_helpers import (
+    _POSIX_ONLY,
+    _mk_make_live_wt,
+    _stub_make_live,
+    simulate_live_platform,
+)
 
 import kiro_crew.apps.builtins.dev_fleet.server as mod
 from kiro_crew.apps.builtins.dev_fleet import live as live_mod
@@ -46,6 +53,64 @@ def test_sd_value_rejects_control_char_paths():
             mod._sd_value(bad)
 
 
+@_POSIX_ONLY
+def test_dropin_path_keeps_the_gateway_path_after_the_venv(monkeypatch):
+    """The drop-in PATH is the target venv, then the gateway's own PATH, then the
+    fixed bin dirs, each once. A relative, empty or control-character entry is left
+    out. Without the gateway's entries the restarted gateway loses, say, the
+    version manager's ``node`` that the live unit had on PATH."""
+    monkeypatch.setenv("HOME", "/srv/kc-home")
+    monkeypatch.setenv(
+        "PATH", "/opt/mise/node/bin:/usr/bin:relative/bin::/opt/bad\x01bin:/opt/mise/node/bin"
+    )
+    wt = Path("/srv/kc-wt")
+    content = mod._dropin_content(wt, wt / ".venv" / "bin" / "kirocrew")
+    assert content.splitlines()[-1] == (
+        "Environment=PATH=/srv/kc-wt/.venv/bin:/opt/mise/node/bin:/usr/bin"
+        ":/srv/kc-home/.local/bin:/usr/local/bin:/bin"
+    )
+
+
+@_POSIX_ONLY
+def test_launchd_launcher_path_keeps_the_gateway_path_after_the_venv(monkeypatch):
+    """The macOS launcher a cutover writes builds its PATH the same way as the
+    systemd drop-in, so the agent's own entries (a Homebrew ``node``) stay on it."""
+    monkeypatch.setenv("HOME", "/srv/kc-home")
+    monkeypatch.setenv("PATH", "/opt/homebrew/bin:/usr/bin:./bin")
+    backend = live_mod.gateway_service.LaunchdBackend(
+        AsyncMock(), lambda: "dev.kirocrew.gateway", platform="darwin", which=lambda _n: None
+    )
+    wt = Path("/srv/kc-wt")
+    script = backend._render(wt, wt / ".venv" / "bin" / "kirocrew")
+    assert (
+        "PATH='/srv/kc-wt/.venv/bin:/opt/homebrew/bin:/usr/bin"
+        ":/srv/kc-home/.local/bin:/usr/local/bin:/bin'"
+    ) in script.splitlines()
+
+
+@_POSIX_ONLY
+def test_cutover_path_drops_the_venv_bin_of_the_checkout_it_replaces(monkeypatch):
+    """The gateway's PATH starts with the venv bin of the checkout it runs from. A
+    cutover replaces that checkout, so its venv bin leaves the new PATH and a run
+    of cutovers does not grow it. Another checkout's venv bin stays."""
+    monkeypatch.setenv("HOME", "/srv/kc-home")
+    monkeypatch.setenv("PATH", "/srv/kc-old/.venv/bin:/srv/kc-other/.venv/bin:/opt/node/bin")
+    monkeypatch.setattr(
+        live_mod.gateway_service, "sys", SimpleNamespace(executable="/srv/kc-old/.venv/bin/python")
+    )
+    wt = Path("/srv/kc-wt")
+    kcbin = wt / ".venv" / "bin" / "kirocrew"
+    expected = (
+        "/srv/kc-wt/.venv/bin:/srv/kc-other/.venv/bin:/opt/node/bin"
+        ":/srv/kc-home/.local/bin:/usr/local/bin:/usr/bin:/bin"
+    )
+    assert mod._dropin_content(wt, kcbin).splitlines()[-1] == f"Environment=PATH={expected}"
+    launchd = live_mod.gateway_service.LaunchdBackend(
+        AsyncMock(), lambda: "dev.kirocrew.gateway", platform="darwin", which=lambda _n: None
+    )
+    assert f"PATH='{expected}'" in launchd._render(wt, kcbin).splitlines()
+
+
 @pytest.mark.asyncio
 @_POSIX_ONLY
 async def test_make_live_escapes_special_char_worktree(monkeypatch, tmp_path):
@@ -68,14 +133,14 @@ async def test_make_live_escapes_special_char_worktree(monkeypatch, tmp_path):
 
     monkeypatch.setattr(runtime_mod, "_run_cmd", fake_run_cmd)
     # dry-run plan names the pointer path and correct exec.
-    res = await mod._make_live(str(wt), dry_run=True)
+    res = await live_mod.make_live(str(wt), dry_run=True)
     assert res["ok"] is True
     plan = res["plan"]
     assert plan["mechanism"] == "live-target pointer"
     assert plan["exec"] == str(wt / ".venv" / "bin" / "kirocrew")
     # Real cutover writes the pointer with the resolved (space-containing) path.
     monkeypatch.setattr(live_mod, "_MAKE_LIVE_COMMITTED", False, raising=False)
-    res2 = await mod._make_live(str(wt), dry_run=False)
+    res2 = await live_mod.make_live(str(wt), dry_run=False)
     assert res2["ok"] is True and res2.get("cutover") is True
     import json as _json
 
@@ -102,7 +167,7 @@ async def test_make_live_unsafe_path_returns_code(monkeypatch, tmp_path):
         return (0, "", "")
 
     monkeypatch.setattr(runtime_mod, "_run_cmd", fake_run_cmd)
-    res = await mod._make_live(str(wt), dry_run=True)
+    res = await live_mod.make_live(str(wt), dry_run=True)
     assert res["ok"] is False and res["code"] == "unsafe_path"
     assert calls == []
     assert not (ptr_dir / "live_target.json").exists()
@@ -110,7 +175,7 @@ async def test_make_live_unsafe_path_returns_code(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 async def test_restart_gateway_darwin_requests_graceful_stop(monkeypatch):
-    """macOS restart asks launchd for a bounded SIGTERM-first stop.
+    """macOS restart (the cutover's last step) asks launchd for a bounded SIGTERM-first stop.
 
     Pinned as a DOMAIN-TARGETED ``kill TERM``, not launchctl's legacy label-only
     ``stop``: Dev Fleet spawns every command inside ``sandbox-exec``, and launchd
@@ -118,7 +183,7 @@ async def test_restart_gateway_darwin_requests_graceful_stop(monkeypatch):
     stop service.") whatever the seatbelt profile allows. A regression to the
     legacy form makes Restart fail on every Mac, so the shape is asserted here.
     """
-    monkeypatch.setattr(live_mod, "sys", MagicMock(platform="darwin"))
+    simulate_live_platform(monkeypatch, "darwin")
     monkeypatch.setattr(
         live_mod, "shutil", MagicMock(which=MagicMock(return_value="/bin/launchctl"))
     )
@@ -137,11 +202,13 @@ async def test_restart_gateway_darwin_requests_graceful_stop(monkeypatch):
         return (0, "", "")
 
     monkeypatch.setattr(runtime_mod, "_run_cmd", fake_run_cmd)
-    res = await mod._restart_gateway()
-    assert res["ok"] is True
+    svc = live_mod._gateway_backend()
+    assert await svc.active()
     # The PID stands in for systemd's monotonic start stamp: it changes on every
     # respawn, which is the edge the frontend handshake waits for.
-    assert res["start_id"] == "4242"
+    assert await live_mod._gateway_start_id() == "4242"
+    ok, err = await svc.restart_detached()
+    assert ok, err
     # Addressed via the backend's own domain helper rather than a second copy of
     # the uid logic (which would also break on Windows, where getuid is absent).
     domain = live_mod.gateway_service.LaunchdBackend.domain()
@@ -155,7 +222,7 @@ async def test_restart_gateway_darwin_requests_graceful_stop(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_restart_gateway_darwin_refuses_stale_loaded_contract(monkeypatch):
-    monkeypatch.setattr(live_mod, "sys", MagicMock(platform="darwin"))
+    simulate_live_platform(monkeypatch, "darwin")
     monkeypatch.setattr(
         live_mod, "shutil", MagicMock(which=MagicMock(return_value="/bin/launchctl"))
     )
@@ -170,16 +237,16 @@ async def test_restart_gateway_darwin_refuses_stale_loaded_contract(monkeypatch)
         return (0, "pid = 4242\n", "")
 
     monkeypatch.setattr(runtime_mod, "_run_cmd", fake_run_cmd)
-    res = await mod._restart_gateway()
-    assert res["ok"] is False
-    assert "loaded launchd restart contract is outdated" in res["error"]
+    ok, err = await live_mod._gateway_backend().restart_detached()
+    assert ok is False
+    assert "loaded launchd restart contract is outdated" in err
     assert not any(c[:3] == ["launchctl", "kill", "TERM"] for c in calls)
 
 
 @pytest.mark.asyncio
 async def test_restart_gateway_darwin_not_active(monkeypatch):
-    """No loaded agent -> refuse, without attempting a kickstart."""
-    monkeypatch.setattr(live_mod, "sys", MagicMock(platform="darwin"))
+    """No loaded agent -> not active, and no kickstart attempted."""
+    simulate_live_platform(monkeypatch, "darwin")
     monkeypatch.setattr(
         live_mod, "shutil", MagicMock(which=MagicMock(return_value="/bin/launchctl"))
     )
@@ -192,8 +259,8 @@ async def test_restart_gateway_darwin_not_active(monkeypatch):
         return (1, "", "no such service")
 
     monkeypatch.setattr(runtime_mod, "_run_cmd", fake_run_cmd)
-    res = await mod._restart_gateway()
-    assert res["ok"] is False
+    # The cutover restarts only an active service; this one is not, and nothing ran.
+    assert await live_mod._gateway_backend().active() is False
     assert not any(c[:2] == ["launchctl", "kickstart"] for c in calls)
 
 
@@ -225,7 +292,7 @@ async def test_make_live_darwin_writes_pointer_and_stops_agent(monkeypatch, tmp_
         return (0, "", "")
 
     monkeypatch.setattr(runtime_mod, "_run_cmd", fake_run_cmd)
-    res = await mod._make_live(str(wt), dry_run=False)
+    res = await live_mod.make_live(str(wt), dry_run=False)
     assert res["ok"] is True and res.get("cutover") is True
     # Pointer file written with the resolved checkout.
     ptr_file = ptr_dir / "live_target.json"
@@ -260,7 +327,7 @@ async def test_make_live_darwin_rolls_back_pointer_on_restart_failure(monkeypatc
         return (0, "", "")
 
     monkeypatch.setattr(runtime_mod, "_run_cmd", fake_run_cmd)
-    res = await mod._make_live(str(wt), dry_run=False)
+    res = await live_mod.make_live(str(wt), dry_run=False)
     assert res["ok"] is False and res["code"] == "restart_failed"
     assert res["rolled_back"] is True
     # Pointer rolled back: prior was absent, so the rollback UNPINS by publishing
@@ -285,7 +352,7 @@ async def test_make_live_darwin_dry_run_plan(monkeypatch, tmp_path):
         return (0, "", "")
 
     monkeypatch.setattr(runtime_mod, "_run_cmd", fake_run_cmd)
-    res = await mod._make_live(str(wt), dry_run=True)
+    res = await live_mod.make_live(str(wt), dry_run=True)
     assert res["ok"] is True and res["dry_run"] is True
     plan = res["plan"]
     assert plan["mechanism"] == "live-target pointer"
@@ -322,7 +389,7 @@ async def test_make_live_refuses_when_prior_pointer_is_unreadable(monkeypatch, t
         return (0, "", "")
 
     monkeypatch.setattr(runtime_mod, "_run_cmd", fake_run_cmd)
-    res = await mod._make_live(str(wt), dry_run=False)
+    res = await live_mod.make_live(str(wt), dry_run=False)
     assert res["ok"] is False and res["code"] == "write_failed"
     # No restart issued.
     assert not any(c[:2] == ["systemd-run", "--user"] for c in calls)
@@ -346,7 +413,7 @@ async def test_make_live_rolls_back_pointer_on_restart_failure(monkeypatch, tmp_
         return (0, "", "")
 
     monkeypatch.setattr(runtime_mod, "_run_cmd", fake_run_cmd)
-    res = await mod._make_live(str(wt), dry_run=False)
+    res = await live_mod.make_live(str(wt), dry_run=False)
     assert res["ok"] is False and res["code"] == "restart_failed"
     assert res["rolled_back"] is True
     # Prior was absent -> rollback unpins with the absent-equivalent stub.
@@ -375,7 +442,7 @@ async def test_make_live_rolls_back_pointer_preserves_prior(monkeypatch, tmp_pat
         return (0, "", "")
 
     monkeypatch.setattr(runtime_mod, "_run_cmd", fake_run_cmd)
-    res = await mod._make_live(str(wt), dry_run=False)
+    res = await live_mod.make_live(str(wt), dry_run=False)
     assert res["ok"] is False and res["code"] == "restart_failed"
     assert res["rolled_back"] is True
     assert ptr_file.read_text() == prior_content
@@ -421,13 +488,13 @@ async def test_make_live_concurrent_second_call_busy(monkeypatch, tmp_path):
 
     monkeypatch.setattr(runtime_mod, "_run_cmd", fake_run_cmd)
 
-    first = asyncio.ensure_future(mod._make_live(str(wt), dry_run=False))
+    first = asyncio.ensure_future(live_mod.make_live(str(wt), dry_run=False))
     await await_until(entered, what="make_live entered lock")
     assert mod._MAKE_LIVE_LOCK.locked() is True
 
     # Second call returns busy without waiting.
     busy = await await_until(
-        asyncio.ensure_future(mod._make_live(str(wt), dry_run=False)),
+        asyncio.ensure_future(live_mod.make_live(str(wt), dry_run=False)),
         what="second make_live call done",
     )
     assert busy["ok"] is False and busy["code"] == "busy"
@@ -456,7 +523,7 @@ async def test_make_live_lock_released_after_failure_and_reusable(monkeypatch, t
         return (0, "", "")
 
     monkeypatch.setattr(runtime_mod, "_run_cmd", restart_fails)
-    fail = await mod._make_live(str(wt), dry_run=False)
+    fail = await live_mod.make_live(str(wt), dry_run=False)
     assert fail["ok"] is False and fail["code"] == "restart_failed"
     assert mod._MAKE_LIVE_LOCK.locked() is False
 
@@ -466,7 +533,7 @@ async def test_make_live_lock_released_after_failure_and_reusable(monkeypatch, t
         return (0, "", "")
 
     monkeypatch.setattr(runtime_mod, "_run_cmd", all_ok)
-    ok = await mod._make_live(str(wt), dry_run=False)
+    ok = await live_mod.make_live(str(wt), dry_run=False)
     assert ok["ok"] is True and ok.get("cutover") is True
     assert mod._MAKE_LIVE_LOCK.locked() is False
 
@@ -499,7 +566,7 @@ async def test_live_worktree_path_prefers_pointer_over_service(monkeypatch, tmp_
     monkeypatch.setattr(live_mod, "_LIVE_WORKTREE", None, raising=False)
     # Even with a systemd probe that would return a different path, the pointer
     # takes priority.
-    monkeypatch.setattr(live_mod, "sys", MagicMock(platform="linux"))
+    simulate_live_platform(monkeypatch, "linux")
     monkeypatch.setattr(
         live_mod, "shutil", MagicMock(which=MagicMock(return_value="/usr/bin/systemctl"))
     )
@@ -640,7 +707,7 @@ async def test_repointing_at_the_running_checkout_cancels_a_staged_cutover(monke
     ptr.write_text(_json.dumps({"checkout": str(other)}) + "\n")
     assert mod._staged_target() == str(other)
 
-    res = await mod._make_live(str(running))
+    res = await live_mod.make_live(str(running))
 
     assert res.get("ok") is True, res
     assert res.get("cancelled") is True, res
@@ -701,7 +768,7 @@ async def test_cutover_unwind_runs_off_the_event_loop(monkeypatch, tmp_path):
         lambda prior: restore_threads.append(threading.get_ident()) or True,
     )
 
-    res = await mod._make_live(str(wt))
+    res = await live_mod.make_live(str(wt))
 
     assert res.get("ok") is False, res
     assert res.get("code") == "write_failed", res
@@ -739,7 +806,7 @@ async def test_drivable_host_with_a_stage_pending_refuses(monkeypatch, tmp_path)
     ptr.write_text(json.dumps({"checkout": str(other)}) + "\n")
     assert mod._staged_target() == str(other)
 
-    res = await mod._make_live(str(running))
+    res = await live_mod.make_live(str(running))
 
     # Neither the pointer-only cancel...
     assert res.get("ok") is False, res
@@ -773,7 +840,7 @@ async def test_stale_cancel_after_stage_completed_never_becomes_a_cutover(monkey
     monkeypatch.setattr(live_mod, "_live_worktree_path", AsyncMock(return_value=str(other)))
     assert mod._staged_target() is None
 
-    res = await mod._make_live(str(running), expected_staged=str(other))
+    res = await live_mod.make_live(str(running), expected_staged=str(other))
 
     assert res.get("ok") is False, res
     assert res.get("code") == "stage_changed", res
@@ -802,7 +869,7 @@ async def test_stale_cancel_refuses_when_the_live_checkout_moved(monkeypatch, tm
     monkeypatch.setattr(live_mod, "_live_worktree_path", AsyncMock(return_value=str(third)))
     assert mod._staged_target() == str(other)
 
-    res = await mod._make_live(str(running), expected_staged=str(other))
+    res = await live_mod.make_live(str(running), expected_staged=str(other))
 
     assert res.get("ok") is False, res
     assert res.get("code") == "stage_changed", res
@@ -825,7 +892,7 @@ async def test_cancel_refuses_when_the_stage_changed_since_confirm(monkeypatch, 
     running, other, ptr = _stage_a_cutover(monkeypatch, tmp_path)
     confirmed_against = tmp_path / "some-older-stage"
 
-    res = await mod._make_live(str(running), expected_staged=str(confirmed_against))
+    res = await live_mod.make_live(str(running), expected_staged=str(confirmed_against))
 
     assert res.get("ok") is False, res
     assert res.get("code") == "stage_changed", res
@@ -840,7 +907,7 @@ async def test_cancel_refuses_when_the_stage_changed_since_confirm(monkeypatch, 
 async def test_cancel_with_matching_expected_stage_proceeds(monkeypatch, tmp_path):
     running, other, ptr = _stage_a_cutover(monkeypatch, tmp_path)
 
-    res = await mod._make_live(str(running), expected_staged=str(other))
+    res = await live_mod.make_live(str(running), expected_staged=str(other))
 
     assert res.get("cancelled") is True, res
     assert mod._staged_target() is None
@@ -858,7 +925,7 @@ async def test_cancel_keeps_a_pointer_selected_checkout_live(monkeypatch, tmp_pa
     """
     running, other, ptr = _stage_a_cutover(monkeypatch, tmp_path)
 
-    res = await mod._make_live(str(running))
+    res = await live_mod.make_live(str(running))
 
     assert res.get("cancelled") is True, res
     assert res["plan"]["keeps_live_target"] == str(running)
@@ -892,7 +959,7 @@ async def test_cancel_write_failure_is_a_refusal_not_a_crash(monkeypatch, tmp_pa
 
     monkeypatch.setattr(live_mod.live_target, "write_target", explode)
 
-    res = await mod._make_live(str(running))
+    res = await live_mod.make_live(str(running))
 
     assert res.get("ok") is False, res
     assert res.get("code") == "write_failed", res
@@ -919,7 +986,7 @@ async def test_cancel_rolls_the_pointer_back_when_hardening_fails(monkeypatch, t
 
     monkeypatch.setattr(live_mod.live_target, "write_target", write_then_fail)
 
-    res = await mod._make_live(str(running))
+    res = await live_mod.make_live(str(running))
 
     assert res.get("ok") is False, res
     assert res.get("code") == "write_failed", res
@@ -940,7 +1007,7 @@ async def test_cancel_reports_a_failed_rollback(monkeypatch, tmp_path):
     monkeypatch.setattr(live_mod.live_target, "write_target", write_then_fail)
     monkeypatch.setattr(live_mod.live_target, "restore", lambda _prior: False)
 
-    res = await mod._make_live(str(running))
+    res = await live_mod.make_live(str(running))
 
     assert res.get("ok") is False, res
     assert "rollback also failed" in res["error"]
@@ -957,7 +1024,7 @@ async def test_cancel_invalid_target_is_a_refusal_not_a_crash(monkeypatch, tmp_p
 
     monkeypatch.setattr(live_mod.live_target, "write_target", explode)
 
-    res = await mod._make_live(str(running))
+    res = await live_mod.make_live(str(running))
 
     assert res.get("ok") is False, res
     assert res.get("code") == "write_failed", res
@@ -974,7 +1041,7 @@ async def test_dry_run_cancel_reports_the_plan_without_deleting(monkeypatch, tmp
     """
     running, other, ptr = _stage_a_cutover(monkeypatch, tmp_path)
 
-    res = await mod._make_live(str(running), dry_run=True)
+    res = await live_mod.make_live(str(running), dry_run=True)
 
     assert res.get("ok") is True, res
     assert res.get("dry_run") is True
@@ -993,7 +1060,7 @@ async def test_cancel_fails_fast_while_a_cutover_holds_the_lock(monkeypatch, tmp
     running, other, ptr = _stage_a_cutover(monkeypatch, tmp_path)
 
     async with mod._MAKE_LIVE_LOCK:
-        res = await mod._make_live(str(running))
+        res = await live_mod.make_live(str(running))
 
     assert res.get("ok") is False, res
     assert res.get("code") == "busy", res
@@ -1008,7 +1075,7 @@ async def test_cancel_refuses_once_a_cutover_has_committed(monkeypatch, tmp_path
     running, other, ptr = _stage_a_cutover(monkeypatch, tmp_path)
     monkeypatch.setattr(live_mod, "_MAKE_LIVE_COMMITTED", True, raising=False)
 
-    res = await mod._make_live(str(running))
+    res = await live_mod.make_live(str(running))
 
     assert res.get("ok") is False, res
     assert res.get("code") == "restart_pending", res
@@ -1075,13 +1142,13 @@ async def test_make_live_staged_only_allows_subsequent_cutover(monkeypatch, tmp_
         return (0, "", "")
 
     monkeypatch.setattr(runtime_mod, "_run_cmd", fake_run_cmd)
-    res1 = await mod._make_live(str(wt1), dry_run=False)
+    res1 = await live_mod.make_live(str(wt1), dry_run=False)
     assert res1["ok"] is True and res1["staged_only"] is True
     assert mod._MAKE_LIVE_COMMITTED is False
 
     # Second cutover to wt2 also succeeds (not refused as restart_pending).
     _stub_make_live(monkeypatch, wt2, unit_status="no_user_unit", pointer_dir=ptr_dir)
-    res2 = await mod._make_live(str(wt2), dry_run=False)
+    res2 = await live_mod.make_live(str(wt2), dry_run=False)
     assert res2["ok"] is True and res2["staged_only"] is True
     # Pointer now points to wt2.
     import json as _json

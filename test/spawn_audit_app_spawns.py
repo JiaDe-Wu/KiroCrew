@@ -30,6 +30,18 @@ BENIGN_APP_SPAWNS: frozenset[str] = frozenset(
         "apps/builtins/auto_improvement/tests/test_dogfood_learnings_clone.py::test_red_base_staging_does_not_dereference_a_credential_symlink",
         "apps/builtins/auto_improvement/tests/test_dogfood_learnings_clone.py::test_the_pin_refuses_a_symlink_and_fails_closed",
         "apps/builtins/auto_improvement/tests/test_dogfood_learnings_clone.py::test_the_pin_survives_a_normal_repo",
+        # Fixed `git` argv (init, add, commit) in a repo under `tmp_path`; the planted host
+        # hook is the fixture, so sandboxing the spawn would test the sandbox instead.
+        "apps/builtins/auto_improvement/tests/test_git_config_isolation.py"
+        "::test_a_host_hook_that_refuses_commits_does_not_reach_a_fixture_commit",
+        # Fixed `git` plumbing argv (init --bare, hash-object, update-index, write-tree,
+        # commit-tree, update-ref, symbolic-ref, config --list, status) against a bare
+        # repo and a clone the test makes under `tmp_path`. Every argument is a literal
+        # or a value git itself printed. They build the fixture repo, then read two fixed
+        # facts (`config --list`, `status`) from the clone `setup_safe_clone` made there.
+        "apps/builtins/auto_improvement/tests/test_clone_setup_windows_longpaths.py::_git",
+        "apps/builtins/auto_improvement/tests/test_clone_setup_windows_longpaths.py"
+        "::_bare_with_deep_path",
         # Ops Mission Control ledger-sync tests: fixed `git` argv (init --bare / ls-files)
         # against a per-test tempdir. Nothing here is agent-influenced — the repo path is
         # `tempfile.mkdtemp()` and every argument is a literal in the test file. These are
@@ -40,12 +52,6 @@ BENIGN_APP_SPAWNS: frozenset[str] = frozenset(
         # every mocked-git test passed.
         "apps/builtins/ops_mission_control/tests/test_ledger_sync_git.py::_git",
         "apps/builtins/ops_mission_control/tests/test_ledger_sync_git.py::setUp",
-        # TEST-ONLY: spawns `sys.executable -c <literal>` to prove the candidate
-        # read-modify-write lock holds across PROCESSES, which is what review
-        # workers actually are. A single-process test cannot observe the loss it
-        # covers. Fixed argv, no shell=True, no model-derived input -- the only
-        # variables are a tmpdir path and a loop index.
-        "apps/builtins/code_review_sage/tests/test_learning.py::test_concurrent_processes_both_land",
         # auto-improvement: fixed `git`/`gh`/`ruff` argv against the OPERATOR-chosen
         # repository. Same class as code_reviewer/git.py and issue_radar's gh/glab
         # spawns: the repo is selected by the operator through the Connect endpoint,
@@ -55,9 +61,13 @@ BENIGN_APP_SPAWNS: frozenset[str] = frozenset(
         # worktree of a push-disabled clone, which is where its blast radius is
         # contained; these calls are the harness around it, not the agent's hands.
         "apps/builtins/auto_improvement/backend/clone_setup.py::_disable_push",
-        "apps/builtins/auto_improvement/backend/clone_setup.py::_origin_urls",
+        "apps/builtins/auto_improvement/backend/clone_setup.py::_local_config_values",
+        # `git config --local` in the setup clone: the key is one of the module's own
+        # constants and the value is the computed clone identity or the literal "https".
+        "apps/builtins/auto_improvement/backend/clone_setup.py::_record_local_value",
         "apps/builtins/auto_improvement/backend/clone_setup.py::_repository_is_safe",
         "apps/builtins/auto_improvement/backend/clone_setup.py::_gh_prefers_ssh",
+        "apps/builtins/auto_improvement/profiles/gitlab_repo/glab_cli.py::glab_prefers_ssh",
         "apps/builtins/auto_improvement/backend/clone_setup.py::_run",
         "apps/builtins/auto_improvement/backend/clone_setup.py::list_clone_branches",
         # The git-clone spawn's argv is built from validated owner/repo
@@ -80,6 +90,10 @@ BENIGN_APP_SPAWNS: frozenset[str] = frozenset(
         "::test_extra_origin_value_refuses_reuse",
         "apps/builtins/auto_improvement/tests/test_clone_setup_idempotent.py"
         "::test_disable_push_replaces_every_url_value",
+        "apps/builtins/auto_improvement/tests/test_clone_setup_idempotent.py"
+        "::test_a_clone_made_before_identities_were_recorded_is_adopted",
+        "apps/builtins/auto_improvement/tests/test_clone_setup_idempotent.py"
+        "::test_a_local_branch_named_origin_main_does_not_rename_the_offered_branches",
         # A FIXED argv of `[sys.executable, "-c", <literal>]` — the interpreter running the
         # test plus a constant source string with no interpolation, so neither the command
         # nor its args are agent-influenced. The child only imports a module and prints
@@ -93,7 +107,7 @@ BENIGN_APP_SPAWNS: frozenset[str] = frozenset(
         # Was keyed to `commit_finding` until the checkout+apply block was extracted here so
         # the draft-PR route could reuse it (the detector keys by the ENCLOSING function).
         "apps/builtins/auto_improvement/backend/commit.py::materialize_queued_diff",
-        "apps/builtins/auto_improvement/backend/deps.py::_gh_authenticated",
+        "apps/builtins/auto_improvement/backend/deps.py::_forge_cli_authenticated",
         # `<running interpreter> -m pytest --version` from an empty temp dir: a literal
         # argv, no repo or agent input, so no conftest can load. It asks whether the gate's
         # own interpreter has pytest before a run starts.
@@ -105,15 +119,19 @@ BENIGN_APP_SPAWNS: frozenset[str] = frozenset(
         "apps/builtins/auto_improvement/backend/deps.py::install_deps",
         "apps/builtins/auto_improvement/backend/pr_watchers.py::_gh",
         "apps/builtins/auto_improvement/backend/pr_watchers.py::_git",
+        "apps/builtins/auto_improvement/backend/pr_watchers.py::_glab",
         "apps/builtins/auto_improvement/profiles/github_repo/pr_recipe.py::_gh_prefers_ssh",
-        "apps/builtins/auto_improvement/profiles/github_repo/pr_recipe.py::_git",
+        # Shared recipe plumbing: fixed argv git/forge-CLI calls against the operator's
+        # clone. Was keyed to github_repo/pr_recipe.py until the gh/glab split extracted
+        # the common half here (the detector keys by the enclosing function's file).
+        "apps/builtins/auto_improvement/profiles/pr_recipe_base.py::_git",
         # Fixed `git rev-parse --verify` argv (shell=False) against the OPERATOR-chosen
         # clone, asking whether the operator's `scopeDiffBase` resolves. The ref comes from
         # config (`_CONFIG_WRITABLE`), not from the agent, and it is passed as one argv
         # element — same class as the clone_setup git spawns above.
         # Its test's fixture: literal `git init/add/commit` against a tmp_path repo.
         "apps/builtins/auto_improvement/tests/test_suite_scope.py::_repo",
-        "apps/builtins/auto_improvement/profiles/github_repo/pr_recipe.py::draft",
+        "apps/builtins/auto_improvement/profiles/pr_recipe_base.py::draft",
         # Spine git plumbing: fixed argv (worktree add/remove, diff, rev-parse, status,
         # commit, push) against paths the SPINE derives — a worktree root it created and
         # a branch the operator authorized. The agent never supplies a path or a flag
@@ -340,61 +358,6 @@ BENIGN_APP_SPAWNS: frozenset[str] = frozenset(
         # drives one in-process aiohttp handler coroutine. No child process; every
         # payload is a literal in the test file.
         "apps/builtins/issue_radar/tests/test_comment_batch.py::_await",
-        # NOT subprocess spawns: the AST heuristic matches ``asyncio.run`` (attr
-        # ``run`` on base ``asyncio``). These four TEST functions drive Code Review
-        # Sage's ``_save_runs`` coroutine to completion without a running loop --
-        # the registry write is a coroutine because it is blocking file IO that
-        # must be offloaded off the event loop (see the offload rationale on
-        # ``_write_runs``). No child process is created here and nothing is
-        # agent-influenced: every run record in these tests is a literal dict.
-        # Same classification as the other ``asyncio.run`` sites in this list.
-        "apps/builtins/code_review_sage/tests/test_backend_routes.py"
-        "::test_save_then_load_roundtrip",
-        "apps/builtins/code_review_sage/tests/test_backend_routes.py"
-        "::test_orphaned_running_becomes_interrupted_on_load",
-        "apps/builtins/code_review_sage/tests/test_backend_routes.py" "::test_runs_file_is_0600",
-        "apps/builtins/code_review_sage/tests/test_backend_routes.py"
-        "::test_the_lockdown_never_runs_on_the_event_loop",
-        # Same construct and classification: these two drive ``_save_runs`` to prove
-        # the registry write does not target a predictable ``runs.json.tmp`` that a
-        # prompt-injected worker could pre-plant a symlink at. The pre-planted path is
-        # built by the test itself, so nothing here is agent-influenced either.
-        "apps/builtins/code_review_sage/tests/test_backend_routes.py"
-        "::test_a_planted_tmp_symlink_is_not_followed",
-        "apps/builtins/code_review_sage/tests/test_backend_routes.py"
-        "::test_the_predictable_tmp_name_is_never_used",
-        # Same construct and classification: ``asyncio.run`` drives one of the app's
-        # own route coroutines (``_run_review_bg`` against a stub driver, ``_record``
-        # on a private copy of the routes module) to completion. No child process;
-        # every run record is a literal dict built by the test.
-        "apps/builtins/code_review_sage/tests/test_backend_routes_coverage.py::_drive",
-        "apps/builtins/code_review_sage/tests/test_routes_parts_composition_contract.py"
-        "::test_a_patched_function_on_a_copy_is_what_a_moved_caller_awaits",
-        # md-notebook shells out to the real git binary rather than a pure-Python
-        # implementation, because a server refuses a push from the shallow clone
-        # isomorphic-git produces. The command is the literal "git"; the remote
-        # URL and branch are validated by `validate_remote_url` / `validate_ref`
-        # before they reach argv (rejecting a leading "-" and the ext::/fd::
-        # transport helpers, which name a program for git to run), and a "--"
-        # terminates option parsing ahead of the positionals. No shell.
-        "apps/builtins/md_notebook/git_ops.py::run_git",
-        # Fixed argv `<gh> auth token`: the subcommand is constant and the
-        # binary comes from `_find_gh()`, which probes known install paths —
-        # neither is caller- or agent-supplied.
-        "apps/builtins/md_notebook/server.py::_gh_token_sync",
-        # Fixed argv `osascript -e <constant AppleScript>` for the macOS folder
-        # picker; the script is a module constant with nothing substituted in.
-        "apps/builtins/md_notebook/server_host.py::_pick_folder_sync",
-        # Fixed argv `<file manager> <dir>` to reveal a vault's `.trash` in
-        # Finder / the desktop file manager. No shell. The binary is an absolute
-        # module constant (`/usr/bin/open`, `/usr/bin/xdg-open`) resolved from a
-        # platform map and existence-checked — deliberately NOT from PATH, whose
-        # front is agent-writable and could hold an `open` shim. The single
-        # argument is not caller-supplied: `api_trash_open` takes no path and
-        # derives the directory from the vault descriptor via
-        # `vault_mutation_path`, which rejects `..`, absolute values and any
-        # symlink escaping the vault, so the argv cannot be pointed elsewhere.
-        "apps/builtins/md_notebook/server_host.py::_reveal_folder_sync",
         # Issue Radar GitLab access — the glab counterpart of _gh_run, and benign
         # for the same reasons, with ONE extra agent-reachable input that gh does
         # not have: the HOST.
@@ -458,9 +421,6 @@ BENIGN_APP_SPAWNS: frozenset[str] = frozenset(
         #     visible in the process table nor left behind.
         # No binary or cwd is agent-selected.
         "apps/builtins/issue_radar/backend/azure_client_cli.py::_az_run",
-        "apps/builtins/design_tweak/backend/server.py::_h_pick_folder",
-        "apps/builtins/design_tweak/backend/server.py::_lsof_fields",
-        "apps/builtins/design_tweak/backend/server.py::_start_dev_proc",
         "apps/builtins/workflows/server.py::handle_run",
         # _start_run's worker spawns argv that is ALWAYS pre-wrapped by its
         # callers through sandboxed_spawn_argv (sync wraps each step with
@@ -549,8 +509,8 @@ BENIGN_APP_SPAWNS: frozenset[str] = frozenset(
         # git_divergence.py::count_divergence below.
         "apps/builtins/dev_fleet/npm_preflight.py::_frontend_worktree_clean",
         # _frontend_tree_complete is the predicate's other guard: the on-disk
-        # node_modules completeness check. One read-only spawn: `<npm> ls --all`
-        # with cwd set to <repo>/website. Fixed list-argv, shell-free, no
+        # node_modules completeness check. One read-only spawn: `<npm> ls --all
+        # --json --long` with cwd set to <repo>/website. Fixed list-argv, shell-free, no
         # agent-supplied component -- the binary is the sync's _trusted_bin npm
         # (the same npm probe() uses), the cwd is the operator-configured
         # checkout's website subtree, and the args are literals. `npm ls` only
@@ -558,15 +518,6 @@ BENIGN_APP_SPAWNS: frozenset[str] = frozenset(
         # lifecycle scripts). Same class as npm_preflight.py::probe, whose npm
         # spawn is listed above.
         "apps/builtins/dev_fleet/npm_preflight.py::_frontend_tree_complete",
-        # Foreground last-resort restart (Make Live on hosts with no drivable
-        # service manager): a detached `kirocrew restart --port <marker port>`,
-        # fixed argv whose binary is validated (basenamed kirocrew, absolute,
-        # executable) from the gateway's own keystone-fenced run-marker or
-        # shutil.which — never agent input. Deliberately NOT sandboxed for the
-        # same reason as cli_server_restart.py::_spawn_detached_gateway above: the child
-        # must outlive and REPLACE the gateway (kill + respawn + own session),
-        # which a scoped/sandboxed child cannot do.
-        "apps/builtins/dev_fleet/gateway_service.py::default_detached_spawn",
         # TEST-ONLY, and the spawn IS the thing under test: the crew bundle
         # curator's contract (PACKAGING-CONTRACT T1) is a COMMAND -- `python -m
         # packaging.build ... ` printing `SMC_BUNDLE_JSON=<path>` as its last
@@ -594,15 +545,6 @@ BENIGN_APP_SPAWNS: frozenset[str] = frozenset(
         # which a scrubbed-env/filesystem-scoped wrapper would move or forbid.
         "apps/builtins/aws_control/crew/packaging/tests/test_producer.py"
         "::test_cli_subprocess_leaves_no_pycache_in_the_source_tree",
-        # TEST-ONLY, and the spawn is the thing under test: Design Critique's capture
-        # scripts are Node ESM modules, so the only way to call their shipped pure
-        # functions (``hostResolverRule``, ``installSsrfGuard``, ``getPlaywright``) is
-        # a ``node --input-type=module -e <program>`` child. Fixed argv, no shell=True;
-        # the program is a literal built in the test from a ``file://`` URI of the
-        # app's own script and JSON-encoded fixture inputs, the cwd and environment
-        # overrides are the test's own ``tmp_path``. Nothing here is agent-derived.
-        "apps/builtins/design_critique/tests/test_capture_site_resolver_rule.py::_rules",
-        "apps/builtins/design_critique/tests/test_ssrf_guard_fail_closed.py::_run_node",
         # TEST-ONLY: auto-improvement's git-safety tests. Each builds a repository
         # under ``tmp_path`` with a fixed ``git`` argv (``init``, ``config``, ``add``,
         # ``commit``, ``--version``), plants a hook, filter or merge driver in it, then

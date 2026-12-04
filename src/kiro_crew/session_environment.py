@@ -275,10 +275,13 @@ LOCAL_ONLY_CORE_TOOLS: frozenset[str] = frozenset(
         "pod_up",  # boots a gateway from a worktree on this machine
         "pod_restart",  # and boots it again in place
         "pod_down",  # and deletes that pod's data directory here
+        "pod_api",  # and calls that pod's API with a token minted here
+        "pod_provision_start",  # builds a worktree's venv and dist on this machine
         "task_run",  # reads its spec off this machine's disk and runs with local tools
         # Each ctx.agent() step is a fresh session here, not the caller's environment.
         "workflow_run",
         "workflow_rerun_subtree",
+        "aws_access",  # hands out this machine's AWS setup to a session running here
     }
 )
 #: Whole servers that act on the gateway machine: computer use drives its desktop,
@@ -287,6 +290,11 @@ LOCAL_ONLY_SERVERS: frozenset[str] = frozenset({"kirocrew-computer", "kirocrew-c
 #: The ``mcpServers`` name the local engine sees for the remote workspace, for
 #: every provider; governance keys the workspace tools' policy on it.
 WORKSPACE_SERVER_NAME = "workspace"
+#: Prefix of the ``mcpServers`` name of each local MCP server a connected computer
+#: exposes (``connected-computer-<its name>``). Governance never auto-approves
+#: these (``platform.governance.may_skip_gate``): each call acts on the user's
+#: computer. Distinctive so a person's own ``computer-use`` keeps its answer.
+CONNECTED_MCP_SERVER_PREFIX = "connected-computer-"
 #: The ACP kind of the built-in each workspace tool stands in for.
 WORKSPACE_TOOL_KINDS: dict[str, str] = {
     "read_file": "read",
@@ -318,6 +326,13 @@ REMOTE_AGENT_RESTRICTED = (
     "this agent's own rules limit shell commands or file paths, and a remote "
     "workspace cannot enforce them yet; remove those rules or run on This machine"
 )
+#: The session-start notice naming the sub-agents a remote session leaves out of its
+#: batch for the same reason, so the session starts and only that hand-off fails.
+REMOTE_SUBAGENTS_RESTRICTED = (
+    "ℹ In this remote workspace, agent {agent} cannot hand work to {targets}. Their "
+    "own rules limit shell commands or file paths, and a remote workspace cannot "
+    "enforce them yet; remove those rules or run on This machine."
+)
 
 
 def choices_path() -> Path:
@@ -336,7 +351,7 @@ DEVELOPER_FLAG = "KIROCREW_DEV_MODE"
 def session_environments_enabled() -> bool:
     """Whether remote placement is reachable at all; off unless ``KIROCREW_DEV_MODE``.
 
-    An enterprise build ignores the flag (RFC D3, ``kiro_crew.edition_locks``).
+    An LTS build ignores the flag (RFC D3, ``kiro_crew.edition_locks``).
     """
     from kiro_crew.constants import env_flag_enabled
     from kiro_crew.edition_locks import local_enable_locked

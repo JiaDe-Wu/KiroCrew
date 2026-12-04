@@ -21,6 +21,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import deque
 from pathlib import Path
@@ -39,14 +40,13 @@ from kiro_crew.config.loader import (
 )
 from kiro_crew.context import ContextBuilder
 from kiro_crew.dashboard import tailnet_serve
-from kiro_crew.dashboard.handlers.core import DASHBOARD_HTML_NOT_FOUND_MARKER
 from kiro_crew.dashboard.origin import (
     dashboard_origin,
     resolve_dashboard_host,
 )
 from kiro_crew.dashboard.tailnet import is_governance_pinned_off, tailnet_origin
 from kiro_crew.dashboard.token_auth import parse_duration
-from kiro_crew.dashboard.urls import dashboard_socket_path
+from kiro_crew.dashboard.urls import DASHBOARD_HTML_NOT_FOUND_MARKER, dashboard_socket_path
 from kiro_crew.embeddings import (
     make_sync_embed_fn,
     model_file_present,
@@ -111,7 +111,6 @@ from kiro_crew.service.common import (
 from kiro_crew.session import SessionManager
 from kiro_crew.skill_usage import register_skill_read_observer
 from kiro_crew.skills import SkillsLoader
-from kiro_crew.slack.gateway import run_gateway
 from kiro_crew.subprocess_utf8 import UTF8_TEXT
 from kiro_crew.taskrunner import TaskRunner
 from kiro_crew.vector_memory import VectorMemoryStore
@@ -122,13 +121,25 @@ from kiro_crew.vector_memory import VectorMemoryStore
 # (no-new-work-on-gateway-boot-path).
 
 
+async def run_gateway(*args, **kwargs):
+    """``slack.gateway.run_gateway``, imported when the gateway starts.
+
+    ``slack.gateway`` pulls the dashboard handlers, numpy and the channel adapters, which
+    ``kirocrew status``, ``stop``, ``logs``, ``token`` and the other commands that share this
+    module never use. The name stays a patch seam of this module.
+    """
+    from kiro_crew.slack.gateway import run_gateway as _run_gateway
+
+    return await _run_gateway(*args, **kwargs)
+
+
 def _status(args: argparse.Namespace) -> None:
     """Query the running gateway for stats, or print offline message.
 
     Exits 1 when nothing answers the resolved port (a refused connection), so a
     script can gate on the exit code instead of parsing stdout. Every state in
-    which a gateway answers -- stats, token auth, an HTTP error, a busy timeout
-    or an unexpected body -- exits 0.
+    which a gateway answers -- stats, token auth, an HTTP error, a busy timeout,
+    a connection it accepted and then dropped, or an unexpected body -- exits 0.
     """
     port = resolve_client_port(getattr(args, "port", None))
     url = f"http://127.0.0.1:{port}/api/status"
@@ -136,7 +147,11 @@ def _status(args: argparse.Namespace) -> None:
         with loopback_urlopen(url, timeout=3) as resp:
             data = json.loads(resp.read())
     except urllib.error.HTTPError as e:
-        if e.code in (401, 403):
+        if e.code not in (401, 403):
+            print(f"Kiro Crew gateway is running but returned HTTP {e.code}.")
+            return
+        data = _owner_status(port)
+        if data is None:
             print("Kiro Crew gateway is running (token auth enabled).")
             print("  For detailed stats, see the Overview page in the dashboard.")
             from kiro_crew.doctor_checks.services import _running_gateway_version
@@ -146,9 +161,7 @@ def _status(args: argparse.Namespace) -> None:
                 {"version": _running_gateway_version(port)}, live_target.selected_version()[0], None
             )
             print(f"  Version:     {version}")
-        else:
-            print(f"Kiro Crew gateway is running but returned HTTP {e.code}.")
-        return
+            return
     except (urllib.error.URLError, OSError) as e:
         # A timeout means something took the request, so a gateway IS listening
         # -- it is up but busy (a loop thread starved of the GIL), not gone.
@@ -157,9 +170,18 @@ def _status(args: argparse.Namespace) -> None:
         # surface on this split module's star-import facade.
         from kiro_crew.loopback_http import deadline_expired
 
+        reason = e.reason if isinstance(e, urllib.error.URLError) else e
         if deadline_expired(e):
             print(f"Kiro Crew gateway is running on port {port} but is busy (did not answer).")
             print("  It may be under load; try again in a moment.")
+        elif isinstance(reason, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+            # The connection was accepted and then dropped, so something is
+            # listening -- often a gateway draining after `kirocrew stop`.
+            print(
+                f"Kiro Crew gateway is running on port {port} but closed the "
+                "connection without answering."
+            )
+            print("  It may be stopping or restarting; try again in a moment.")
         else:
             print("Kiro Crew gateway is not running.")
             print("  Start it with: kirocrew gateway")
@@ -168,10 +190,20 @@ def _status(args: argparse.Namespace) -> None:
     except Exception:
         print("Kiro Crew gateway is running but returned an unexpected response.")
         return
+    if not isinstance(data, dict):
+        # Valid JSON that is not an object (``[]``, ``null``, a string) parses
+        # without raising, so the handler above never sees it; the reads below
+        # would then raise on it. The owner fallback can return one too.
+        print("Kiro Crew gateway is running but returned an unexpected response.")
+        return
 
     print(f"Kiro Crew v{__version__} 👻\n")
     print(f"  Uptime:      {data.get('uptime', '—')}")
     print(f"  Sessions:    {data.get('sessions', 0)}")
+    if data.get("session_map_writes_refused"):
+        print(f"  Session map: {data.get('session_map_remedy', '')}")
+    if data.get("entry_port_closed"):
+        print("  Entry port:  closed; restart the gateway to open it again")
     print(f"  Messages:    {data.get('messages', 0)}")
     print(f"  Tool calls:  {data.get('tool_calls', 0)}")
     print(f"  Subagents:   {data.get('subagents', 0)}")
@@ -183,6 +215,32 @@ def _status(args: argparse.Namespace) -> None:
     from kiro_crew.service import live_target
 
     print(f"  Version:     {_format_version_line(data, *live_target.selected_version())}")
+
+
+def _owner_status(port: int) -> dict | None:
+    """The ``/api/status`` payload read as the owner, or None when that fails.
+
+    The route takes only a dashboard token, so this mints a one-minute one the way
+    ``kirocrew token`` does and presents it. Both requests carry an owner credential,
+    so both go through the peer-proven transport.
+    """
+    from kiro_crew import cli_server_peer as peer  # in-function: see ``deadline_expired`` above
+
+    base = f"http://{peer._CLI_LOOPBACK}:{port}"
+    try:
+        secret = read_local_secret(port, dial_host=peer._CLI_LOOPBACK)
+        if not secret:
+            return None
+        mint = urllib.request.Request(
+            f"{base}/api/token/local?ttl=1m", headers={"X-Local-Secret": secret}
+        )
+        with peer._owner_verified_secret_urlopen(mint, port, 3, operation="gateway_token") as resp:
+            token = urllib.parse.quote(json.loads(resp.read())["token"], safe="")
+        read = urllib.request.Request(f"{base}/api/status?token={token}")
+        with peer._owner_verified_secret_urlopen(read, port, 3, operation="gateway_status") as resp:
+            return json.loads(resp.read())
+    except Exception:  # noqa: BLE001 -- any failure keeps the token-auth line
+        return None
 
 
 def _format_version_line(data: dict, selected: str | None, changed_at: float | None) -> str:
@@ -276,6 +334,7 @@ def _should_reconcile_launchd_launcher() -> bool:
 async def _gateway(
     *,
     no_dashboard: bool = False,
+    headless: bool = False,
     no_crons: bool = False,
     no_tunnel: bool = False,
     no_open: bool = False,
@@ -312,7 +371,7 @@ async def _gateway(
         logging.getLogger(__name__).warning(
             "Dashboard dist/ not found — the dashboard will show the "
             "'not built' guidance page until the SPA is bundled. "
-            "Run `npm ci && npm run build` in the website/ directory to build "
+            "Run `npm ci`, then `npm run build`, in the website/ directory to build "
             "the full dashboard."
         )
 
@@ -349,9 +408,17 @@ async def _gateway(
         print(f"👻 Created default config: {config_path()}")
 
     cfg = KiroCrewConfig.load()
+    # Local recording is on by default; the start says so in one stderr line,
+    # once per notice version. On a daemon thread, so it neither runs on
+    # the loop nor holds the boot back. Imported here: this module's import list
+    # is a frozen facade inventory.
+    from kiro_crew.metrics import notice as usage_notice
+
+    usage_notice.print_notice_in_background(cfg)
     await run_gateway(
         cfg,
         no_dashboard=no_dashboard,
+        headless=headless,
         no_crons=no_crons,
         no_tunnel=no_tunnel,
         no_open=no_open,
@@ -377,6 +444,9 @@ async def _run_task(args: argparse.Namespace) -> None:
 
     await asyncio.to_thread(ensure_kiro_cli_kas_verdict)
     cfg = KiroCrewConfig.load()
+    from kiro_crew.metrics import notice as usage_notice
+
+    usage_notice.print_notice_in_background(cfg)
     factory = build_provider_factory(cfg)
     sessions = SessionManager(cfg, provider_factory=factory)  # type: ignore[arg-type]
 
@@ -427,11 +497,13 @@ async def _run_task(args: argparse.Namespace) -> None:
     conv_log = ConversationLog()
     conv_log.init()
     lessons = LessonStore()
-    # Constructed on a running loop, so construction-time sync skips itself;
-    # standalone `kirocrew run` has no gateway to own the sync, so run the
-    # explicit seam in a worker thread (mirrors gateway startup). A failed
-    # sync must not gate the task: continue with the skills already on disk.
-    skills = SkillsLoader(install_builtins=False)
+    # Built in a worker thread (the constructor resolves every
+    # `skills.extra_paths` root, which blocks on a slow or network mount) and
+    # without the builtin sync: standalone `kirocrew run` has no gateway to own
+    # it, so run the explicit seam in a worker thread too (mirrors gateway
+    # startup). A failed sync must not gate the task: continue with the skills
+    # already on disk.
+    skills = await asyncio.to_thread(lambda: SkillsLoader(install_builtins=False))
     try:
         await asyncio.to_thread(skills.sync_builtins)
     except Exception:
@@ -497,19 +569,36 @@ async def _run_task(args: argparse.Namespace) -> None:
     else:
         print(f"👻 Running spec: {spec_path}")
     task_name = getattr(args, "name", "")
-    result = await runner.run(spec_path, name=task_name)
+    # Local: this module's top-level imports are a frozen facade inventory.
+    from kiro_crew.hooks import FileTooLargeError
+    from kiro_crew.taskrunner_parts.run_reporting import live_error
 
-    label = result.name or result.task_id
-    if result.status == "completed":
-        print(f"\n✅ Task completed — {label} ({len(result.tasks)} steps)")
-    elif result.status == "failed":
-        print(f"\n❌ Task failed ({label}): {result.error}", file=sys.stderr)
-        sys.exit(1)
-    elif result.status == "cancelled":
-        print("\n⚠️  Task cancelled")
-        sys.exit(1)
+    try:
+        try:
+            result = await runner.run(spec_path, name=task_name)
+        except (ValueError, OSError, FileTooLargeError) as exc:
+            # The runner's own spec checks (an empty spec, one the file gate
+            # refuses, one that is not UTF-8 or too large) and its workspace
+            # writes. Reported like the missing-spec case above, not as a
+            # traceback; the reason names which.
+            print(f"❌ Could not run {spec_path}: {exc}", file=sys.stderr)
+            sys.exit(1)
 
-    await sessions.close_all()
+        label = result.name or result.task_id
+        if result.status == "completed":
+            print(f"\n✅ Task completed — {label} ({len(result.tasks)} steps)")
+        elif result.status == "failed":
+            print(f"\n❌ Task failed ({label}): {live_error(result)}", file=sys.stderr)
+            sys.exit(1)
+        elif result.status == "cancelled":
+            print("\n⚠️  Task cancelled")
+            sys.exit(1)
+        elif result.status == "paused":
+            # A step ended by asking the user to choose; nothing here can answer it.
+            print(f"\n⏸️  Task paused ({label}): {live_error(result)}", file=sys.stderr)
+            sys.exit(1)
+    finally:
+        await sessions.close_all()
 
 
 def _service_cmd(args: argparse.Namespace) -> int:
@@ -521,13 +610,15 @@ def _service_cmd(args: argparse.Namespace) -> int:
     """
     action = getattr(args, "service_action", None)
     if action == "install":
-        rc = service_controller.install_service()
+        # True / False for --headless / --no-headless, None for neither (keep).
+        headless = getattr(args, "headless", None)
+        rc = service_controller.install_service(headless=headless)
         sel().log_api_access(
             caller="cli",
             operation="service_install",
             outcome="allowed" if rc == 0 else "error",
             source="cli",
-            resources=f"rc={rc}",
+            resources=f"rc={rc} headless={'keep' if headless is None else int(headless)}",
         )
         return rc
     if action == "uninstall":
@@ -747,7 +838,7 @@ def _tail_log_file(path: Path, lines: int, follow: bool) -> None:
     try:
         while True:
             try:
-                fd = platform_compat.open_log_file_for_tail(path)
+                fd = platform_compat.open_file_for_shared_read(path)
             except FileNotFoundError:
                 if not follow:
                     raise
@@ -802,6 +893,8 @@ sys.modules[__name__].__class__ = _facade_mirror.MirroredModule
 #: What a star import binds: every public name of the unsplit module's namespace.
 __all__ = sorted(n for n in set(globals()) | set(_EXPORTS) if not n.startswith("_"))
 if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and IDEs
+    from kiro_crew import update_next_start  # noqa: F401
+    from kiro_crew._bootstrap import _source_checkout_root  # noqa: F401
     from kiro_crew.cli_server_peer import (  # noqa: F401
         _CLI_LOOPBACK,
         _PEER_RESOLVE_RETRY_INTERVAL,
@@ -822,15 +915,23 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _GATEWAY_NOT_LISTENING_HINT,
         _TOKEN_REFUSAL_REMEDIES,
         _TOKEN_REQUEST_TIMEOUT,
+        EMBED_FORWARD_PORT_ENV,
+        _embed_query,
         _emit_session_urls,
         _logout,
+        _print_gateway_id_line,
         _probe_dashboard_health,
         _token,
         _token_refusal_message,
         _update_approve,
     )
     from kiro_crew.cli_server_restart import (  # noqa: F401
+        _POLL_EXITED,
+        _POLL_EXPIRED,
+        _POLL_HANDED_OFF,
+        _POLL_SERVED,
         _READY_DIED,
+        _READY_HANDED_OFF,
         _READY_OK,
         _READY_TIMEOUT,
         _READY_UNCONFIRMED,
@@ -847,12 +948,20 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _RESTART_STOP_TIMEOUT,
         _RESTART_TOKEN_TTL,
         _RESTART_TOKEN_WAIT,
+        _desktop_update_log,
         _died_replacement_message,
         _gateway_log_lines_since,
         _gateway_log_mark,
         _GatewayLogMark,
         _incumbent_from_lock_holder,
+        _now,
         _own_console_script,
+        _parent_pid,
+        _poll_until_serving,
+        _PollResult,
+        _print_applying_update,
+        _print_resume_hint,
+        _print_running_cron_runs,
         _print_still_starting,
         _print_token_url,
         _probe_gateway_ready,
@@ -862,21 +971,27 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _restart,
         _signing_key_refusal_lines,
         _spawn_detached_gateway,
-        _wait_for_pids_exit,
         _wait_gateway_ready,
         _warn_restart_ready_override,
     )
     from kiro_crew.cli_server_stop import (  # noqa: F401
+        _HELD_OFF_ASK_TIMEOUT_SECS,
         _MAX_ECHOED_NAME_LEN,
         _SHUTDOWN_RESPONSE_MAX_BYTES,
+        _STOP_TREE_TIMEOUT_SECS,
         _SUPERVISOR_SEARCH_DEPTH,
+        EXIT_HELD_OFF,
+        HELD_OFF_WORK,
         _config_dir_owner,
         _desktop_supervisor_pid,
+        _force_stop_command,
         _gateway_pid,
         _manual_stop_command,
         _pid_exited,
         _process_path,
         _refuse_desktop_supervised,
+        _refuse_if_gateway_outlived_service_stop,
+        _refuse_if_held_off,
         _refuse_if_lock_held,
         _refuse_lock_holder,
         _refuse_service_alias,
@@ -887,18 +1002,32 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _stop_mcp_gateway_daemon,
         _terminal_safe_name,
         _verified_loopback_gateway_pids,
+        _wait_for_pids_exit,
         desktop_app_supervisor,
     )
     from kiro_crew.cli_server_update import (  # noqa: F401
         _DETACHED_BRANCH_ORDER,
         _detached_upstream_branch,
+        _gateway_holds_update_lock,
+        _head_oid,
+        _is_release_tag,
+        _is_shallow_clone,
         _refresh_agent_config,
+        _release_tag_checkout,
+        _release_update_tag,
+        _remote_refs_present,
+        _report_already_latest,
         _revalidate_gateway_update_check,
         _snapshot_memory_or_exit,
+        _untracked_collisions,
         _update,
         _update_managed_venv,
         _update_wheel,
     )
     from kiro_crew.dashboard.tailnet import POLICY_OFF_DETAIL, policy_off  # noqa: F401
     from kiro_crew.env import node_augmented_path, node_bin_dirs  # noqa: F401
+    from kiro_crew.gateway_lock import LockHolder  # noqa: F401
+    from kiro_crew.gateway_shutdown_budget import TOTAL_SHUTDOWN_BUDGET_SECS  # noqa: F401
+    from kiro_crew.git_tmp_packs import UPDATE_FETCH_TIMEOUT_S, reap_stale_tmp_packs  # noqa: F401
+    from kiro_crew.loopback_http import stale_socket_refused  # noqa: F401
     from kiro_crew.platform import release_apply  # noqa: F401

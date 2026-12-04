@@ -20,15 +20,16 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Iterator
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 
 from kiro_crew import runtime_death
 from kiro_crew.config import KiroCrewConfig
+from kiro_crew.dashboard.chat_runner import _STARTED_QUEUE_IDS, _STARTED_TURN_CONSUMPTION
 from kiro_crew.dashboard.handlers import messaging as messaging_handlers
 from kiro_crew.slack import gateway as gw_mod
-from kiro_crew.subagent import SubagentInfo
+from kiro_crew.subagent import HostSpawnDecision, SubagentInfo
 
 #: Every wait in these tests is on a condition; this is only the lost-run guard.
 _LOST_RUN_SECS = 30.0
@@ -108,7 +109,12 @@ class _Done:
 
         self.client = MagicMock(name="client")
         self.clients: list[Any] = [self.client]
+        #: Whether the parent's session is live, and the ``is_new`` a claim
+        #: answers: ``True`` is a session the claim started, the parent having ended.
+        self.parent_live = True
+        self.claim_is_new = False
         sessions = MagicMock(name="sessions")
+        sessions.has_session = MagicMock(side_effect=lambda _key: self.parent_live)
         sessions.get_or_create = AsyncMock(side_effect=self._get_or_create)
         sessions.reset = AsyncMock(side_effect=self._reset)
         sessions.cancel_current = AsyncMock(
@@ -190,7 +196,7 @@ class _Done:
     async def _get_or_create(self, key: str, **_kw: Any) -> tuple[Any, bool, bool]:
         self.calls.append(("acquire", key))
         client = self.clients.pop(0) if len(self.clients) > 1 else self.clients[0]
-        return client, True, False
+        return client, self.claim_is_new, False
 
     def _slot_for_parent(self, _state: Any, _key: str) -> Any:
         slot = self.bound_slots.pop(0) if self.bound_slots else self.bound_slot
@@ -219,9 +225,23 @@ class _Done:
         if self.drain_refuses or not slot._queue:
             return False
         head = slot._queue.pop(0)
-        task = asyncio.create_task(
-            self._run_chat(state, slot, head["content"], _turn_actor="subagent")
-        )
+        started = _STARTED_QUEUE_IDS.get()
+        if started is not None:
+            started.append(head["id"])
+        kwargs: dict[str, Any] = {"_turn_actor": "subagent"}
+        # As the drain does: a row that owes a delivery gets a consumption hook,
+        # whose per-turn cell it hands the route beside the started id.
+        if any(content == head["content"] and owed for content, owed in slot.owed):
+            consumed = [False]
+
+            def _note_consumed(value: bool = True) -> None:
+                consumed[0] = value
+
+            kwargs["_on_consumed"] = _note_consumed
+            cells = _STARTED_TURN_CONSUMPTION.get()
+            if cells is not None:
+                cells[head["id"]] = consumed
+        task = asyncio.create_task(self._run_chat(state, slot, head["content"], **kwargs))
         slot.task = task
         state._background_tasks.add(task)
         task.add_done_callback(state._background_tasks.discard)
@@ -477,9 +497,13 @@ async def test_yolo_is_read_from_the_safety_override_at_call_time(
 
 @pytest.mark.asyncio
 async def test_a_spawn_request_resolves_the_slot_its_parent_answers_to(done: _Done) -> None:
-    (resolver_kwargs, _tool_gate), (spawn_kwargs, _spawn_gate) = done.approvals
-    resolve = resolver_kwargs["slot_resolver"]
-    assert spawn_kwargs == {"slot_resolver": resolve, "raise_when_unreachable": True}
+    ((spawn_kwargs, _spawn_gate),) = done.approvals
+    resolve = spawn_kwargs["slot_resolver"]
+    assert spawn_kwargs == {
+        "slot_resolver": resolve,
+        "raise_when_unreachable": True,
+        "on_host_decision": ANY,
+    }
     done.mgr.get = MagicMock(
         side_effect=lambda agent_id: make_info(agent_id) if agent_id == "a9" else None
     )
@@ -487,7 +511,50 @@ async def test_a_spawn_request_resolves_the_slot_its_parent_answers_to(done: _Do
     assert resolve("spawn:a9") == "evt:dashboard:main"
     assert resolve("spawn:gone") == ""
     assert [c.args for c in done.mgr.get.call_args_list] == [("a9",), ("gone",)]
-    assert done.manager_kwargs["on_tool_approval"] is _tool_gate
+
+
+@pytest.mark.asyncio
+async def test_a_child_tool_prompt_the_gate_answered_with_nobody_asked_returns_a_host_decision(
+    done: _Done, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approve = done.manager_kwargs["on_tool_approval"]
+    event = MagicMock(request_id=1)
+    assert await approve(event, "dashboard:main") is True, "a person answered"
+    (spawn_kwargs, _spawn_gate), (tool_kwargs, tool_gate) = done.approvals
+    assert tool_kwargs == {"slot_resolver": spawn_kwargs["slot_resolver"], "on_host_decision": ANY}
+    tool_gate.assert_awaited_once_with(event, "dashboard:main")
+
+    def _alone(_orch: Any, _source: str, **kwargs: Any) -> Callable[..., Any]:
+        async def _expired(event: Any, _parent: str = "") -> bool:
+            kwargs["on_host_decision"](event.request_id, "approval_timeout")
+            return False
+
+        return _expired
+
+    monkeypatch.setattr(gw_mod.GatewayOrchestrator, "_interactive_approval", _alone)
+    answer = await approve(event, "dashboard:main")
+    assert isinstance(answer, HostSpawnDecision)
+    assert answer == (False, "approval_timeout")
+
+
+@pytest.mark.asyncio
+async def test_a_spawn_the_gate_answered_with_nobody_asked_returns_a_host_decision(
+    done: _Done, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(gw_mod, "deliver_spawn_approval", AsyncMock(return_value=None))
+    approve = done.manager_kwargs["on_spawn_approval"]
+    spawn_kwargs, spawn_gate = done.approvals[0]
+
+    async def _expired(event: Any, _parent: str = "") -> bool:
+        spawn_kwargs["on_host_decision"](event.request_id, "approval_timeout")
+        return False
+
+    spawn_gate.side_effect = _expired
+    answer = await approve("spawn:a1", "run it", "dashboard:main")
+    assert isinstance(answer, HostSpawnDecision)
+    assert answer == (False, "approval_timeout")
+    spawn_gate.side_effect = None
+    assert await approve("spawn:a1", "run it", "dashboard:main") is True, "a person answered"
 
 
 @pytest.mark.asyncio
@@ -503,7 +570,7 @@ async def test_a_spawn_approval_asks_the_channel_seam_before_the_gate(
 
     monkeypatch.setattr(gw_mod, "deliver_spawn_approval", _seam)
     approve = done.manager_kwargs["on_spawn_approval"]
-    _kwargs, spawn_gate = done.approvals[1]
+    _kwargs, spawn_gate = done.approvals[0]
 
     assert await approve("spawn:a1", "run it", "telegram:9") is False
     spawn_gate.assert_not_awaited()
@@ -570,6 +637,42 @@ async def test_a_failed_injection_notice_lands_on_the_loaded_tab_and_queues_its_
     assert content == "report [U]" and [d.agent_id for d in deliveries] == ["a1"]
     done.state.push_slots_update.assert_called_once_with()
     assert len(done.frames("subagent_injection_failed")) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_injection_card_cuts_its_task_between_words(done: _Done) -> None:
+    # At 100 characters a plain cut leaves ``.../pull/4316``: another, real link.
+    pr = "https://github.com/kirodotdev/KiroCrew/pull/43162"
+    task = f"You are a REPAIR subagent for one review finding on {pr}. Fix it and push."
+    tab = MagicMock(name="tab", window_pending=False, _pending_subagent_failures=[])
+    done.state.get_slot = MagicMock(return_value=tab)
+
+    await done.manager_kwargs["on_event"](
+        "subagent_injection_failed", make_info(task=task), {"error": "boom", "failure_msg": "m"}
+    )
+
+    card = tab.append.call_args.args[1]
+    assert "Task: You are a REPAIR subagent for one review finding on …\n" in card
+
+
+@pytest.mark.asyncio
+async def test_a_failed_injection_card_omits_credits_and_elapsed(done: _Done) -> None:
+    """The card is a delivery alert: the completion it reports may already be in
+    the transcript, so a figure on it could count the run twice."""
+    from kiro_crew.constants import SUBAGENT_COMPLETION_META_KEY
+
+    tab = MagicMock(name="tab", window_pending=False, _pending_subagent_failures=[])
+    done.state.get_slot = MagicMock(return_value=tab)
+
+    await done.manager_kwargs["on_event"](
+        "subagent_injection_failed",
+        make_info(),
+        {"error": "boom", "failure_msg": "m"},
+    )
+
+    tab.append.assert_called_once()
+    meta = tab.append.call_args.kwargs["meta"][SUBAGENT_COMPLETION_META_KEY]
+    assert "credits" not in meta and "elapsed" not in meta
 
 
 @pytest.mark.asyncio

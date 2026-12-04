@@ -28,8 +28,8 @@ MAX_LONG_STRING = 50_000  # task specs, inline content
 # audit write, and for a steer an RPC that suspends -- so an unbounded audience is
 # a way to occupy the event loop for as long as the caller likes.
 #
-# The VALUE is tied to ``dashboard.state.MAX_SLOTS_PER_CREATOR`` (50) and must
-# never fall below it. The broadcast's `all: true` audience is "every live session
+# The VALUE is tied to ``dashboard.state.MAX_SLOTS_PER_CREATOR`` (50, the default
+# per-creator slot cap) and must never fall below it. The broadcast's `all: true` audience is "every live session
 # this caller created" (``broadcast_audience``), and that set is bounded by the
 # per-creator slot cap and by nothing else -- so a cap under it makes the
 # documented default path refuse itself with ``too_many_targets`` as soon as a
@@ -37,6 +37,12 @@ MAX_LONG_STRING = 50_000  # task specs, inline content
 # act on: it did not name those targets, the fence did. Sitting at the per-creator
 # cap makes the default audience structurally unable to exceed this bound instead
 # of merely unlikely to.
+#
+# shortcut: this bound does not follow ``session.max_per_creator``. An owner who
+# raises that setting above 50 lets one creator hold more sessions than one
+# broadcast reaches, so its `all: true` then answers ``too_many_targets`` and the
+# caller sends to named subsets of up to this many. Upgrade when a creator that
+# large needs one-call fan-out: the request budget below must grow with it.
 #
 # It is a literal rather than an import because ``kiro_crew.dashboard.state``
 # imports this module (a derived value here would be a cycle), so the relation is
@@ -62,6 +68,11 @@ MAX_SESSION_STATUS_ROWS = 256
 # is editable by an agent's own file tools, so this bounds attacker-controlled
 # text before it enters a retained roster row and, later, a model's context.
 MAX_SESSION_STATUS_TITLE_CHARS = 500
+
+# The most keys a worker's trigger list (``session_create(skills=...)``) holds, and
+# the longest key, shared by the argument schema and ``kiro_crew.worker_trigger_skills``.
+MAX_TRIGGER_SKILLS = 32
+MAX_TRIGGER_SKILL_KEY_LEN = 200
 
 # Seconds ONE broadcast delivery may take before the loop stops waiting for it and
 # moves to the next target. Enforced per delivery, never over the fan-out: the
@@ -196,7 +207,8 @@ ALLOWED_SCHEDULE_KINDS = frozenset({"every", "cron", "at"})
 # Every event a script hook may be authored against: the five the gateway fires,
 # plus the six a Kiro Agent session owns, which are stored and fired by no event
 # (``hooks.HOOK_EVENTS_KAS_ONLY``, whose header says which of the six a Kiro
-# Agent even asks for and why Test still runs one). Spelled
+# Agent even asks for and why Test still runs one), plus ``SessionLaneChanged``,
+# which the dashboard's tag writers fire. Spelled
 # out rather than imported from ``kiro_crew.hooks``, which imports this module --
 # ``test_hook_validation_parity`` pins the two sets equal, so a member added
 # there and forgotten here fails a test instead of silently refusing the new
@@ -214,6 +226,7 @@ ALLOWED_HOOK_EVENTS = frozenset(
         "FileEdited",
         "FileDeleted",
         "UserTriggered",
+        "SessionLaneChanged",
     }
 )
 
@@ -252,7 +265,7 @@ def is_registered_agent_name(value: object) -> bool:
     )
 
 
-# Artifact slug grammar — mirrors kiro_crew.artifacts._SLUG_RE (kept here so
+# Artifact slug grammar — mirrors kiro_crew.artifact_store.rules._SLUG_RE (kept here so
 # consumers outside the store module share one public definition). It
 # validates the companion-chat `artifact` slot binding at EVERY
 # boundary it crosses: slot create (chat_handlers) and history-metadata
@@ -264,25 +277,40 @@ def is_registered_agent_name(value: object) -> bool:
 ARTIFACT_SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?\Z")
 
 # Valid model names are an ordinary dotted and dashed identifier with at most one
-# trailing bounded qualifier (``gpt-6-astra[high]``), or a provider-qualified id as a
+# trailing bounded qualifier (``gpt-6-astra[high]``), a provider-qualified id as a
 # backend that resolves its model from its advertised list spells it
-# (``provider/org/model``, ``ollama/qwen3:8b``). Every segment starts alphanumeric, so
-# an id is never an option flag, an absolute path or a ``.``/``..`` hop; only the last
-# segment may carry a ``:tag``. The Settings model pins share the qualified branch.
+# (``provider/org/model``, ``ollama/qwen3:8b``), or the Bedrock model ARN Claude
+# Code on Bedrock advertises. Every segment starts alphanumeric, so an id is never
+# an option flag, an absolute path or a ``.``/``..`` hop; only the last segment may
+# carry a ``:tag``. The Settings model pins share the qualified and ARN branches.
 _MODEL_SEGMENT = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 QUALIFIED_MODEL_PATTERN: str = rf"{_MODEL_SEGMENT}(?:/{_MODEL_SEGMENT})+(?::{_MODEL_SEGMENT})?"
+# A Bedrock model ARN, anchored piece by piece rather than ``arn:.*``: the ``aws``
+# partition (``aws-cn``, ``aws-us-gov``, ...), the ``bedrock`` service, a lowercase
+# region, a 12-digit account (empty only for a foundation model, which has none),
+# one of the three model resource types, and ONE resource id in the model-segment
+# charset with up to two ``:version`` parts (``-v2:0``, ``-v2:1:200k``) and the
+# ``[1m]`` window suffix claude-agent-acp serves. ASCII digit classes throughout:
+# ``\d`` would also admit every Unicode decimal digit. Nothing else carries a
+# colon before its first slash, so ``provider:x/model`` and an IAM ARN stay refused.
+BEDROCK_MODEL_ARN_PATTERN: str = (
+    r"arn:aws(?:-[a-z]+)*:bedrock:[a-z]{2,}(?:-[a-z0-9]+)+:"
+    r"(?:[0-9]{12}:(?:application-)?inference-profile|:foundation-model)/"
+    rf"{_MODEL_SEGMENT}(?::{_MODEL_SEGMENT}){{0,2}}(?:\[1m\])?"
+)
 # The bound ``model_registry`` keeps on an advertised id.
 _QUALIFIED_MODEL_MAX_CHARS = 256
 _MODEL_NAME_RE = re.compile(
     rf"(?:{_MODEL_SEGMENT}(?:\[[A-Za-z0-9._-]+\])?"
-    rf"|(?=.{{1,{_QUALIFIED_MODEL_MAX_CHARS}}}\Z){QUALIFIED_MODEL_PATTERN})\Z"
+    rf"|(?=.{{1,{_QUALIFIED_MODEL_MAX_CHARS}}}\Z)"
+    rf"(?:{QUALIFIED_MODEL_PATTERN}|{BEDROCK_MODEL_ARN_PATTERN}))\Z"
 )
 #: The shape ``_MODEL_NAME_RE`` admits, in words, for a CLI refusal. The
 #: refusal names the shape and never echoes the rejected value.
 MODEL_NAME_HINT = (
     "expected a model id of letters, digits, '.', '_' and '-' that starts with a "
-    "letter or digit (optionally with one [qualifier]), a provider/model id of at "
-    f"most {_QUALIFIED_MODEL_MAX_CHARS} characters, or 'auto'"
+    "letter or digit (optionally with one [qualifier]), a provider/model id or a "
+    f"Bedrock model ARN of at most {_QUALIFIED_MODEL_MAX_CHARS} characters, or 'auto'"
 )
 
 # Content-bound theme-persona consent hash: sha256 rendered as EXACTLY 64
@@ -367,7 +395,7 @@ def infer_use_case(session_key: str) -> str:
         return "dashboard"
     if session_key == "cli_chat" or session_key.startswith("cli_chat:"):
         return "cli"
-    if SLACK_THREAD_TS_RE.match(session_key):
+    if SLACK_THREAD_TS_RE.fullmatch(session_key):
         return "slack"
     return "unknown"
 

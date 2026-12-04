@@ -29,6 +29,7 @@ if TYPE_CHECKING:
         CronJob,
         CronQueueTimeout,
         DashboardState,
+        RefusalHopText,
         acp_error_is_transient,
         asyncio,
         cron_gate_budget,
@@ -64,7 +65,10 @@ _CRON_POSTTOKEN_CONTINUE_MSG = _TRANSIENT_CONTINUE_MSG
 
 def _defer_cron_before_dispatch(job: CronJob, reason: str) -> None:
     """Retain an undispatched run without counting success or failure."""
-    job.clear_carried_result()
+    # Scoped as close_run's result-less clear: a message job keeps
+    # ``last_result``, the "do NOT repeat" context the next run carries.
+    if job.command or job.script:
+        job.clear_carried_result()
     job.last_status = "error"
     job.last_error = reason
     job.run_never_started = True
@@ -426,6 +430,7 @@ async def _cron_stream_with_posttoken_resume(
     message: str,
     *,
     job_name: str,
+    directive_refusals: list[str],
     on_resume: Callable[[], None] | None = None,
     **stream_kwargs: Any,
 ) -> tuple[str, float | None]:
@@ -461,9 +466,41 @@ async def _cron_stream_with_posttoken_resume(
     only before any text streams, and we ASSUME (not enforced) a prompt-busy
     error is raised only at submission, so no chunks from an abandoned attempt
     end up in the text.
+
+    A cron turn is never a person's, and no session applier reads its stream,
+    so a directive only a person's turn may issue (``set_project``, ...) would
+    end with only the tool's own "requested" text. Each one this turn completes
+    is refused instead, audited as the chat path's refusal is, and its refusal
+    is appended to ``directive_refusals`` for the caller to lead the run's
+    result with (``person_only_directive_refuser``, shared with workflow agent
+    steps).
     """
+    from kiro_crew.dashboard.session_directive_apply import person_only_directive_refuser
+    from kiro_crew.session_directive import strip_quoted_markers
+
+    _refuse_person_only = person_only_directive_refuser(
+        stream_kwargs.get("session_key", ""), directive_refusals
+    )
+
     parts: list[str] = []
+    # What the streamed chunks deliver once a refusal hop's cut is applied, the
+    # same fold stream_and_collect gives its own text: ``on_chunk`` passes the
+    # refused model's text on before the hop that cuts it.
+    refusal = RefusalHopText()
+    delivered = ""
+
+    def _on_chunk(chunk: str) -> None:
+        nonlocal delivered
+        parts.append(chunk)
+        delivered += chunk
+
+    async def _on_event(event: Any) -> None:
+        nonlocal delivered
+        delivered = refusal.fold(event, delivered)
+        await _refuse_person_only(event)
+
     preserved = ""
+    unanswered = ""
     carried_credits: float | None = None
     _resume_used = False  # one-shot, same style as slot._posttoken_retry_used
     msg = message
@@ -472,7 +509,7 @@ async def _cron_stream_with_posttoken_resume(
             text = await stream_and_collect(
                 client,
                 msg,
-                on_chunk=parts.append,
+                on_chunk=_on_chunk,
                 # The continuation call owns NO further transient budget: its
                 # in-stream retry re-sends the prompt whenever no text has
                 # streamed, so a mutating tool completed by the continuation
@@ -480,9 +517,12 @@ async def _cron_stream_with_posttoken_resume(
                 # inner replay — amplifying the one-shot. The first call keeps
                 # the default (existing pre-token behaviour, unchanged).
                 retry_transient=not _resume_used,
+                on_event=_on_event,
+                refused_text=unanswered,
                 **stream_kwargs,
             )
-            return preserved + text, carried_credits
+            # A directive tool result the reply quotes is protocol, not the run's result.
+            return strip_quoted_markers(preserved + text), carried_credits
         except Exception as exc:
             partial = "".join(parts)
             if _resume_used:
@@ -492,12 +532,19 @@ async def _cron_stream_with_posttoken_resume(
                 try:
                     setattr(exc, TOOL_ACTIVITY_ATTR, True)
                 except Exception:
+                    # An exception type that refuses attributes cannot carry the tag.
                     pass
             if _resume_used or not partial or not acp_error_is_transient(exc):
                 raise
             _resume_used = True
-            preserved = partial
+            # Whether to resume reads what streamed; what is kept is what it delivers.
+            preserved = delivered
+            # A hop nothing has answered yet hands its cut text to the continuation,
+            # which puts it back if it too ends ``refusal`` with no text. Text after
+            # the hop answered it, whether or not a later event cleared ``kept``.
+            unanswered = "" if delivered[refusal.start :].strip() else refusal.kept
             parts.clear()
+            refusal, delivered = RefusalHopText(), ""
             # Snapshot the interrupted prompt's billing NOW: sending the
             # continuation runs AcpPromptStats.carry_over(), which zeroes the
             # per-turn credit counter, and the caller's single post-turn read

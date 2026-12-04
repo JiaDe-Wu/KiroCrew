@@ -43,6 +43,11 @@ _AUTH_DENIED_MARKERS = (
     "is not authorized to perform",
 )
 
+#: What the aws CLI writes before a service error's code, which follows in
+#: parentheses: ``An error occurred (NoSuchEntity) when calling the GetPolicy
+#: operation: ...``.
+_SERVICE_ERROR_PREFIX = "An error occurred ("
+
 
 class CloudActionDenied(Exception):
     """A cloud mutation was attempted from an agent/automation context.
@@ -316,7 +321,7 @@ def run_aws(
     on Ctrl+C — otherwise a long ``cloudformation deploy`` (up to 1800s) would be
     orphaned when the interrupt hits the main thread rather than this one.
 
-    NB: the sandbox scrubs ``AWS_SECRET*``/``AWS_SESSION*`` from the child env
+    NB: the sandbox scrubs the AWS key variables from the child env
     (deliberate credential-isolation floor, applied in all modes), so
     **env-var-only credentials are not supported** — auth must come from a
     profile / ``~/.aws`` (``aws configure`` or ``aws configure sso``).
@@ -352,7 +357,7 @@ def run_aws(
                 **UTF8_TEXT,
                 # The CLI runs ``credential_process`` by name on its OWN PATH,
                 # which a GUI-launched gateway leaves minimal. The sandbox's
-                # AWS_SECRET*/AWS_SESSION* scrub still applies: the wrapped argv
+                # scrub of the AWS key variables still applies: the wrapped argv
                 # runs it inside the child, on whatever env it is handed.
                 # aws-cli v1 is Python: the gateway's PYTHONPATH/PYTHONHOME
                 # would make it import the gateway's packages instead.
@@ -405,7 +410,7 @@ def run_aws(
 def env_credentials_hint() -> str:
     """A hint when the user relies on env-var creds the sandbox scrubs.
 
-    The sandbox strips ``AWS_SECRET*``/``AWS_SESSION*`` from every child env
+    The sandbox strips the AWS key variables from every child env
     (its credential-isolation floor — never weakened per-callsite), so
     env-var-only auth cannot work through the launcher. Detect that setup and
     say so explicitly instead of a generic "could not resolve credentials".
@@ -420,9 +425,38 @@ def env_credentials_hint() -> str:
     return ""
 
 
+def configured_region(profile: str) -> str:
+    """The Region the AWS config file sets for *profile*, or "" when it sets none.
+
+    ``aws configure get`` reads only the config file, so this is the profile's own
+    setting, never ``AWS_REGION``. An agent session may not run it and gets "".
+    """
+    try:
+        rc, out, _err = run_aws(["configure", "get", "region"], profile)
+    except CloudActionDenied:
+        return ""
+    return out.strip() if rc == 0 else ""
+
+
 def is_access_denied(stderr: str) -> bool:
     """True if the stderr text is an authorization (not client-side) error."""
     return any(marker in stderr for marker in _AUTH_DENIED_MARKERS)
+
+
+def service_error_code(stderr: str) -> str:
+    """The AWS error code the aws CLI reports in *stderr*, or ``""`` when it names none.
+
+    Read from the CLI's own ``An error occurred (<Code>)`` prefix, never from the
+    rest of the text: the message after it quotes ARNs and role names a caller
+    chose, and one of those may spell any code. The first such prefix is the
+    CLI's, because neither an ARN nor a role or session name can hold a space or
+    a parenthesis.
+    """
+    _before, found, rest = stderr.partition(_SERVICE_ERROR_PREFIX)
+    if not found:
+        return ""
+    code, closed, _after = rest.partition(")")
+    return code if closed else ""
 
 
 def map_missing_action(stderr: str) -> Optional[str]:
@@ -464,13 +498,17 @@ def checked(
     rc, out, err = run_aws(args, profile, region, timeout=timeout, **run_extra)
     if rc != 0:
         missing = map_missing_action(err)
-        hint = ""
+        # The remedy leads: the dashboard keeps a launch error's first 400
+        # characters, which a raw denial (role and resource ARNs) can fill.
+        cause = err.strip()[:400]
         if missing:
-            hint = f" — grant `{missing}` in your IAM policy and retry"
+            cause = f"grant `{missing}` (see `kirocrew cloud iam-policy`) and retry — {cause}"
         elif is_access_denied(err):
-            hint = " — add the missing permission (see `kirocrew cloud iam-policy`) and retry"
+            cause = (
+                f"add the missing permission (see `kirocrew cloud iam-policy`) and retry — {cause}"
+            )
         raise AWSError(
-            f"{action} failed: {err.strip()[:400]}{hint}",
+            f"{action} failed: {cause}",
             action=action,
             missing_action=missing,
             returncode=rc,

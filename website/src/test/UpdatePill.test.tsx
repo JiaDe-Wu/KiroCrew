@@ -2,8 +2,10 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { screen, fireEvent, act, waitFor } from '@testing-library/react'
 
 import { renderWithProviders, createTestStore } from '../test/helpers'
-import { sseStatus, setDesktopUpdateAvailable } from '../store/dashboardSlice'
+import { sseStatus, setDesktopUpdateAvailable, setUpdateProgress } from '../store/dashboardSlice'
+import { i18nT } from '../i18n/t'
 import UpdatePill from '../components/UpdatePill'
+import { handleUpdateProgress } from '../hooks/useWebSocket'
 import { NavigationLeaveGuardProvider, useRegisterNavigationLeaveGuard } from '../components/NavigationLeaveGuard'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '../components/ui/dropdown-menu'
 import type { UpdateState } from '../hooks/useUpdateSubscription'
@@ -46,6 +48,44 @@ describe('UpdatePill', () => {
     expect(pill()).toBeInTheDocument()
   })
 
+  it('a gateway that only waits for a restart lights it, even with no newer build on offer', async () => {
+    await mount({ status: { update_available: false, update_restart_ready: true } })
+    expect(pill()).toBeInTheDocument()
+    expect(pill()).toHaveTextContent(i18nT('components.updatePill.update_ready'))
+  })
+
+  it('reads "Update ready" once the update is staged, not "Update available"', async () => {
+    await mount({ status: { update_available: true, update_restart_ready: true } })
+    expect(pill()).toHaveTextContent(i18nT('components.updatePill.update_ready'))
+    expect(pill()).not.toHaveTextContent(i18nT('components.updatePill.update_available'))
+  })
+
+  it('an armed update reads "Update when I restart" and lights the pill with no newer build', async () => {
+    await mount({ status: { update_available: false, update_armed_version: '9.9.9' } })
+    expect(pill()).toHaveTextContent(i18nT('components.updatePill.update_when_i_restart'))
+  })
+
+  it('reads "Installing update…" while the gateway builds an update, and leaves it when the install ends', async () => {
+    const { store } = await mount({ status: { update_available: true } })
+    act(() => { store.dispatch(setUpdateProgress({ step: 'building', detail: 'Building…' })) })
+    expect(pill()).toHaveTextContent(i18nT('components.updatePill.installing'))
+    act(() => { store.dispatch(setUpdateProgress({ step: 'failed', detail: 'wheel SHA-256 mismatch' })) })
+    expect(pill()).toHaveTextContent(i18nT('components.updatePill.update_available'))
+    act(() => { store.dispatch(setUpdateProgress({ step: 'done', detail: 'v9.9.9 installed. Restart to use it.' })) })
+    expect(pill()).not.toHaveTextContent(i18nT('components.updatePill.installing'))
+  })
+
+  it('leaves "Installing update…" when an automatic install ends without a frame of its own', async () => {
+    // Deferred, stopped or incompatible: the gateway clears its progress and
+    // tells every tab with a `cleared` frame.
+    const { store } = await mount({ status: { update_available: true } })
+    act(() => { handleUpdateProgress(store.dispatch, { step: 'building', detail: 'Building…' }) })
+    expect(pill()).toHaveTextContent(i18nT('components.updatePill.installing'))
+    act(() => { handleUpdateProgress(store.dispatch, { step: 'cleared', detail: '' }) })
+    expect(store.getState().dashboard.updateProgress).toBeNull()
+    expect(pill()).toHaveTextContent(i18nT('components.updatePill.update_available'))
+  })
+
   it('appears on a desktop update', async () => {
     await mount({ desktop: true })
     expect(pill()).toBeInTheDocument()
@@ -79,6 +119,13 @@ describe('UpdatePill', () => {
     await mount({ status: { update_available: true } })
     fireEvent.click(pill()!)
     expect(navigate).toHaveBeenCalledWith('/settings/about')
+  })
+
+  it('shows its hint in the page, since the desktop drag band never paints a title', async () => {
+    await mount({ status: { update_available: true } })
+    expect(pill()).not.toHaveAttribute('title')
+    act(() => { pill()!.focus() })
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(i18nT('components.updatePill.open_update_settings'))
   })
 })
 
@@ -134,10 +181,10 @@ describe('UpdatePill leave guard and phone label', () => {
     expect(pill()!.querySelector('.tb-drop-update-label')).toBeNull()
     expect(pill()).toHaveTextContent('Update available')
     // Bounded, so a long label or locale truncates instead of crowding the
-    // crewmate header out of a 320px bar; the full label stays in the title.
+    // crewmate header out of a 320px bar; the full label stays in the hint.
     expect(pill()!.className).toMatch(/(^|\s)max-w-\[88px\](\s|$)/)
     expect(pill()!.className).toMatch(/(^|\s)min-w-0(\s|$)/)
     expect(pill()!.querySelector('span')!.className).toMatch(/(^|\s)truncate(\s|$)/)
-    expect(pill()).toHaveAttribute('title', 'Update available')
+    expect(pill()).toHaveAccessibleDescription('Update available')
   })
 })

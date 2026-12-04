@@ -28,6 +28,7 @@ from kiro_crew.dashboard.handlers.artifacts_parts.route_plumbing import (
     _audit,
     _err,
     _event_session_id,
+    _is_agent_call,
     _json_response,
     _non_owner_refusal,
     _publish_governance_denied,
@@ -54,14 +55,14 @@ def _redact_anchor_context(value: Any) -> str | None:
 def _comment_identity(request: web.Request, body: dict[str, Any], route: str) -> tuple[str, bool]:
     """Return ``(author, is_agent)`` for a new comment or reply, read from the request.
 
-    Same rule as delete, resolve and mark-review: an MCP call carries the
-    X-Internal-Secret header (validated upstream) and a dashboard call does
-    not. An agent is shown as ``agent``; a person by the dashboard owner's
+    Same rule as delete, resolve and mark-review (``_is_agent_call``): an
+    agent call is the internal-secret or agent-socket transport the auth
+    middleware verified, and a dashboard call is neither. An agent is shown as ``agent``; a person by the dashboard owner's
     login, which is the only caller ``_non_owner_refusal`` lets through.
     Older callers still send ``author`` / ``is_agent`` in the body; they are
     accepted and ignored, never refused.
     """
-    is_agent = request.headers.get("X-Internal-Secret") is not None
+    is_agent = _is_agent_call(request)
     if is_agent:
         author = "agent"
     else:
@@ -97,6 +98,8 @@ async def api_artifact_comments(request: web.Request) -> web.Response:
         art = await _run_off_loop(lambda: store.get(slug))
     except ArtifactNotFoundError as exc:
         return _err(str(exc), status=404)
+    except ArtifactValidationError as exc:  # a malformed slug
+        return _err(str(exc))
 
     # Surfaced to the UI so a provider-side failure (e.g. the remote comment op
     # not being reachable) is visible rather than silently dropped.
@@ -170,6 +173,19 @@ async def api_artifact_comments(request: web.Request) -> web.Response:
 
     comments = await _run_off_loop(lambda: store.list_comments(slug))
 
+    # A comment an app wrote (``created_by_grant``) is listed only to a caller that
+    # asks with ``?include_app_comments=1``, which also handles its ``from_app``
+    # stamp. Without it the app's comments are left out, so a client from before the
+    # stamp existed (an open tab with an old script) never shows one as a person's,
+    # nor sends one to a chat as the user's feedback.
+    # A reply in a thread whose root is an app's goes with it: left behind, it would
+    # read as a root of its own, open, and a resolved thread would be forwarded again.
+    if request.query.get("include_app_comments", "").lower() not in ("1", "true"):
+        app_roots = {c.id for c in comments if c.created_by_grant}
+        comments = [
+            c for c in comments if not c.created_by_grant and (c.thread_id or c.id) not in app_roots
+        ]
+
     # ── Forwarding filter (comment→chat replay fix) ──
     # Opt-in: `?exclude_resolved=1` drops resolved threads, which is what the
     # forwarding paths want. Without the param the full list comes back, so
@@ -198,6 +214,9 @@ async def api_artifact_comments(request: web.Request) -> web.Response:
             "anchor_orphaned": c.anchor_orphaned,
             "created_at": c.created_at,
             "updated_at": c.updated_at,
+            # Written by an app credential through the Crew API: the app's text, never
+            # the user's. The sidebar labels it and Submit never sends it to a chat.
+            "from_app": bool(c.created_by_grant),
         }
         # comments.json is decoded verbatim, so a hand edit can leave anchor text
         # that is not a string; it is sent as no anchor (quote) or None (context)
@@ -525,11 +544,29 @@ async def api_artifact_mark_review(request: web.Request) -> web.Response:
         await _run_off_loop(lambda: store.get(slug))
     except ArtifactNotFoundError as exc:
         return _err(str(exc), status=404)
+    except ArtifactValidationError as exc:  # a malformed slug
+        return _err(str(exc))
 
     comments = await _run_off_loop(lambda: store.list_comments(slug))
     target = next((c for c in comments if c.id == comment_id), None)
     if not target:
         return _err("comment not found", status=404)
+
+    # Resolve is human-only, so an agent must not undo it by moving a resolved
+    # thread back to REVIEW. Same actor inference as resolve; a person can
+    # still reopen or mark review from the dashboard.
+    if target.status == "resolved" and _is_agent_call(request):
+        _audit(
+            tool="artifact_mark_review",
+            request=request,
+            outcome="denied",
+            error="thread already resolved",
+            extra={"slug": slug, "comment_id": comment_id},
+        )
+        return _err(
+            "thread already resolved by the person — agents cannot reopen it",
+            status=409,
+        )
 
     # If provider-origin, mark on provider too — gated by the same
     # capabilities.publish chokepoint (a provider-side review mutation is an
@@ -572,7 +609,7 @@ async def api_artifact_mark_review(request: web.Request) -> web.Response:
         lambda: store.record_comment_event(
             slug,
             action="reviewed",
-            by="agent" if request.headers.get("X-Internal-Secret") is not None else "user",
+            by="agent" if _is_agent_call(request) else "user",
             session_id=_event_session_id(request),
             comment_snippet=_redact_text(target.body)[:100],
         )
@@ -600,15 +637,15 @@ async def api_artifact_resolve_comment(request: web.Request) -> web.Response:
     comment_id = request.match_info["comment_id"]
 
     # Agent sessions cannot resolve. Actor is inferred from the auth path
-    # (X-Internal-Secret header = MCP/agent), same as api_artifact_update —
-    # the ``is_agent`` body flag is a defense-in-depth fallback rather than the
+    # (``_is_agent_call``: internal secret or agent socket = agent) — the
+    # ``is_agent`` body flag is a defense-in-depth fallback rather than the
     # only gate (a body field can be spoofed).
     try:
         body = await _read_json_body(request)
     except ArtifactValidationError as exc:
         return _err(str(exc))
 
-    if request.headers.get("X-Internal-Secret") is not None or body.get("is_agent"):
+    if _is_agent_call(request) or body.get("is_agent"):
         return _err("agents cannot resolve comments — human-only", status=403)
 
     store = get_default_store()
@@ -666,6 +703,8 @@ async def api_artifact_reopen_comment(request: web.Request) -> web.Response:
         await _run_off_loop(lambda: store.get(slug))
     except ArtifactNotFoundError as exc:
         return _err(str(exc), status=404)
+    except ArtifactValidationError as exc:  # a malformed slug
+        return _err(str(exc))
 
     if await _run_off_loop(lambda: store.update_comment(slug, comment_id, status="open")) is None:
         return _err("comment not found", status=404)
@@ -681,8 +720,9 @@ async def api_artifact_reopen_comment(request: web.Request) -> web.Response:
 async def api_artifact_delete_comment(request: web.Request) -> web.Response:
     """DELETE /api/artifacts/{slug}/comments/{id} — delete a comment.
 
-    Actor is inferred from how the request was authed (X-Internal-Secret
-    header = MCP/agent; absent = dashboard/human) — never from a body flag,
+    Actor is inferred from how the request was authed (``_is_agent_call``:
+    internal secret or agent socket = agent; neither = dashboard/human) —
+    never from a body flag,
     which could be spoofed. Agent deletes carry extra contract:
 
       * ``reason`` (body, required for agents) — the one-line justification
@@ -718,9 +758,7 @@ async def api_artifact_delete_comment(request: web.Request) -> web.Response:
         body = await _read_json_body(request)
     except ArtifactValidationError as exc:
         return _err(str(exc))
-    # Same auth-derived actor inference as api_artifact_update: MCP-originated
-    # calls carry X-Internal-Secret (validated upstream); browser calls don't.
-    is_agent = request.headers.get("X-Internal-Secret") is not None
+    is_agent = _is_agent_call(request)
     # The delete reason is agent/LLM-supplied and lands in the SEL audit AND the
     # artifact activity feed (dashboard), so redact credentials/exfil URLs before
     # it is persisted or echoed (backend-security-controls) — same treatment as

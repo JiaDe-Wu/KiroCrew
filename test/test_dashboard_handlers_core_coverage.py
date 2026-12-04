@@ -68,9 +68,11 @@ class TestPageAndAssets:
         body = json.loads(resp.body)
         assert body == {
             "bot_name": "Kiro Crew",
+            "instance_label": "",
             "avatar": "/logo.png",
             "direct_local": True,
             "desktop_launcher": True,
+            "remote_editor": {"editor": "", "host": ""},
         }
 
     @pytest.mark.asyncio
@@ -228,10 +230,12 @@ class TestFfmpegInstallCommands:
         monkeypatch.setattr(core_mod, "_find_ffmpeg", lambda: None)
         assert core_mod._ffmpeg_install_commands() == ["brew install ffmpeg"]
 
-    def test_windows_uses_winget(self, monkeypatch) -> None:
+    def test_windows_offers_no_command(self, monkeypatch) -> None:
+        # winget's Gyan.FFmpeg lands under WinGet\Packages, which the resolver never
+        # searches, so a command here would install a decoder nothing finds.
         monkeypatch.setattr(platform, "system", lambda: "Windows")
         monkeypatch.setattr(core_mod, "_find_ffmpeg", lambda: None)
-        assert core_mod._ffmpeg_install_commands() == ["winget install --id Gyan.FFmpeg"]
+        assert core_mod._ffmpeg_install_commands() == []
 
     def test_debian_uses_apt_get(self, monkeypatch) -> None:
         monkeypatch.setattr(platform, "system", lambda: "Linux")
@@ -463,6 +467,58 @@ class TestSttPrereqCommands:
         monkeypatch.setattr(core_mod.platform_compat, "is_bundled_interpreter", lambda: False)
         monkeypatch.setattr(core_mod, "_ffmpeg_install_commands", lambda: ["brew install ffmpeg"])
         assert core_mod._stt_prereq_commands("transcribe") == ["brew install ffmpeg"]
+
+    @staticmethod
+    def _codex_host(monkeypatch, *, aiortc: bool, sandbox_refuses: bool = False) -> None:
+        """No trusted ``codex`` binary, and ``aiortc`` importable or not.
+
+        ``find_spec`` is wrapped rather than replaced so every other lookup in
+        the process still answers truthfully. The sandbox verdict is pinned so
+        the host's own backend cannot decide the outcome.
+        """
+        import importlib.util
+
+        from kiro_crew import sandbox
+        from kiro_crew.stt import codex
+
+        real_find_spec = importlib.util.find_spec
+
+        def _find_spec(name, *args, **kwargs):
+            if name == "aiortc":
+                return object() if aiortc else None
+            return real_find_spec(name, *args, **kwargs)
+
+        from kiro_crew.acp import client_spawn_env
+
+        monkeypatch.setattr(
+            codex,
+            "codex_cli",
+            lambda: client_spawn_env.CodexCliResolution(
+                None, "", client_spawn_env.CODEX_CLI_ADAPTER_MISSING
+            ),
+        )
+        monkeypatch.setattr(codex.importlib.util, "find_spec", _find_spec)
+        monkeypatch.setattr(sandbox, "credential_mask_applies", lambda mode: not sandbox_refuses)
+        monkeypatch.setattr(core_mod, "_pip_install_channel_available", lambda: True)
+        monkeypatch.setattr(
+            core_mod, "pip_extra_install_command", lambda extra: f"pip-extra {extra}"
+        )
+
+    def test_codex_offers_no_pip_command_where_the_sandbox_refuses(self, monkeypatch) -> None:
+        """No package makes Codex runnable on a host with no confining backend,
+        so the extra is not advertised there even though it is missing."""
+        self._codex_host(monkeypatch, aiortc=False, sandbox_refuses=True)
+        assert core_mod._stt_prereq_commands("codex") == []
+
+    def test_codex_names_the_extra_even_while_the_binary_is_missing(self, monkeypatch) -> None:
+        """Both prerequisites at once: a missing ``codex`` binary must not hide
+        the missing extra until after the user has installed Codex."""
+        self._codex_host(monkeypatch, aiortc=False)
+        assert core_mod._stt_prereq_commands("codex") == ["pip-extra voice-codex"]
+
+    def test_codex_with_the_extra_present_offers_no_pip_command(self, monkeypatch) -> None:
+        self._codex_host(monkeypatch, aiortc=True)
+        assert core_mod._stt_prereq_commands("codex") == []
 
 
 class TestPipInstallChannel:
@@ -779,7 +835,7 @@ class TestSttConfigEndpoint:
         # Streaming capability is served from the backend's own set so the
         # Settings UI gates on a CAPABILITY rather than a provider name. `local`
         # streams too, so every advertised provider is in it.
-        assert body["streaming_providers"] == ["local", "apple", "transcribe"]
+        assert body["streaming_providers"] == ["local", "apple", "transcribe", "codex"]
         assert body["language_identification_providers"] == ["transcribe"]
         # Tracks _STT_MODEL_SIZES (the PUT allowlist) rather than pinning one
         # literal, so a catalog entry added or resized cannot make the picker
@@ -1073,9 +1129,10 @@ class TestSttConfigCustomModelBoundary:
         """
         resp = await core_mod.api_stt_config(self._put(body, user=self._OTHER_DASHBOARD))
 
+        # The route's own owner gate refuses this session before the custom-model
+        # check runs (and audits through the shared SEL path).
         assert resp.status == 403
         assert json.loads(resp.body)["code"] == "owner_only"
-        assert fake_sel.log_api_access.call_args.kwargs["outcome"] == "denied"
         assert self._stored(seeded_config) == {}
 
     @pytest.mark.asyncio
@@ -1106,19 +1163,19 @@ class TestSttConfigCustomModelBoundary:
         assert stored["endpointing"] is False
 
     @pytest.mark.asyncio
-    async def test_a_non_owner_dashboard_token_still_writes_the_ordinary_stt_fields(
+    async def test_a_non_owner_dashboard_token_is_refused_the_ordinary_stt_fields(
         self, seeded_config, fake_sel
     ) -> None:
-        """Narrowing the custom-model pair to the owner must not narrow the rest:
-        a second dashboard session keeps its language and toggles."""
+        """The speech settings are the owner's (and a teammate's): a dashboard
+        session that is neither, such as an allow-listed messaging user's, is
+        refused the whole write, not only the custom-model pair."""
         resp = await core_mod.api_stt_config(
             self._put({"language_code": "de-DE", "streaming": False}, user=self._OTHER_DASHBOARD)
         )
 
-        assert resp.status == 200
-        stored = self._stored(seeded_config)
-        assert stored["language_code"] == "de-DE"
-        assert stored["streaming"] is False
+        assert resp.status == 403
+        assert json.loads(resp.body)["code"] == "owner_only"
+        assert self._stored(seeded_config) == {}
 
     @pytest.mark.asyncio
     async def test_an_app_token_cannot_write_back_a_custom_selection_already_in_force(
@@ -1202,8 +1259,12 @@ class TestSttConfigCustomModelBoundary:
         assert owner["custom_model_path"] == self._PATH
         assert owner["custom_model_sha256"] == self._DIGEST
 
+        # A dashboard session that is neither the owner nor a teammate is refused
+        # the whole read.
+        refused = await core_mod.api_stt_config(self._get(user=self._OTHER_DASHBOARD))
+        assert refused.status == 403
+        assert json.loads(refused.body)["code"] == "owner_only"
         for withheld in (
-            self._get(user=self._OTHER_DASHBOARD),
             self._get(app_token="meetings"),
             self._get(app_token=None),
         ):
@@ -1230,7 +1291,8 @@ class TestSttConfigCustomModelBoundary:
         )
 
         await core_mod.api_stt_config(self._get())
-        await core_mod.api_stt_config(self._get(user=self._OTHER_DASHBOARD))
+        # An app token reads the settings but is withheld the pair.
+        await core_mod.api_stt_config(self._get(app_token="meetings"))
 
         reads = [
             call.kwargs

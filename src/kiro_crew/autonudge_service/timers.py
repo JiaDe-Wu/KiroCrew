@@ -39,11 +39,14 @@ from kiro_crew.autonudge_service.model import (
     NudgeAdmissionRefused,
     NudgeLoop,
     _MutationAdmission,
+    _positive_number,
     _TransactionSubmissions,
+    cap_reached,
     credit_held_runtime,
     hold_span,
     is_structured_monitor_loop,
     note_hold_start,
+    runtime_elapsed,
 )
 from kiro_crew.autonudge_service.subject import loop_subject
 from kiro_crew.monitoring.models import MONITOR_STATE_VERSION, MonitorDispatchResult
@@ -72,6 +75,15 @@ _MONITOR_RETRY_MAX_BACKOFF_SECS = 300
 # race their follow-up message; a short beat leaves room for notify_user_input
 # to cancel the pending fire again if they are still actively conversing.
 _OVERDUE_REARM_SECS = 10
+
+# How long after its runtime budget runs out a loop's timer wakes. asyncio may run
+# a timer up to its clock's resolution early (about 16 ms on Windows), and a wake
+# just short of the budget would fire a turn instead of stopping the loop.
+_BUDGET_WAKE_SLACK_SECS = 1.0
+
+# How soon after a turn a prompt loop at its cycle cap wakes, so ``_timer`` stops it;
+# not at once, so an app that ends its own loop just after its last cycle gets there first.
+_CAP_STOP_GRACE_SECS = 120.0
 
 
 # How often the reconciler walks the store looking for an active loop with no
@@ -490,12 +502,13 @@ async def release_approval_hold(
     arm: bool = True,
     admission: _MutationAdmission | None = None,
 ) -> bool:
-    """End *slot_key*'s approval hold, because a person is back. True if one ended.
+    """End *slot_key*'s approval hold, because the slot moved past it. True if one ended.
 
-    Reached only where a person is proven present: an approval answered in the slot
+    Reached where a person is proven present -- an approval answered in the slot
     (via ``autonudge.release_approval_hold_for``), a typed dashboard message
-    (``notify_user_input(human=True)``), or the popover's manual fire. An agent's or
-    app's turn does not count: it proves the session runs, not that anyone can answer.
+    (``notify_user_input(human=True)``), the popover's manual fire -- and where a
+    new dashboard turn starts in the slot for any sender (``_turn_open``): that
+    turn proves no prompt is still open, and one that stalls again re-holds.
 
     The held time is added to ``created_ts`` so the hold spends no runtime budget.
     ``arm`` re-arms toward the (usually passed) deadline, so the next cycle runs within
@@ -748,7 +761,8 @@ async def notify_cycle_failed(
     rejections and session-start failures. A spent, failed turn is what tells a loop
     making no progress from a quiet one. Only the loop's OWN cycle counts (the runner
     applies the self-wake guard, as for ``notify_cycle_start_failed``), so an erroring
-    human turn cannot spend the stand-down budget.
+    human turn cannot spend the stand-down budget unless it took the loop's steered
+    wake, which makes it that cycle.
 
     Fenced by id AND ``config_generation`` captured at fire time (``_directive_loop_id``,
     ``_directive_loop_gen``), matched under ``_lock``. The id catches a replaced loop
@@ -951,7 +965,7 @@ def _arm_and_announce_deadline(self: AutoNudgeService, loop: NudgeLoop) -> None:
     re-arm SET is announced: resuming an unchanged countdown publishes nothing new.
     """
     cleared = loop.next_due_ts <= 0
-    self._arm_from_deadline(loop)
+    self._arm_from_deadline(loop, after_turn=True)
     if cleared and loop.next_due_ts > 0 and self._loops.get(loop.id) is loop:
         self._emit("updated", loop)
 
@@ -1016,6 +1030,8 @@ def _cancel_timer(self: AutoNudgeService, loop_id: str, *, drop_claims: bool = T
     callers where ``asyncio.current_task()`` would raise, hence
     :func:`_current_task_or_none`.
     """
+    # A boot turn belongs to the timer it was queued for; a re-arm starts without it.
+    self._boot_pacer.forget(loop_id)
     t = self._timers.pop(loop_id, None)
     if t is None or t.done():
         return
@@ -1060,10 +1076,13 @@ def _arm_timer(self: AutoNudgeService, loop: NudgeLoop, delay: float | None = No
     # Any arm replaces the armed timer, so a push mark naming the old one is stale. A
     # push re-sets it right after this call.
     self._pushed_ticks.discard(loop.id)
+    self._manual_ticks.discard(loop.id)
     self._timers[loop.id] = asyncio.create_task(self._timer(loop, delay))
 
 
-def _arm_from_deadline(self: AutoNudgeService, loop: NudgeLoop) -> None:
+def _arm_from_deadline(
+    self: AutoNudgeService, loop: NudgeLoop, *, after_turn: bool = False
+) -> None:
     """(Re)arm the timer toward the loop's persistent deadline.
 
     Anchored on ``next_due_ts`` so user turns defer a pending fire without pushing the
@@ -1072,6 +1091,12 @@ def _arm_from_deadline(self: AutoNudgeService, loop: NudgeLoop) -> None:
     it. A future deadline resumes with the remaining time; a past one fires after
     ``_OVERDUE_REARM_SECS``, so a user mid-conversation keeps deferring it. The delay
     is capped at ``idle_secs`` so a clock jump cannot park the timer past one interval.
+
+    ``_timer`` stops a prompt loop on a spent runtime budget only when it wakes, so a
+    budget that runs out before the deadline wakes it then. The same holds for a spent
+    cycle cap, but only on an arm *after_turn* (a turn's end, or a channel loop's own
+    re-arm): it wakes within ``_CAP_STOP_GRACE_SECS``. Which arms keep the deadline,
+    and why, is in the monitor-architecture spec ("Runtime bounds").
 
     A monitor arms on the same deadline (one user-set clock); the probe gate in
     :meth:`_timer` decides whether its tick spends a turn. A monitor whose
@@ -1096,6 +1121,14 @@ def _arm_from_deadline(self: AutoNudgeService, loop: NudgeLoop) -> None:
             MONITOR_STATE_VERSION,
         )
         return
+    if loop.id in self._boot_replays:
+        # A conductor's boot replay that has not ticked yet. Whatever re-arms it first
+        # (a turn's end, a settings update, a reconciler rescue) replays it now, as a
+        # pushed tick, rather than at a deadline that may be an hour out. Marked after
+        # arming, as ``start()`` marks it.
+        self._arm_timer(loop, delay=0.0)
+        self._pushed_ticks.add(loop.id)
+        return
     now = time.time()
     if loop.next_due_ts <= 0:
         loop.next_due_ts = now + loop.idle_secs
@@ -1116,6 +1149,15 @@ def _arm_from_deadline(self: AutoNudgeService, loop: NudgeLoop) -> None:
         delay = float(seams._OVERDUE_REARM_SECS)
     else:
         delay = min(remaining, float(loop.idle_secs))
+    budget = _positive_number(loop.max_runtime_secs)
+    anchor = _positive_number(loop.created_ts)
+    prompt_loop = not is_structured_monitor_loop(loop)
+    if budget and anchor and prompt_loop and not loop.waiting_on_person:
+        left = budget - runtime_elapsed(loop, anchor)
+        if left > 0:
+            delay = min(delay, left + _BUDGET_WAKE_SLACK_SECS)
+    if after_turn and prompt_loop and not loop.waiting_on_person and cap_reached(loop):
+        delay = min(delay, _CAP_STOP_GRACE_SECS)
     self._arm_timer(loop, delay=delay)
 
 

@@ -682,7 +682,7 @@ def _tighten_held_dir(fd: int, path: Path) -> None:
         else:
             platform_compat.restrict_dir_to_owner(path)
     except OSError:
-        logger.warning("could not restrict %s to owner-only", path, exc_info=True)
+        logger.warning("SECURITY: could not restrict %s to owner-only", path, exc_info=True)
 
 
 def _same_location(real: str, expected: Path) -> bool:
@@ -1105,7 +1105,7 @@ def _fetch_json(url: str, *, operator_url: bool = False) -> "dict | None":
         # diagnosis anyway (timeout vs refused vs malformed), and it cannot carry
         # one. No `exc_info=True` for the same reason: a traceback renders the
         # exception's own `str()`, which would relocate the leak rather than close
-        # it. Same rule as papyrus/tectonic.py's download path.
+        # it.
         logger.info(
             "could not fetch the feature-video manifest from %s: %s",
             asset_downloader.redact_url(url),

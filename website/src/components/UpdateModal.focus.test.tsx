@@ -3,8 +3,8 @@
  * focus when it opens, keeps Tab inside, and gives focus back on close.
  *
  * Focus left on the page behind the scrim, or a Tab that walks out of the
- * dialog, reaches controls the dialog hides. Escape stays on the modal's own
- * window listener and still dismisses it.
+ * dialog, reaches controls the dialog hides. Escape goes to the modal's own
+ * Escape-stack layer and still dismisses it.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { screen, fireEvent, act, waitFor } from '@testing-library/react'
@@ -26,7 +26,7 @@ beforeEach(() => {
     configurable: true,
     get() { return (this as HTMLElement).parentElement },
   })
-  ;(window as unknown as { updateAPI?: object }).updateAPI = { install: vi.fn().mockResolvedValue(undefined) }
+  ;(window as unknown as { updateAPI?: object }).updateAPI = { armsOnQuit: true, install: vi.fn().mockResolvedValue(undefined) }
   trigger = document.createElement('button')
   trigger.textContent = 'zzq trigger'
   document.body.appendChild(trigger)
@@ -57,15 +57,18 @@ describe('UpdateModal focus', () => {
     expect(document.activeElement).toBe(dialog)
   })
 
-  it('keeps keystrokes inside the dialog from page shortcuts, but lets Escape through', async () => {
+  it('keeps keystrokes inside the dialog from page shortcuts, and its Escape-stack layer takes Escape', async () => {
     const { dialog } = await openDialog()
     const pageKeys = vi.fn()
     document.addEventListener('keydown', pageKeys)
     try {
       fireEvent.keyDown(dialog, { key: 'k', metaKey: true })
       expect(pageKeys).not.toHaveBeenCalled()
+      // The dialog is a layer on the Escape stack (#25202): it closes and
+      // consumes the press, so no page listener also acts on it.
       fireEvent.keyDown(dialog, { key: 'Escape' })
-      expect(pageKeys).toHaveBeenCalledTimes(1)
+      expect(pageKeys).not.toHaveBeenCalled()
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
     } finally {
       document.removeEventListener('keydown', pageKeys)
     }
@@ -73,7 +76,7 @@ describe('UpdateModal focus', () => {
 
   it('moves focus onto the installing screen, not back behind it, once the install starts', async () => {
     const { push } = await openDialog()
-    fireEvent.click(byName('components.updateModal.restart_update'))
+    fireEvent.click(byName('components.updateModal.install_on_quit'))
     await push({ state: 'installing', version: '9.9.9' })
     const takeover = await screen.findByRole('alert')
     expect(document.activeElement).toBe(takeover)
@@ -82,7 +85,7 @@ describe('UpdateModal focus', () => {
   it('pulls a Tab from behind the dialog back inside, and wraps Tab and Shift+Tab', async () => {
     await openDialog()
     const first = byName('components.updateModal.dismiss')
-    const last = byName('components.updateModal.restart_update')
+    const last = byName('components.updateModal.install_on_quit')
     trigger.focus()
     fireEvent.keyDown(trigger, { key: 'Tab' })
     expect(document.activeElement).toBe(first)
@@ -103,7 +106,7 @@ describe('UpdateModal focus', () => {
 
   it('still dismisses on Escape', async () => {
     await openDialog()
-    fireEvent.keyDown(window, { key: 'Escape' })
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' })
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
   })
 })

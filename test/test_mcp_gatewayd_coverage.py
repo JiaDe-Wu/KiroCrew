@@ -26,10 +26,11 @@ from __future__ import annotations
 import asyncio
 import builtins
 import json
+import logging
 import os
 import sys
 from pathlib import Path
-from typing import Any, Optional, cast
+from typing import Any, Iterator, Optional, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -43,6 +44,7 @@ from mcp_gatewayd_coverage_helpers import (  # noqa: F401 -- the autouse fixture
 )
 from named_cases_helpers import named_cases
 
+from kiro_crew.config.loader_locations import workspace_root
 from kiro_crew.mcp_caller import CallerContext
 from kiro_crew.mcp_gateway import gatewayd as gw
 from kiro_crew.mcp_gateway.hashing import hash_effective_env
@@ -52,7 +54,7 @@ from kiro_crew.mcp_gateway.rewriter import (
     env_sidecar_name,
     resolve_overlay_dir,
 )
-from kiro_crew.testing.wait import async_wait_until, await_until
+from kiro_crew.testing.wait import async_wait_until, await_until, finished
 
 pytestmark = pytest.mark.xdist_group("mcp_gateway")
 
@@ -927,7 +929,8 @@ class TestEnvTargetResolver:
         command, args, env, work_dir = resolved
         assert (command, args) == ("legacy-bin", ["--stdio"])
         assert isinstance(env, dict)
-        assert work_dir == key.work_dir
+        # The daemon's own default work dir, never the register frame's.
+        assert work_dir == str(workspace_root(create=False) / "_default")
 
     def test_python_namespace_is_stripped_from_managed_spawn_env(self, monkeypatch):
         """Control-plane resolution and the token fence share a closed namespace rule.
@@ -939,6 +942,8 @@ class TestEnvTargetResolver:
         spawn-site tests.
         """
         key = _pool_key(server="kirocrew-core")
+        # A control-plane target is resolved only once its gateway announced a port.
+        monkeypatch.setattr(gw, "_OWNER_PORT", 47211)
         monkeypatch.delenv("KIROCREW_MCP_TARGET_KIROCREW_CORE", raising=False)
         monkeypatch.setenv("MC_MCP_TARGET_KIROCREW_CORE", "kirocrew mcp-core")
         python_env = {
@@ -1128,7 +1133,9 @@ class TestZombieDiagnostic:
         task = asyncio.create_task(
             gw._zombie_diagnostic(cast(Any, server), BackendPool(max_backends=1), set(), stop)
         )
-        await async_wait_until(lambda: diag.exists(), off_loop=True)
+        await async_wait_until(
+            diag.read_text, off_loop=True, ignoring=(FileNotFoundError, PermissionError)
+        )
         stop.set()
         await await_until(task)
 
@@ -1364,8 +1371,67 @@ class TestAmain:
         handler(loop, {"message": "with exc", "exception": RuntimeError("x")})
         handler(loop, {"message": "no exc"})
 
+    @pytest.mark.asyncio
+    async def test_loop_exception_handler_names_the_task_and_its_async_generator(
+        self, _quiet_amain, monkeypatch, caplog
+    ):
+        """The finalizer's ``aclose()`` on a generator suspended in an ``await`` fails
+        frameless from C, so only the task and generator lines can name it."""
+        monkeypatch.setattr(gw, "run_gatewayd", AsyncMock())
+        loop = asyncio.get_running_loop()
+        previous = loop.get_exception_handler()
+        suspended = asyncio.Event()
+
+        async def suspended_ticker():
+            while True:
+                suspended.set()
+                await loop.create_future()  # never resolved
+                yield 1
+
+        async def consume(agen):
+            async for _ in agen:
+                pass
+
+        async def drop_bare_generator_task():
+            agen = suspended_ticker()
+            holder = loop.create_task(consume(agen))
+            await suspended.wait()  # the generator is suspended in its await
+            task = loop.create_task(agen.aclose())
+            await asyncio.wait({task})  # raises at once: the generator is running
+            del task  # dropped unretrieved: the handler logs it
+            holder.cancel()
+            await asyncio.wait({holder})
+
+        try:
+            assert await gw._amain(_quiet_amain) == 0  # leaves the daemon's handler set
+            with caplog.at_level(logging.ERROR, logger=gw.logger.name):
+                await finished(drop_bare_generator_task(), "the bare aclose() task")
+        finally:
+            loop.set_exception_handler(previous)
+
+        (message,) = [
+            r.getMessage()
+            for r in caplog.records
+            if r.exc_info and "already running" in str(r.exc_info[1])
+        ]
+        code = suspended_ticker.__code__
+        assert message.startswith("gatewayd event-loop exception: ")
+        assert "\nTask: <Task finished" in message
+        assert (
+            f"\nAsync generator: {suspended_ticker.__qualname__} "
+            f"({code.co_filename}:{code.co_firstlineno})"
+        ) in message
+
 
 class TestMain:
+    @pytest.fixture(autouse=True)
+    def _forget_primed_config_keys(self) -> Iterator[None]:
+        from kiro_crew.config import validation
+
+        yield
+        for source in ("apps", "plugins"):
+            validation.replace_extension_config_keys(source, ())
+
     def test_exits_with_the_amain_return_code(self, monkeypatch):
         async def _rc() -> int:
             return 3
@@ -1383,6 +1449,30 @@ class TestMain:
         with pytest.raises(SystemExit) as excinfo:
             gw.main()
         assert excinfo.value.code == 0
+
+    def test_a_plugin_owned_section_is_known_before_the_first_config_load(
+        self, monkeypatch, caplog: pytest.LogCaptureFixture
+    ):
+        from kiro_crew.config import validation
+        from kiro_crew.platform import discovery
+        from kiro_crew.platform.admission import PluginManifest
+
+        monkeypatch.setattr(
+            discovery,
+            "refresh_installed_plugin_config_keys",
+            lambda: discovery.refresh_plugin_config_keys(
+                [PluginManifest(name="companion", config_keys=["companion-owned"])]
+            ),
+        )
+
+        async def _validate() -> int:
+            validation.validate_config_data({"companion-owned": {"enabled": True}})
+            return 0
+
+        monkeypatch.setattr(gw, "_amain", _validate)
+        with caplog.at_level(logging.WARNING), pytest.raises(SystemExit):
+            gw.main()
+        assert "unrecognized top-level keys" not in caplog.text
 
 
 # --- metric emitters ---------------------------------------------------------

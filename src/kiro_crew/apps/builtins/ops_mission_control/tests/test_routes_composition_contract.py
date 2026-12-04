@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import errno
 import hashlib
 import hmac
 import importlib
@@ -27,7 +28,6 @@ import inspect
 import json
 import os
 import re
-import shutil
 import tempfile
 import threading
 import types
@@ -59,6 +59,7 @@ from kiro_crew.apps.builtins.ops_mission_control.backend import (
 from kiro_crew.apps.builtins.ops_mission_control.backend.providers import set_top_level, webhook
 from kiro_crew.apps.builtins.ops_mission_control.backend.providers.base import ActionResult
 from kiro_crew.apps.builtins.ops_mission_control.backend.secrets import put_secret
+from kiro_crew.platform_compat import remove_with_retry
 
 _BASE = "/api/apps/ops-mission-control"
 
@@ -109,6 +110,8 @@ _HANDLER_SIGNATURE = "(request: 'web.Request') -> 'web.StreamResponse'"
 #: through ``routes`` must keep working unchanged, whichever module owns the body.
 _HISTORIC_SIGNATURES: dict[str, str] = {
     **{name: _HANDLER_SIGNATURE for _method, _path, name in _ROUTE_TABLE},
+    # Not on the router: the route registry serves it (``backend/agent_tool_hook.py``).
+    "_handle_agent_tool": _HANDLER_SIGNATURE,
     "_Authorized": "(signal: 'Signal', action: 'str', reason: 'str') -> 'None'",
     "_audit": "(op: 'str', target: 'str', outcome: 'str', *, error: 'str' = '') -> 'None'",
     "_authorize": "(signal: 'Signal', action: 'str') -> 'tuple[_Authorized | None, str]'",
@@ -129,7 +132,10 @@ _HISTORIC_SIGNATURES: dict[str, str] = {
         " -> 'bool | None'"
     ),
     "_require_enabled": "(handler: 'Handler') -> 'Handler'",
+    "_redact_json_strings": "(value: 'Any') -> 'Any'",
     "_safe_outbound": "(text: 'str') -> 'str'",
+    "_scrub_inbound": "(value: 'Any') -> 'Any'",
+    "_served_call": "(method: 'str', path: 'str') -> 'Handler'",
     "_schedule_verification": (
         "(incident_id: 'str', action: 'str', duration_secs: 'Any') -> 'tuple[str, str]'"
     ),
@@ -152,6 +158,7 @@ _HISTORIC_SIGNATURES: dict[str, str] = {
 _HISTORIC_COROUTINES = frozenset(
     {
         *(name for _method, _path, name in _ROUTE_TABLE),
+        "_handle_agent_tool",
         "_authorize",
         "_execute_authorized",
         "_execute_stored_proposal",
@@ -207,6 +214,8 @@ _SEAMS = (
     "delete_secret",
     "merge_provider_config",
     "_index_ledger_safely",
+    "_scrub_inbound",
+    "_served_call",
 )
 
 _SIGNING_SECRET = "composition-contract-signing-secret"
@@ -251,6 +260,18 @@ def _payload(response: web.StreamResponse) -> Any:
     return json.loads(response.text)
 
 
+def _remove_home(home: str) -> None:
+    """Remove a test's data home, or fail that test naming what is still there.
+
+    ``shutil.rmtree(..., ignore_errors=True)`` would hide a failed removal: on Windows the
+    home outlives its test and the session's residue guard reports it against whichever
+    test ran last. Another process briefly holding the directory (winerror 32 or 33) is
+    retried for about three seconds; any other failure raises here, in the test that
+    made the home.
+    """
+    remove_with_retry(home, retry_hint="A test's data home must not outlive the test.")
+
+
 class _Home(unittest.IsolatedAsyncioTestCase):
     """An isolated data home, a fresh provider registry and an empty webhook spool.
 
@@ -260,7 +281,7 @@ class _Home(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self) -> None:
         self.home = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
+        self.addCleanup(_remove_home, self.home)
         self.enterContext(mock.patch.dict(os.environ, {"KIROCREW_HOME": self.home}))
         registry.reset_registry()
         self.addCleanup(registry.reset_registry)
@@ -596,6 +617,65 @@ class TestCancellationPropagates(_Home):
         hygiene.assert_not_called()
 
 
+class TestTheHomeLeavesWithItsTest(unittest.TestCase):
+    """``_Home``'s data home is gone when its test ends, or that test fails.
+
+    The removal is refused the way Windows refuses it while another process holds the
+    directory (``PermissionError`` with winerror 32), so the case runs on every OS.
+    """
+
+    _CASE = "test_a_webhook_cancelled_mid_body_never_reaches_enqueue"
+
+    @staticmethod
+    def _remove_if_left(home: str) -> None:
+        if os.path.isdir(home):
+            _remove_home(home)
+
+    def _run_held(self, refusals: int) -> tuple[unittest.TestResult, str]:
+        """Run the cancelled-webhook case with its home's removal refused *refusals* times."""
+        homes: list[str] = []
+        real_mkdtemp, real_rmdir = tempfile.mkdtemp, os.rmdir
+
+        def _mkdtemp(*args: Any, **kwargs: Any) -> str:
+            home = real_mkdtemp(*args, **kwargs)
+            # Registered before the case runs, so a home it leaves goes with THIS test.
+            self.addCleanup(self._remove_if_left, home)
+            homes.append(home)
+            return home
+
+        left = [refusals]
+
+        def _rmdir(path: Any, *args: Any, **kwargs: Any) -> None:
+            if homes and os.fspath(path) == homes[0] and left[0] > 0:
+                left[0] -= 1
+                held = PermissionError(errno.EACCES, "held by another process", homes[0])
+                held.winerror = 32  # type: ignore[attr-defined]
+                raise held
+            real_rmdir(path, *args, **kwargs)
+
+        result = unittest.TestResult()
+        with (
+            mock.patch.object(tempfile, "mkdtemp", _mkdtemp),
+            mock.patch.object(os, "rmdir", _rmdir),
+            mock.patch("kiro_crew.platform_compat_files._RMTREE_BACKOFF_SECONDS", 0),
+        ):
+            TestCancellationPropagates(self._CASE).run(result)
+        self.assertEqual(len(homes), 1, homes)
+        return result, homes[0]
+
+    def test_a_briefly_held_home_is_still_removed(self) -> None:
+        result, home = self._run_held(refusals=1)
+        self.assertEqual((result.errors, result.failures), ([], []))
+        self.assertTrue(result.wasSuccessful())
+        self.assertFalse(os.path.lexists(home))
+
+    def test_a_home_that_stays_held_fails_its_own_test(self) -> None:
+        result, home = self._run_held(refusals=1_000)
+        self.assertEqual(len(result.errors), 1, result.errors)
+        self.assertIn("must not outlive the test", result.errors[0][1])
+        self.assertTrue(os.path.isdir(home))
+
+
 class TestTheFacadeKeepsItsHistoricSurface(unittest.TestCase):
     def test_routes_is_still_the_plain_module_at_its_historic_path(self) -> None:
         self.assertTrue(routes.__file__.endswith(os.path.join("backend", "routes.py")))
@@ -713,6 +793,48 @@ class TestEverySeamControlsItsCallSites(_Home):
                 with mock.patch.object(routes, "get_registry", side_effect=_SeamReached(label)):
                     with self.assertRaises(_SeamReached):
                         await asyncio.wait_for(call(), 10)
+
+    # -- _scrub_inbound and _served_call (the agent tool's) -------------------------------
+
+    async def test_the_agent_tool_scrubs_and_dispatches_through_routes(self) -> None:
+        def tool_call(method: str, path: str, body_json: str = "") -> Any:
+            args = {"method": method, "path": path}
+            if body_json:
+                args["body_json"] = body_json
+            request = _request({"tool": "ops_mission_control_api", "arguments": args})
+            request.headers = {}
+            return request
+
+        cases: dict[str, tuple[str, Callable[[], Any]]] = {
+            "scrub": (
+                "_scrub_inbound",
+                lambda: routes._handle_agent_tool(tool_call("POST", "/ledger", '{"fix": "f"}')),
+            ),
+            "dispatch_get": (
+                "_served_call",
+                lambda: routes._handle_agent_tool(tool_call("GET", "/state")),
+            ),
+            "dispatch_post": (
+                "_served_call",
+                lambda: routes._handle_agent_tool(tool_call("POST", "/dispatch")),
+            ),
+        }
+        for label, (seam, call) in cases.items():
+            with self.subTest(site=label):
+                with mock.patch.object(routes, seam, side_effect=_SeamReached(label)):
+                    with self.assertRaises(_SeamReached):
+                        await asyncio.wait_for(call(), 10)
+
+    async def test_an_agent_tool_call_is_answered_by_the_gated_handler_of_its_route(
+        self,
+    ) -> None:
+        """``_served_call`` hands the call to the route's handler behind the enable gate."""
+        self.enterContext(mock.patch.object(routes, "is_app_enabled", return_value=False))
+        reached = mock.AsyncMock()
+        with mock.patch.object(routes, "_handle_state", reached):
+            response = await routes._served_call("GET", "/state")(_request())
+        self.assertEqual((response.status, _payload(response)["code"]), (403, "app_disabled"))
+        reached.assert_not_awaited()
 
     # -- _audit ---------------------------------------------------------------------------
 
@@ -1026,6 +1148,7 @@ class TestTheProjectionsStayBehindTheFacade(unittest.TestCase):
                 "ledger",
                 "lifecycle",
                 "webhook",
+                "agent_tool",
             },
         )
 

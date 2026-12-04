@@ -134,6 +134,9 @@ class FakeClient(MultipartFake):
         #: (interaction_id, text, ephemeral) per interaction callback response.
         self.responses: list[tuple[str, str, bool]] = []
         self.response_destinations: list[str] = []
+        self.defers: list[tuple[str, str]] = []
+        self.webhook_writes: list[tuple[str, str, str, Any, str]] = []
+        self.fail_webhooks = False
         self.reactions: list[tuple[str, str]] = []
         self.thread_channels: set[str] = set()
         #: thread id -> ``ThreadOrigin`` as Discord would report it; absent reads
@@ -225,6 +228,58 @@ class FakeClient(MultipartFake):
         self.response_destinations.append(destination)
         return True
 
+    # Interaction-webhook verbs. ``webhook_writes`` records every one in order as
+    # ``(verb, token, text, components, destination)``; ``defers`` records each
+    # ephemeral deferral as ``(interaction_id, destination)``. ``fail_webhooks``
+    # makes them answer as an expired token does (None / False).
+
+    async def defer_interaction(
+        self, interaction_id: str, interaction_token: str, *, destination: str
+    ) -> bool:
+        self.defers.append((interaction_id, destination))
+        return True
+
+    async def edit_interaction_original(
+        self,
+        interaction_token: str,
+        text: str,
+        *,
+        components: Any = None,
+        destination: str,
+        caller_permitted: Any = None,
+    ) -> str | None:
+        return self._webhook_write(
+            "edit_original", interaction_token, text, components, destination
+        )
+
+    async def send_interaction_followup(
+        self,
+        interaction_token: str,
+        text: str,
+        *,
+        components: Any = None,
+        destination: str,
+        caller_permitted: Any = None,
+    ) -> str | None:
+        return self._webhook_write("followup", interaction_token, text, components, destination)
+
+    async def delete_interaction_original(
+        self, interaction_token: str, *, destination: str
+    ) -> bool:
+        return (
+            self._webhook_write("delete_original", interaction_token, "", None, destination)
+            is not None
+        )
+
+    def _webhook_write(
+        self, verb: str, token: str, text: str, components: Any, destination: str
+    ) -> str | None:
+        self.webhook_writes.append((verb, token, text, components, destination))
+        if self.fail_webhooks:
+            return None
+        self._mid += 1
+        return str(self._mid)
+
     async def add_reaction(self, channel_id: str, message_id: str, emoji: str) -> None:
         self.reactions.append((message_id, emoji))
 
@@ -272,6 +327,9 @@ class _Ev:
 
 class FakeProvider:
     supports_steer, cwd = True, os.getcwd()
+    work_scratch_dir = None
+    # ``LLMProvider``'s default: no spawn tier to compare.
+    sandbox_mode = None
 
     def __init__(self, reply: str = "Answer") -> None:
         self._reply = reply
@@ -536,10 +594,17 @@ class FakeSessions:
         return self._has
 
     async def try_acquire(self, key: str) -> bool:
-        if self._busy or not self._has:
+        if self._busy or not self._has or self.retiring:
             return False
         self.acquired.append(key)
         return True
+
+    #: True models a session the Kiro account check flagged: ``try_acquire``
+    #: refuses it while it stays registered.
+    retiring = False
+
+    def is_retiring(self, key) -> bool:
+        return self.retiring
 
     async def destroy(self, key: str) -> None:
         self.destroyed.append(key)
@@ -585,9 +650,9 @@ def _cfg(soft: int = 80, default_agent: str = "", dm_scope: str = "per-channel-p
 
 
 def _prime_live(cfg: Any) -> None:
-    """Publish *cfg*'s ``discord`` and ``messaging`` fields as the live snapshot.
+    """Publish *cfg*'s ``discord``, ``messaging`` and ``agent`` fields as the live snapshot.
 
-    The dispatcher reads those two sections at POINT OF USE from the config
+    The dispatcher reads those sections at POINT OF USE from the config
     watcher rather than from the ``cfg=`` copy it was constructed with, so a
     test that varies one of them has to put the value where the turn actually
     looks for it. Every field the test's SimpleNamespace carries is copied onto
@@ -604,7 +669,7 @@ def _prime_live(cfg: Any) -> None:
 
     base = KiroCrewConfig()
     sections = {}
-    for name in ("discord", "messaging"):
+    for name in ("discord", "messaging", "agent"):
         section = getattr(cfg, name, None)
         if section is None:
             continue

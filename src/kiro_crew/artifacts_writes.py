@@ -1,4 +1,5 @@
-"""Content writes of an ``ArtifactStore``: create, image create, update, settle-blank.
+"""Content writes of an ``ArtifactStore``: create (and ``check_create``, its refusals
+without the write), image create, update, settle-blank.
 
 Each write validates its fields, takes the store lock, writes the content (the store's
 copy or the live ``source_path`` file), records versions and lifecycle events, and
@@ -27,6 +28,7 @@ from kiro_crew.artifact_store.images import _IMAGE_MIME_EXT, _sniff_image_dimens
 from kiro_crew.artifact_store.model import (
     Artifact,
     ArtifactConflictError,
+    ArtifactReplacedError,
     ArtifactValidationError,
     ImageMetadata,
 )
@@ -59,53 +61,20 @@ if TYPE_CHECKING:
 logger = logging.getLogger("kiro_crew.artifacts")
 
 
-def create(
-    self: ArtifactStore,
-    *,
+def _checked_fields(
     name: str,
     content: str,
-    slug: str | None = None,
-    kind: str | None = None,
-    source: str = "chat",
-    description: str = "",
-    tags: list[str] | None = None,
-    source_path: str = "",
-    source_root: str = "",
-    source_copy_only: bool = False,
-    folder_id: str = "",
-    session_key: str = "",
-    webapp_metadata: "WebAppMetadata | None" = None,
-    auto_registered: bool = False,
-    goal_report: bool = False,
-) -> Artifact:
-    """Persist a new artifact and return it.
+    kind: str | None,
+    source: str,
+    description: str,
+    tags: list[str] | None,
+    source_path: str,
+    source_root: str,
+) -> tuple[str, str, str, bool, str, str, list[str], str, str]:
+    """:func:`create`'s field checks: the stored form of each field, or the refusal.
 
-    If ``slug`` is omitted, one is derived from ``name`` and disambiguated
-    (``foo``, ``foo-2``, ``foo-3`` ...) so concurrent saves of artifacts
-    with the same name don't collide.
-
-    ``source_path`` is the original filesystem path for file-backed
-    artifacts (e.g. when 'Save as artifact' is used from the file
-    viewer). It's stored as metadata only — the artifact's authoritative
-    content lives in ``current.html`` from then on; we never write back
-    to ``source_path``.
-
-    ``source_root`` is the directory that AUTHORIZES reads of
-    ``source_path`` — the project (or git repo) root a promoted file was
-    linked from, as decided by
-    :func:`kiro_crew.artifact_source.classify_source`. Required for a link
-    outside ``$HOME`` and the data home; ignored (forced empty) when
-    ``source_path`` is empty, since a root with nothing to authorize is
-    meaningless metadata.
-
-    ``auto_registered=True`` marks the record as machine-created from a
-    chat-emitted widget, making it sweepable by
-    :meth:`prune_auto_widgets` while it remains unpinned. Only
-    :mod:`kiro_crew.widget_artifacts` should set it.
-
-    ``goal_report=True`` marks a crewmate's weekly report or monthly review
-    (:attr:`Artifact.goal_report`). Only
-    :func:`kiro_crew.dashboard.goal_reminder.save_report` should set it.
+    Returns ``(name, content, kind, kind_auto, source, description, tags,
+    source_path, source_root)``.
     """
     name = _validate_name(name)
     content = _validate_content(content)
@@ -141,6 +110,100 @@ def create(
     source = _validate_source(source)
     description = _validate_description(description)
     tags_list = _validate_tags(tags)
+    return name, content, kind, kind_auto, source, description, tags_list, source_path, source_root
+
+
+def check_create(
+    self: ArtifactStore,
+    *,
+    name: str,
+    content: str,
+    slug: str | None = None,
+    kind: str | None = None,
+    source: str = "chat",
+    description: str = "",
+    tags: list[str] | None = None,
+    source_path: str = "",
+    source_root: str = "",
+) -> None:
+    """Raise what :meth:`create` would refuse these fields with, and write nothing.
+
+    For a caller with a step before the create that cannot be undone -- a save's
+    mkdir -p of the folder it names -- so a refused save is refused before that step.
+    The slug is checked, not claimed: a concurrent create can still take it.
+    """
+    name = _checked_fields(
+        name, content, kind, source, description, tags, source_path, source_root
+    )[0]
+    with self._lock:
+        self._claim_slug(slug, name)
+
+
+def create(
+    self: ArtifactStore,
+    *,
+    name: str,
+    content: str,
+    slug: str | None = None,
+    kind: str | None = None,
+    source: str = "chat",
+    description: str = "",
+    tags: list[str] | None = None,
+    source_path: str = "",
+    source_root: str = "",
+    source_copy_only: bool = False,
+    folder_id: str = "",
+    session_key: str = "",
+    webapp_metadata: "WebAppMetadata | None" = None,
+    auto_registered: bool = False,
+    goal_report: bool = False,
+    created_by_grant: str = "",
+    created_by_app: str = "",
+) -> Artifact:
+    """Persist a new artifact and return it.
+
+    If ``slug`` is omitted, one is derived from ``name`` and disambiguated
+    (``foo``, ``foo-2``, ``foo-3`` ...) so concurrent saves of artifacts
+    with the same name don't collide.
+
+    ``source_path`` is the original filesystem path for file-backed
+    artifacts (e.g. when 'Save as artifact' is used from the file
+    viewer). It's stored as metadata only — the artifact's authoritative
+    content lives in ``current.html`` from then on; we never write back
+    to ``source_path``.
+
+    ``source_root`` is the directory that AUTHORIZES reads of
+    ``source_path`` — the project (or git repo) root a promoted file was
+    linked from, as decided by
+    :func:`kiro_crew.artifact_source.classify_source`. Required for a link
+    outside ``$HOME`` and the data home; ignored (forced empty) when
+    ``source_path`` is empty, since a root with nothing to authorize is
+    meaningless metadata.
+
+    ``auto_registered=True`` marks the record as machine-created from a
+    chat-emitted widget, making it sweepable by
+    :meth:`prune_auto_widgets` while it remains unpinned. Only
+    :mod:`kiro_crew.widget_artifacts` should set it.
+
+    ``goal_report=True`` marks a crewmate's weekly report or monthly review
+    (:attr:`Artifact.goal_report`). Only
+    :func:`kiro_crew.dashboard.goal_reminder.save_report` should set it.
+
+    ``created_by_grant`` names the Crew API grant whose app credential creates the
+    artifact (:attr:`Artifact.created_by_grant`). Only
+    :mod:`kiro_crew.dashboard.crew_api_artifacts` should set it.
+
+    ``created_by_app`` names the installed app whose own app token creates the
+    artifact (:attr:`Artifact.created_by_app`). Only ``POST /api/artifacts``
+    (:func:`kiro_crew.dashboard.handlers.artifacts.creating_app`) should set it.
+    """
+    name, content, kind, kind_auto, source, description, tags_list, source_path, source_root = (
+        _checked_fields(name, content, kind, source, description, tags, source_path, source_root)
+    )
+    if not isinstance(created_by_grant, str):
+        raise ArtifactValidationError("created_by_grant must be str")
+    if not isinstance(created_by_app, str):
+        raise ArtifactValidationError("created_by_app must be str")
 
     with self._lock:
         slug, collided_with = self._claim_slug(slug, name)
@@ -165,6 +228,8 @@ def create(
             session_key=session_key[:256] if session_key else "",
             auto_registered=bool(auto_registered),
             goal_report=bool(goal_report),
+            created_by_grant=created_by_grant,
+            created_by_app=created_by_app,
             version_kinds={"1": kind},
             webapp_metadata=webapp_metadata,
             slug_collided_with=collided_with,
@@ -328,6 +393,7 @@ def update(
     snapshot: bool = False,
     expected_token: str | None = None,
     snapshot_token: str | None = None,
+    expect_created_at: str | None = None,
 ) -> Artifact:
     """Update an artifact in place. Content writes always update the live
     state (source_path on disk for file-backed artifacts, current.html
@@ -361,6 +427,11 @@ def update(
     the ones it classified. It exists because a dashboard package may never be
     written against a snapshot that has moved on, and that is decided here --
     against the record as this lock finds it -- not by what the caller saw.
+
+    ``expect_created_at`` names the artifact GENERATION the caller decided to
+    change, as it does for :meth:`ArtifactStore.delete`: when the slug now holds
+    another one (deleted and made again meanwhile), this raises
+    :class:`ArtifactReplacedError` and writes nothing.
     """
     slug = _validate_slug(slug)
     for label, value in (
@@ -373,6 +444,12 @@ def update(
             )
     with self._lock:
         art = self._load_meta(slug)
+        if expect_created_at is not None and art.created_at != expect_created_at:
+            raise ArtifactReplacedError(
+                f"artifact {slug} was created at {art.created_at!r}, not "
+                f"{expect_created_at!r}: the artifact under this slug was replaced, "
+                "so nothing was written"
+            )
         # CONTENT IS NOT THE ONLY THING WORTH FENCING, for one kind.
         #
         # A content write is guarded because it replaces bytes. A metadata-only
